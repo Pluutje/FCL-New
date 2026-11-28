@@ -121,6 +121,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.max
 
 /**
@@ -795,7 +796,10 @@ class OverviewDataCacheImpl(
             state = state,
             timestamp = activeTb?.timestamp ?: 0L,
             duration = activeTb?.duration ?: 0L,
-            basalText = basalText
+            basalText = basalText,
+            // From the actual rate and the profile basal, so it is the same for pumps that set a TBR
+            // in % and in U/h
+            percent = if (state != TbrState.NONE && basalData.basal > 0.0) (basalData.tempBasalAbsolute / basalData.basal * 100).roundToInt() else null
         )
     }
 
@@ -1022,7 +1026,7 @@ class OverviewDataCacheImpl(
             }
     }
 
-    private suspend fun rebuildRunningModeGraph() = runningModeRebuildMutex.withLock {
+    private suspend fun rebuildRunningModeGraph(): Unit = runningModeRebuildMutex.withLock {
         val (fromTime, toTime) = graphTimeRange() ?: return
         val endTime = graphEndTime(toTime)
 
@@ -1053,7 +1057,7 @@ class OverviewDataCacheImpl(
         _runningModeGraphFlow.value = RunningModeGraphData(segments = mergeRunningModeSegments(samples, endTime))
     }
 
-    private suspend fun rebuildTargetLine() = targetLineRebuildMutex.withLock {
+    private suspend fun rebuildTargetLine(): Unit = targetLineRebuildMutex.withLock {
         val (fromTime, toTime) = graphTimeRange() ?: return
         val profile = profileFunction.getProfile() ?: return
         val endTime = graphEndTime(toTime)
@@ -1088,7 +1092,7 @@ class OverviewDataCacheImpl(
      * the freshest range always wins. Reading the range before taking the lock would leave the bug
      * in place.
      */
-    private suspend fun rebuildBasalGraph() = basalRebuildMutex.withLock {
+    private suspend fun rebuildBasalGraph(): Unit = basalRebuildMutex.withLock {
         val (fromTime, toTime) = graphTimeRange() ?: return
         val endTime = graphEndTime(toTime)
         val profileBasal = mutableListOf<GraphDataPoint>()
@@ -1236,10 +1240,12 @@ class OverviewDataCacheImpl(
             )
         } else null
 
-        val uploaderItem = if (processedDeviceStatusData.uploaderMap.isNotEmpty()) {
+        // Only the phones that still report: a phone switched off kept its last battery level (#5547)
+        val uploaders = processedDeviceStatusData.activeUploaders
+        val uploaderItem = if (uploaders.isNotEmpty()) {
             var minBattery = 100
             var isCharging = false
-            for ((_, uploader) in processedDeviceStatusData.uploaderMap) {
+            for ((_, uploader) in uploaders) {
                 if (uploader.battery <= minBattery) {
                     minBattery = uploader.battery
                     isCharging = uploader.isCharging == true
@@ -1248,7 +1254,7 @@ class OverviewDataCacheImpl(
             // Match original format: "ᴪ 93%" or "93%"
             val minBatteryText = rh.gs(CoreUiStrings.units_format_percent, minBattery)
             val value = if (isCharging) rh.gs(CoreUiStrings.value_with_unit, "⚡", minBatteryText) else minBatteryText
-            val dialogText = processedDeviceStatusData.uploaderMap.entries.joinToString("\n") { (device, uploader) ->
+            val dialogText = uploaders.entries.joinToString("\n") { (device, uploader) ->
                 val line = rh.gs(InterfacesStrings.confirmation_line, device, rh.gs(CoreUiStrings.units_format_percent, uploader.battery))
                 if (uploader.isCharging == true) rh.gs(CoreUiStrings.value_with_unit, line, "⚡") else line
             }

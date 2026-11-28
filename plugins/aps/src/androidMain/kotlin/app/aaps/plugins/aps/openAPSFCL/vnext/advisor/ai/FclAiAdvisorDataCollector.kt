@@ -193,7 +193,12 @@ object FclAiAdvisorDataCollector {
                     ts = ts,
                     bg = num("bg_mmol") ?: return@forEachLine,
                     iobRatio = num("iob_ratio") ?: 0.0,
-                    bolus = num("bolus") ?: 0.0,
+                    // Real extra insulin of this cycle: the pump delivered basal + bolus minus the normal
+                    // basal of 5 minutes. The "bolus" column is only the small SMB part, FCLvNext gives
+                    // most insulin as a short, high temp basal. Old logs without these columns use "bolus".
+                    bolus = num("real_delivered_bolus_u")?.let { b ->
+                        maxOf(0.0, b + (num("real_delivered_basal_u") ?: 0.0) - (num("profile_basal_u_h") ?: 0.0) / 12.0)
+                    } ?: num("bolus") ?: 0.0,
                     cutLayer = col("top_cut_layer") ?: "",
                     minutesSinceMeal = num("minutes_since_meal_start") ?: -1.0
                 )
@@ -227,7 +232,7 @@ object FclAiAdvisorDataCollector {
         val notable = rows.sortedByDescending { it.ts }
             .filter { it.bolus > 1.0 && it.iobRatio >= 0.50 }
             .take(MAX_NOTABLE_EPISODES)
-            .map { "tijd=${it.ts} bg=${"%.1f".format(it.bg)} bolus=${"%.2f".format(it.bolus)}U iobRatio=${"%.2f".format(it.iobRatio)}" }
+            .map { "tijd=${it.ts} bg=${"%.1f".format(it.bg)} dosis=${"%.2f".format(it.bolus)}U iobRatio=${"%.2f".format(it.iobRatio)}" }
 
         val cutByMaxIob = rows.count { it.cutLayer == CUT_MAX_IOB }
         val cutByMaxSmb = rows.count { it.cutLayer == CUT_MAX_SMB }
@@ -257,6 +262,7 @@ object FclAiAdvisorDataCollector {
         val bgHalfHourAgo = sorted.lastOrNull { !it.ts.isAfter(start.ts.minusSeconds(30 * 60L)) }?.bg
         val change30 = bgHalfHourAgo?.let { start.bg - it }
         val bolus2h = before2h.sumOf { it.bolus }
+        val biggestStep = before2h.maxOfOrNull { it.bolus } ?: 0.0
         val maxIobRatio = before2h.maxOfOrNull { it.iobRatio }
         val topBrake = before2h.map { it.cutLayer }.filter { it.isNotBlank() && it != "NONE" }
             .groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
@@ -264,7 +270,8 @@ object FclAiAdvisorDataCollector {
         return "tijd=${start.ts} laagste=${"%.1f".format(lowest)} minutenOnder3.9=$lowMinutes" +
             " piekBg3uVoor=${peak3h?.let { "%.1f".format(it) } ?: "?"}" +
             " bgVerandering30minVoor=${change30?.let { "%+.1f".format(it) } ?: "?"}" +
-            " bolus2uVoor=${"%.2f".format(bolus2h)}U" +
+            " insulineAfgegeven2uVoor=${"%.2f".format(bolus2h)}U" +
+            " grootsteEnkeleDosis2uVoor=${"%.2f".format(biggestStep)}U" +
             " hoogsteIobRatio2uVoor=${maxIobRatio?.let { "%.2f".format(it) } ?: "?"}" +
             " maaltijdMinutenGeleden=${mealMin?.toInt() ?: "geen"}" +
             " vaakstRem2uVoor=${topBrake ?: "geen"}"

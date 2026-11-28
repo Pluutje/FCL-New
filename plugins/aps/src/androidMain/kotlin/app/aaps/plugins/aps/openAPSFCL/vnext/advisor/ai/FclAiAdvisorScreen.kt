@@ -253,7 +253,7 @@ fun FclAiAdvisorScreen(
                         Text("Automatisch verworpen (buiten bereik of onvoldoende onderbouwing):",
                              fontWeight = FontWeight.Bold)
                         rejected.forEach { s ->
-                            Text("• ${s.param}: ${s.rejectionReasonNl}",
+                            Text("• ${FclAiAdvisorRanges.byKey[s.param]?.labelNl ?: s.param}: ${s.rejectionReasonNl}",
                                  style = MaterialTheme.typography.bodySmall)
                         }
                     }

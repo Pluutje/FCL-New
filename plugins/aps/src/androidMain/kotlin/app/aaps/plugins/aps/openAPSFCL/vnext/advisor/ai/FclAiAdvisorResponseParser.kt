@@ -89,8 +89,8 @@ object FclAiAdvisorResponseParser {
             rejected = true, rejectionReasonNl = reasonNl
         )
 
-        if (spec == null) return rejected("Onbekende instelling '$param' — niet in toegestane lijst")
-        if (proposedValue.isNaN()) return rejected("Ontbrekende of ongeldige proposedValue")
+        if (spec == null) return rejected("Onbekende instelling, niet in de toegestane lijst")
+        if (proposedValue.isNaN()) return rejected("Geen geldige voorgestelde waarde")
         // Confidence floor: below this a suggestion is never shown as a card.
         if (confidence < FclAiAdvisorRanges.MIN_SUGGESTION_CONFIDENCE)
             return rejected(
@@ -104,7 +104,7 @@ object FclAiAdvisorResponseParser {
         if (reason.isBlank())
             return rejected("Geen onderbouwing opgegeven")
         if (evidence.isEmpty())
-            return rejected("Geen evidenceFields opgegeven — onderbouwing niet te verifiëren")
+            return rejected("Geen cijfers als onderbouwing opgegeven, dus niet te controleren")
 
         // Hard rule in code (the prompt says the same): with hypos in the period, nothing that
         // gives more insulin. Timing does not add insulin in total, so it is not on this list.

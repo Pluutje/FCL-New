@@ -4,13 +4,14 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 @Suppress("ConstPropertyName")
 object Versions {
 
+
     // On change edit aaps-ci.yml
     // 09/09/2026 (de gebruiker) — nieuw schema: "<upstream-versie><letter>-v<generatie>-v<buildnummer>"
     // (bv. upstream "4.0.1-dev-a" → "4.0.1a").
     // Het buildnummer loopt voortaan gelijk op met FCL_STATUS_VERSION (FCLvNextStatusFormatter.kt)
     // en FCL_CODE_VERSION (FCLvNext.kt) — alle drie samen ophogen bij elke FCLvNext-wijziging die
     // het waard is. Zichtbaar op het hoofdscherm via VersionOverlay.kt (config.VERSION_NAME).
-    const val appVersion = "4.0.1a-v11-v166"
+    const val appVersion = "4.0.1a-v11-v167"
 
     // BEVROREN OP 1598 (07/09/2026, de gebruiker) — NIET MEER OPHOGEN.
     //
@@ -41,7 +42,10 @@ object Versions {
     const val versionCode = 1598
 
     const val compileSdk = 37
-    const val minSdk = 30
+    // Compose 1.13 needs 37.1 or later. Set through `compileSdk { release(..) { minorApiLevel } }`,
+    // the one form both the plain Android and the multiplatform library DSL have.
+    const val compileSdkMinor = 1
+    const val minSdk = 31
     const val targetSdk = 35
     const val wearMinSdk = 30
     const val wearTargetSdk = 30

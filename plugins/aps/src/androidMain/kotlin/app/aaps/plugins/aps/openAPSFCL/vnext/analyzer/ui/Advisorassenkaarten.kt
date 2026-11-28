@@ -36,14 +36,14 @@ import java.time.Instant
  * van het verloop, en de toelichting bij de laatst gevonden diagnose
  * (via FclStrings.diagnoseTekst / frontloadTekst / vSignaalTekst).
  *
- * Bewuste keuze: alle vier kaarten gebruiken dezelfde tijdas (14 dagen),
+ * Bewuste keuze: alle vier kaarten gebruiken dezelfde tijdas (30 dagen),
  * zodat de relatieve leersnelheid tussen de assen direct vergelijkbaar is.
  * De exacte historische getallen zijn minder relevant dan het zichtbare
  * verloop — vandaar geen y-as-labels met veel decimalen, wel een duidelijk
  * min/max-bereik.
  */
 
-private const val HISTORY_DAYS = 14
+private const val HISTORY_DAYS = 30
 
 @Composable
 fun AdvisorAssenKaarten(
@@ -404,12 +404,14 @@ private fun Sparkline(
     val gridColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
 
     if (punten.size < 2) {
+        // One point only: the value did not change in the whole period. Show it as one flat
+        // line, so the user sees "stable" and does not think the graph is broken.
         Canvas(modifier = modifier) {
             drawLine(
-                color = gridColor,
+                color = if (punten.size == 1) lineColor else gridColor,
                 start = Offset(0f, size.height / 2),
                 end = Offset(size.width, size.height / 2),
-                strokeWidth = 1f
+                strokeWidth = if (punten.size == 1) 3f else 1f
             )
         }
         return

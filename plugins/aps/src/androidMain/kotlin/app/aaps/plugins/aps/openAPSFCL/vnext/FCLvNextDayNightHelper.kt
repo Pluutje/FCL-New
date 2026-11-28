@@ -34,6 +34,18 @@ class FCLvNextDayNightHelper(
         )
     }
 
+    /** Middle of the night window (NachtStart to OchtendStart of today) as a minute of the day. Used by the circadian ISF. */
+    fun nightMiddleMinute(): Int {
+        val ochtendStart = if (isWeekendDay(DateTime.now().dayOfWeek)) {
+            preferences.get(StringKey.OchtendStartWeekend)
+        } else {
+            preferences.get(StringKey.OchtendStart)
+        }
+        val (nachtUur, nachtMin) = parseTime(preferences.get(StringKey.NachtStart))
+        val (ochtendUur, ochtendMin) = parseTime(ochtendStart)
+        return CircadianIsf.nightMiddleMinute(nachtUur * 60 + nachtMin, ochtendUur * 60 + ochtendMin)
+    }
+
     /** Instance-gemak: leest de WeekendDagen-instelling zelf uit preferences. */
     fun isWeekendDay(dayOfWeek: Int): Boolean =
         isWeekendDay(dayOfWeek, preferences.get(StringKey.WeekendDagen))

@@ -26,9 +26,17 @@ import app.aaps.core.keys.StringKey
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.ui.compose.pickers.TimeWheelPicker
 import app.aaps.core.ui.compose.pickers.WeekDaySelector
+import app.aaps.plugins.aps.openAPSFCL.vnext.CircadianIsf
+import app.aaps.plugins.aps.openAPSFCL.vnext.CircadianIsfSettings
 import app.aaps.plugins.aps.openAPSFCL.vnext.FCL_STATUS_VERSION
+import app.aaps.plugins.aps.openAPSFCL.vnext.FCLvNextDayNightHelper
+import app.aaps.plugins.aps.openAPSFCL.vnext.FclProfileBridge
 import app.aaps.plugins.aps.openAPSFCL.vnext.FclTempTargetDoseSettings
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.DFLearner
+import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.GvpCalculator
+import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.LongTermHistory
+import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.TddStats
+import java.time.LocalDate
 import app.aaps.plugins.aps.openAPSFCL.vnext.database.FCLCycleLogRepository
 import app.aaps.plugins.aps.openAPSFCL.vnext.healthconnect.FclHealthConnectPermissions
 import app.aaps.plugins.aps.openAPSFCL.vnext.lang.FclStrings
@@ -99,6 +107,39 @@ fun FCLSettingsScreen(
     var nachtOvergangMinuten by remember {
         mutableStateOf(app.aaps.plugins.aps.openAPSFCL.vnext.FclNachtOvergangSettings.get(ctx))
     }
+    var circadianIsfOn by remember {
+        mutableStateOf(CircadianIsfSettings.isEnabled(ctx))
+    }
+    var circadianIsfAmplitude by remember {
+        mutableStateOf(CircadianIsfSettings.amplitudePct(ctx))
+    }
+    var expandedIsf by remember { mutableStateOf(false) }
+    var circadianIsfOwnMean by remember { mutableStateOf(CircadianIsfSettings.ownMeanIsfMmol(ctx)) }
+    // Profile ISF at every full hour (mmol/L per U), read from the active profile. Null when there is no profile.
+    // getProfile() is a suspend function, so it is read with produceState.
+    val isfChartProfile: List<Double>? by produceState<List<Double>?>(initialValue = null) {
+        value = FclProfileBridge.getProfileFunction()?.getProfile()?.let { p ->
+            (0 until 24).map { hour -> p.getIsfMgdlTimeFromMidnight(hour * 3600) / 18.0 }
+        }
+    }
+    // Reference ISF from the average TDD of the last 7 days (1800 rule of the dynamic ISF, at the target BG).
+    // The slider scale is made around this value, so a wrong ISF in the profile cannot limit the choice.
+    val isfTddReference: Pair<CircadianIsf.TddIndication, Double>? by produceState<Pair<CircadianIsf.TddIndication, Double>?>(initialValue = null) {
+        value = withContext(Dispatchers.IO) {
+            val days = LongTermHistory.load(ctx)
+            val today = LocalDate.now(GvpCalculator.zone)
+            val tdd = TddStats.average(TddStats.window(days, today, 1, 7))?.avg
+            val profile = FclProfileBridge.getProfileFunction()?.getProfile()
+            if (tdd == null || profile == null) null
+            else CircadianIsf.tddIndication(tdd, profile.getTargetLowMgdl(), profile.iCfg.peak)
+                ?.let { it to tdd }
+        }
+    }
+    // Average the Circadian ISF is made around: own value, else the 24 hour average of the profile
+    // (the same calculation as in DetermineBasalFCL).
+    val isfChartBase: Double = if (circadianIsfOwnMean > 0.0) circadianIsfOwnMean
+    else isfChartProfile?.average() ?: 4.0
+    val isfChartTrough: Int = FCLvNextDayNightHelper(preferences).nightMiddleMinute()
     var selectedLocale by remember {
         mutableStateOf(app.aaps.plugins.aps.openAPSFCL.vnext.lang.FclStrings.loadLocale(ctx))
     }
@@ -520,6 +561,150 @@ fun FCLSettingsScreen(
                 TextButton(onClick = { showNachtOvergangPicker = true }) {
                     Text("${nachtOvergangMinuten} min")
                 }
+            }
+
+        }
+
+        // Circadian ISF card: the ISF of the profile (or an own value) is used as the 24 hour average, the code
+        // makes a smooth day curve around it. Off = the profile ISF is used as it is.
+        FCLSection(
+            title = "📈 Circadian ISF",
+            expanded = expandedIsf,
+            onToggle = { expandedIsf = !expandedIsf }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Circadian ISF", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        if (circadianIsfOn)
+                            "Aan: de gemiddelde ISF (uit het profiel of een eigen waarde) geldt over 24 uur. " +
+                                "Daaromheen komt een dagcurve: het laagst midden in de nacht, het hoogst 12 uur later."
+                        else
+                            "Uit: de ISF uit het profiel wordt gebruikt zoals die is.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(onClick = {
+                    showInfo(
+                        "Circadian ISF",
+                        "Uit: FCL gebruikt de ISF uit het profiel, ook als die per uur verschilt.\n\n" +
+                            "Aan: FCL maakt uit één gemiddelde ISF een vloeiende dagcurve. De ISF is het laagst " +
+                            "(meer insuline per mmol/L) in het midden van de nachtperiode (tussen Nachtstart en " +
+                            "Ochtendstart) en het hoogst 12 uur later.\n\n" +
+                            "Het gemiddelde over 24 uur blijft precies de gekozen ISF: die uit het profiel, of een " +
+                            "eigen gemiddelde ISF met de schuif. Het profiel in AAPS zelf verandert niet.\n\n" +
+                            (isfTddReference?.let { (indication, tdd) ->
+                                "Indicatie voor een gemiddelde ISF met de dynamische-ISF-formule " +
+                                    "(aanpassingsfactor 0,5 tot 0,85): bij een gemiddelde TDD van ${"%.0f".format(tdd)} E per dag " +
+                                    "ongeveer ${"%.1f".format(indication.lowMmol)} tot ${"%.1f".format(indication.highMmol)} " +
+                                    "mmol/L per E. "
+                            } ?: "Er is nog te weinig TDD-data voor een indicatie. ") +
+                            "Dit is een grove schatting en geen advies. Een lagere ISF geeft meer insuline."
+                    )
+                }) {
+                    Icon(Icons.Default.Info, contentDescription = null,
+                         tint = MaterialTheme.colorScheme.primary)
+                }
+                Switch(
+                    checked = circadianIsfOn,
+                    onCheckedChange = {
+                        circadianIsfOn = it
+                        CircadianIsfSettings.setEnabled(ctx, it)
+                    }
+                )
+            }
+
+            if (circadianIsfOn) {
+                // Average ISF: slider from 0.5 to 2 times a reference. The reference is the ISF from the average TDD
+                // (1800 rule), so a wrong ISF in the profile cannot limit the choice. Without TDD data the 24 hour
+                // average of the profile is the reference. Without an own value the slider stands on the profile
+                // average (coerced into the range). Moving it sets an own value.
+                val profileMean = isfChartProfile?.average() ?: isfChartBase
+                val scaleReference = isfTddReference?.first?.scaleCenterMmol ?: profileMean
+                val meanLow = Math.round(scaleReference * 0.5 * 10) / 10.0
+                val meanHigh = Math.round(scaleReference * 2.0 * 10) / 10.0
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Circadian ISF: gemiddelde ISF", style = MaterialTheme.typography.bodyMedium)
+                    Text("${"%.1f".format(isfChartBase)} mmol/L per E", style = MaterialTheme.typography.bodyMedium)
+                }
+                Slider(
+                    value = isfChartBase.toFloat().coerceIn(meanLow.toFloat(), meanHigh.toFloat()),
+                    onValueChange = { v ->
+                        val rounded = Math.round(v * 10) / 10.0
+                        circadianIsfOwnMean = rounded
+                        CircadianIsfSettings.setOwnMeanIsfMmol(ctx, rounded)
+                    },
+                    valueRange = meanLow.toFloat()..meanHigh.toFloat(),
+                    steps = (Math.round((meanHigh - meanLow) * 10).toInt() - 1).coerceAtLeast(0)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (circadianIsfOwnMean > 0.0)
+                            "Eigen waarde. Het gemiddelde van het profiel is ${"%.1f".format(profileMean)}."
+                        else
+                            "Het gemiddelde van het profiel (${"%.1f".format(profileMean)}). Schuif om een eigen waarde te kiezen.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (circadianIsfOwnMean > 0.0) {
+                        TextButton(onClick = {
+                            circadianIsfOwnMean = 0.0
+                            CircadianIsfSettings.setOwnMeanIsfMmol(ctx, 0.0)
+                        }) { Text("Reset") }
+                    }
+                }
+
+                // The TDD indication is only in the info text (the "i" button) and sets the scale of the slider.
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Circadian ISF: amplitude", style = MaterialTheme.typography.bodyMedium)
+                    Text("$circadianIsfAmplitude%", style = MaterialTheme.typography.bodyMedium)
+                }
+                Slider(
+                    value = circadianIsfAmplitude.toFloat(),
+                    onValueChange = { v ->
+                        val pct = Math.round(v)
+                        circadianIsfAmplitude = pct
+                        CircadianIsfSettings.setAmplitudePct(ctx, pct)
+                    },
+                    valueRange = CircadianIsf.MIN_AMPLITUDE_PCT.toFloat()..CircadianIsf.MAX_AMPLITUDE_PCT.toFloat(),
+                    steps = CircadianIsf.MAX_AMPLITUDE_PCT - CircadianIsf.MIN_AMPLITUDE_PCT - 1
+                )
+                Text(
+                    "De ISF loopt van ${100 - circadianIsfAmplitude}% tot ${100 + circadianIsfAmplitude}% van het gemiddelde. " +
+                        "20% is de amplitude van een bewezen profiel.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            // Chart: profile ISF against the Circadian ISF.
+            if (circadianIsfOn) {
+                Spacer(modifier = Modifier.height(8.dp))
+                CircadianIsfChart(
+                    profileMmol = isfChartProfile,
+                    meanMmol = isfChartBase,
+                    troughMinute = isfChartTrough,
+                    amplitudePct = circadianIsfAmplitude
+                )
             }
         }
 
@@ -1265,7 +1450,7 @@ fun FCLSettingsScreen(
         AlertDialog(
             onDismissRequest = { showInfoDialog = false },
             title = { Text(infoDialogTitle) },
-            text = { Text(infoDialogText) },
+            text = { Text(infoDialogText, modifier = Modifier.verticalScroll(rememberScrollState())) },
             confirmButton = {
                 TextButton(onClick = { showInfoDialog = false }) {
                     Text(s.close)

@@ -30,12 +30,15 @@ import java.time.ZoneId
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
+import kotlinx.coroutines.runBlocking
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.plugins.aps.openAPSFCL.vnext.CircadianIsf
+import app.aaps.plugins.aps.openAPSFCL.vnext.CircadianIsfSettings
 import app.aaps.plugins.aps.openAPSFCL.vnext.FCLvNextDayNightHelper
 import app.aaps.plugins.aps.openAPSFCL.vnext.FclNachtOvergangSettings
 import app.aaps.plugins.aps.openAPSFCL.vnext.FclTempOverrideSettings
@@ -489,6 +492,31 @@ class DetermineBasalFCL @Inject constructor(
 
         // ISF correctie door activiteit
         sensMgdl /= (activity.insulinPercentage / 100.0)
+
+        // Circadian ISF (optional): the profile ISF is the 24 hour average, the day curve is made around it.
+        // Smooth cosine, no step. Off by default (then the profile ISF is used as it is).
+        if (CircadianIsfSettings.isEnabled(context)) {
+            // Own average ISF (optional): replaces the profile ISF as the 24 hour average.
+            val ownMeanMmol = CircadianIsfSettings.ownMeanIsfMmol(context)
+            if (ownMeanMmol > 0.0) {
+                sensMgdl = ownMeanMmol * 18.0 / (activity.insulinPercentage / 100.0)
+            } else {
+                // No own value: the 24 hour average of the profile ISF (24 hourly values, the same as the chart in
+                // Settings). With a flat profile this is the same as the ISF of now. With a profile that changes
+                // during the day, the value of "now" would be wrong as an average.
+                val profileMeanMgdl = runBlocking { profileFunction.getProfile() }
+                    ?.let { p -> (0 until 24).map { hour -> p.getIsfMgdlTimeFromMidnight(hour * 3600) }.average() }
+                if (profileMeanMgdl != null && profileMeanMgdl > 0.0) {
+                    sensMgdl = profileMeanMgdl / (activity.insulinPercentage / 100.0)
+                }
+            }
+            val minuteOfDay = DateTime(currentTime).minuteOfDay
+            sensMgdl *= CircadianIsf.factor(
+                minuteOfDay = minuteOfDay,
+                troughMinute = FCLvNextDayNightHelper(preferences).nightMiddleMinute(),
+                amplitudePct = CircadianIsfSettings.amplitudePct(context)
+            )
+        }
 
         // target correctie (mmol → mg/dL)
         // v148: the Tijdelijke aanpassing (override) can shift the target too (fades out like its percentage).
