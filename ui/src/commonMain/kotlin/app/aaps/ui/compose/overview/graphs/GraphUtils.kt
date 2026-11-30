@@ -887,7 +887,7 @@ fun rememberOverrideBandDecoration(minTimestamp: Long, spec: OverrideBandSpec?):
 /**
  * The second tier of the overview graphs, at a little more than half the strength of its colour: what
  * the loop calculates or guesses. On BG the basal, the SMBs and the profile switch, on the belt the COB
- * failover bar, and every series line on the graphs below BG (IOB, COB and the others). BG, boluses,
+ * failover dots, and every series line on the graphs below BG (IOB, COB and the others). BG, boluses,
  * carbs and meter values are the first tier, at full colour. A line that runs the whole width at full
  * colour has more ink than all the BG dots together, and drew the eye away from BG.
  */
