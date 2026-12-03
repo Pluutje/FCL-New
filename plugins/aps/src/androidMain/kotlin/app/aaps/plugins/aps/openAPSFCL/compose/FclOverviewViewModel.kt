@@ -9,6 +9,8 @@ import app.aaps.core.data.model.TE
 import app.aaps.core.interfaces.concurrent.withLock
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.iob.IobCobCalculator
+import app.aaps.core.interfaces.overview.graph.GraphDataPoint
+import app.aaps.core.interfaces.overview.graph.TargetLineData
 import app.aaps.core.interfaces.plugin.ActivePlugin
 import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.interfaces.profile.ProfileUtil
@@ -68,6 +70,10 @@ class FclOverviewViewModel(
         private const val DOSE_HISTORY_FETCH_MARGIN = 60
         private const val DOSE_HISTORY_LOOKBACK_MS = 3L * 24 * 60 * 60 * 1000L
         private const val BG_LOOKUP_MAX_GAP_MS = 10 * 60_000L
+
+        /** How far back the FCL target line is drawn, and the smallest change in the target that is a step. */
+        private const val TARGET_LINE_LOOKBACK_MS = 48L * 60 * 60 * 1000L
+        private const val TARGET_STEP_EPSILON = 0.001
     }
 
     private val _deviceState = MutableStateFlow(FclDeviceState())
@@ -79,11 +85,47 @@ class FclOverviewViewModel(
     private val _doseHistoryLoading = MutableStateFlow(false)
     val doseHistoryLoading: StateFlow<Boolean> = _doseHistoryLoading.asStateFlow()
 
+    /**
+     * The target FCLvNext used in each cycle, as a step line for the BG graph. Unlike the AAPS target line
+     * it includes the shifts of the activity monitor and of the temporary override.
+     */
+    private val _fclTargetLine = MutableStateFlow(TargetLineData(emptyList()))
+    val fclTargetLine: StateFlow<TargetLineData> = _fclTargetLine.asStateFlow()
+
     init {
         refresh()
     }
 
+    private fun loadFclTargetLine() {
+        viewModelScope.launch {
+            val now = dateUtil.now()
+            val rows = withContext(Dispatchers.IO) {
+                cycleLogRepository.getSince(now - TARGET_LINE_LOOKBACK_MS)
+            }
+            val units = profileUtil.units
+            val points = mutableListOf<GraphDataPoint>()
+            var previous: Double? = null
+            for (row in rows.sortedBy { it.timestampMs }) {
+                val target = row.glucoseIob.target
+                if (!target.isFinite() || target <= 0.0) continue
+                val value = profileUtil.fromMmolToUnits(target, units)
+                // A step: first the old value up to this moment, then the new value
+                if (previous != null && abs(value - previous) > TARGET_STEP_EPSILON) {
+                    points += GraphDataPoint(row.timestampMs, previous)
+                }
+                if (previous == null || abs(value - previous) > TARGET_STEP_EPSILON) {
+                    points += GraphDataPoint(row.timestampMs, value)
+                    previous = value
+                }
+            }
+            // Run on to now with the last value, so the line does not end at the last change
+            if (previous != null && points.isNotEmpty()) points += GraphDataPoint(maxOf(now, points.last().timestamp), previous)
+            _fclTargetLine.value = TargetLineData(points)
+        }
+    }
+
     fun refresh() {
+        loadFclTargetLine()
         viewModelScope.launch {
             val sensorChange = withContext(Dispatchers.IO) {
                 persistenceLayer.getLastTherapyRecordUpToNow(TE.Type.SENSOR_CHANGE)

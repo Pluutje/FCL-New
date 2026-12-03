@@ -27,6 +27,7 @@ fun FclExperimentScreen() {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         GroepMaaltijdStartKaart(context)
+        NewMealPaybackKaart(context)
         GroepRemmenLosserKaart(context)
         GroepVoorzichtigKaart(context)
         InsulinTimingKaart(context)

@@ -47,12 +47,4 @@ class EarlyExperimentWeightsTest {
     fun `threshold never goes below the tested minimum`() {
         assertThat(EarlyExperimentWeights.peakStartThreshold(3.0)).isEqualTo(7.5)
     }
-
-    @Test
-    fun `old threshold is moved to the same strength`() {
-        assertThat(EarlyExperimentWeights.percentFromOldThreshold(9.0)).isEqualTo(0)
-        assertThat(EarlyExperimentWeights.percentFromOldThreshold(8.6)).isEqualTo(40)
-        assertThat(EarlyExperimentWeights.percentFromOldThreshold(8.0)).isEqualTo(100)
-        assertThat(EarlyExperimentWeights.percentFromOldThreshold(7.5)).isEqualTo(150)
-    }
 }

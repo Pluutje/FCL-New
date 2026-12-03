@@ -12,7 +12,7 @@ import kotlinx.coroutines.launch
  * Personal insulin per rise, and the maths for a limit per rise.
  *
  * The limit "per rise" itself (own card, levels) was removed on 8/11/2026: it did not show a benefit. What is left is
- * used by [FastMealCap] (the experiment "Snelle stijging"):
+ * used by the personal reference (the experiment "Snelle stijging" that used the limit was removed on 3/12/2026):
  *
  *  - Room (U) = capFactor x reference (U per mmol/L) x rise so far (mmol/L) + margin (U) - insulin given since the start of the rise.
  *  - The dose is multiplied by `smooth01(room / dose)`: nothing changes when there is room for the whole dose, and the dose

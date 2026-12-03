@@ -68,19 +68,19 @@ internal fun StrengthSectie(
         value = shown,
         onValueChange = { shown = it },
         onValueChangeFinished = {
-            val step = ExperimentStrengths.STEP_PERCENT
-            val target = ((shown / step).roundToInt() * step).coerceIn(0, ExperimentStrengths.MAX_PERCENT)
+            val step = experiment.stepPercent
+            val target = ((shown / step).roundToInt() * step).coerceIn(0, experiment.maxPercent)
             shown = target.toFloat()
             if (target == saved) return@Slider
-            if (ExperimentStrengths.needsPin(saved, target)) {
+            if (ExperimentStrengths.needsPin(experiment, saved, target)) {
                 pending = target
             } else {
                 ExperimentStrengths.setPercent(context, experiment, target)
                 onSaved(target)
             }
         },
-        valueRange = 0f..ExperimentStrengths.MAX_PERCENT.toFloat(),
-        steps = ExperimentStrengths.MAX_PERCENT / ExperimentStrengths.STEP_PERCENT - 1
+        valueRange = 0f..experiment.maxPercent.toFloat(),
+        steps = experiment.maxPercent / experiment.stepPercent - 1
     )
 
     belowSlider()

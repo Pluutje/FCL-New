@@ -1305,11 +1305,11 @@ private const val NIEUWE_MAALTIJD_DECLINE_SLOPE_MAX = -1.0      // mmol/u — re
 private const val NIEUWE_MAALTIJD_DECLINE_DELTA5M_MAX = -0.15   // mmol/5m — alternatieve trog-voorwaarde
 private const val NIEUWE_MAALTIJD_DECLINE_MIN_MINUTES = 20.0    // min. aaneengesloten daal-tijd vereist
 private const val NIEUWE_MAALTIJD_DECLINE_MIN_DROP = 1.0        // mmol — min. daling t.o.v. het lokale hoogtepunt sinds de trog-start
-private const val NIEUWE_MAALTIJD_SLOPE_MIN = 3.0               // mmol/u — HUIDIGE steilheid (niet opgehoopt) vereist voor bevestiging
-private const val NIEUWE_MAALTIJD_RECENT_SLOPE_MIN = 4.0        // mmol/u — fast-lane bevestiging van dezelfde, echte stijging
-private const val NIEUWE_MAALTIJD_IOB_MAX = 0.30                // reset alleen toestaan als er nog niet te veel IOB van de vorige maaltijd over is
+// 3/12/2026: the hard gates on slope (3.0), recentSlope (4.0) and iobRatio (0.30) are now a gradual weight, see NewMealReset.
 private const val NIEUWE_MAALTIJD_COMMIT_NR_MIN = 4             // alleen relevant als het gewone eenmalige mechanisme (vroegeStijgingBevestigd) al aantoonbaar verbruikt is
-private const val NIEUWE_MAALTIJD_COOLDOWN_MIN = 30             // min. minuten tussen twee nieuwe-maaltijd-resets (voorkomt herhaald vuren binnen dezelfde stijging)
+private const val NEW_MEAL_FULL_WEIGHT = 0.999       // from this weight the reset is the full, old one
+private const val NEW_MEAL_MIN_WEIGHT = 0.02         // below this weight nothing is changed
+private const val NIEUWE_MAALTIJD_COOLDOWN_MIN = 30            // min. minuten tussen twee nieuwe-maaltijd-resets (voorkomt herhaald vuren binnen dezelfde stijging)
 
 // ── Vroege dosis bij bevestigde stijging (12/10/2026) ─────────────────────
 // Idee: dezelfde insuline, maar eerder. Na de eerste commit knijpt de taper-clamp
@@ -5760,7 +5760,7 @@ class FCLvNext(
     // "vNN-jjjj-mm-dd-uumm" (aanmaaktijdstip, geen omschrijving; die van
     // eerdere versies raakten toch achter). Alleen als het écht relevant
     // is een korte omschrijving toevoegen.
-    private val FCL_CODE_VERSION = "v170-2026-12-01-1800"
+    private val FCL_CODE_VERSION = "v171-2026-12-03-1800"
 
     // ── Restart-detectie (16/07/2026) ─────────────────────────────────
     // true op precies de EERSTE cyclus na het (her)starten van dit class-
@@ -5809,10 +5809,16 @@ class FCLvNext(
     // verandert dus niets totdat de gebruiker bewust verlaagt.
     // 8/11/2026: the setting is now a strength (0 to 150 percent, 0 = 9,0 as before). The threshold drops
     // 1,0 mmol/L per 100 percent, never below 7,5 (see EarlyExperimentWeights).
-    private fun getWatchingPeakStartThreshold(): Double =
-        EarlyExperimentWeights.peakStartThreshold(
-            ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.EARLY_ALERT)
-        )
+    private fun getWatchingPeakStartThreshold(consistency: Double): Double =
+        EarlyExperimentWeights.peakStartThreshold(earlyAlertStrength(consistency))
+
+    /** 3/12/2026: the fixed strength of EARLY_ALERT moves a little with the trend reliability. See [DynamicStrength]. */
+    private fun earlyAlertStrength(consistency: Double): Double =
+        DynamicStrength.around(ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.EARLY_ALERT), consistency)
+
+    /** 3/12/2026: the fixed strength of COVER_DECAY moves a little with the trend reliability. See [DynamicStrength]. */
+    private fun coverDecayStrength(consistency: Double): Double =
+        DynamicStrength.around(ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.COVER_DECAY), consistency)
 
     // ── AIGF-instellingen (14/07/2026) ────────────────────────────────
     // Bewust EIGEN, niet-expert SharedPreferences-bestand: de AIGF-instellingen horen thuis in de
@@ -6548,7 +6554,7 @@ class FCLvNext(
     // had willen geven) — sustainedHighSlopeMinutes is een opgehoopt, dus
     // TRAAG signaal dat nog "waar" kan zijn terwijl de stijging feitelijk al
     // aan het pieken/omslaan is. Vervangen door een eis dat de HUIDIGE
-    // steilheid zelf hoog is (NIEUWE_MAALTIJD_SLOPE_MIN/RECENT_SLOPE_MIN) —
+    // steilheid zelf hoog is (nu een vloeiend gewicht, zie NewMealReset) —
     // daarmee vielen alle 3 risicovolle momenten vanzelf af, en bleven 4
     // over die stuk voor stuk kloppen met het echte vervolgverloop (BG bleef
     // in 3 van de 4 gevallen nog fors doorstijgen na het triggermoment).
@@ -6566,6 +6572,18 @@ class FCLvNext(
     private var declineStreakLastUpdateAt: DateTime? = null
     private var nieuweMaaltijdTrogBevestigd: Boolean = false
     private var lastNieuweMaaltijdResetAt: DateTime? = null
+
+    // 3/12/2026: true after a partial new-meal reset, so the next cycles can finish it. The counter is lower
+    // then, and the "enough commits" gate would stop it. Cleared when the trough flag is cleared.
+    private var newMealBlendActive: Boolean = false
+
+    // NewMealPayback (3/12/2026): the advance balance (U) that the gradual reset gave and that later doses of the same
+    // rise take back, and when it was last raised. The two "ThisCycle" values are set in the reset block and read
+    // where the dose is cut, so they are set to 0 at the start of every cycle.
+    private var newMealBalanceU: Double = 0.0
+    private var newMealBalanceAt: DateTime? = null
+    private var newMealWeightThisCycle: Double = 0.0
+    private var newMealAdvanceShareThisCycle: Double = 0.0
 
     // ── Snelle-afremming guard ───────────────────────────────────────────
     // rapidDecelLocked/rapidDecelConfirm: bijgewerkt door
@@ -7066,14 +7084,13 @@ class FCLvNext(
                 if (
                     peakEstimator.active &&
                     ctx.consistency >= config.minConsistency &&
-                    predictedPeak >= getWatchingPeakStartThreshold() &&
+                    predictedPeak >= getWatchingPeakStartThreshold(ctx.consistency) &&
                     strongRise
                 ) {
                     peakEstimator.state = PeakPredictionState.WATCHING
                     peakEstimator.confirmCounter = 0
                     // 15/11/2026, log only: watching started only because of the lower threshold of the experiment.
-                    val alertStrength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.EARLY_ALERT)
-                    if (EarlyExperimentLog.alertHit(predictedPeak, alertStrength)) {
+                    if (EarlyExperimentLog.alertHit(predictedPeak, earlyAlertStrength(ctx.consistency))) {
                         EarlyExperimentLog.addEvent(context, EarlyExperimentLog.Event(System.currentTimeMillis(), 0.0, 1))
                     }
                 }
@@ -7260,7 +7277,7 @@ class FCLvNext(
     ): Double {
         coverDecayAppliedThisCycle = true
         val result = CoverDecay.calculate(
-            strength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.COVER_DECAY),
+            strength = coverDecayStrength(ctx.consistency),
             dayWeight = 1.0 - ctx.input.nightTransitionFraction,
             refUPerMmol = InsulinBudget.reference(context),
             commitNr = commitNr,
@@ -7379,7 +7396,7 @@ class FCLvNext(
      */
     private fun coverStepBrake(ctx: FCLvNextContext, original: Double): Double {
         stepBrakeOriginalThisCycle = original
-        val strength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.COVER_DECAY)
+        val strength = coverDecayStrength(ctx.consistency)
         if (strength <= 0.0 || original >= 0.999) return original
         val ref = InsulinBudget.reference(context)
         if (ref.isNaN() || ref <= 0.0) return original
@@ -7399,7 +7416,7 @@ class FCLvNext(
      * VerifyError before.
      */
     private fun coverOmslagScale(ctx: FCLvNextContext): Double {
-        val strength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.COVER_DECAY)
+        val strength = coverDecayStrength(ctx.consistency)
         if (strength <= 0.0) return 1.0
         val ref = InsulinBudget.reference(context)
         if (ref.isNaN() || ref <= 0.0) return 1.0
@@ -7445,6 +7462,8 @@ class FCLvNext(
         explosiveRiseMulThisCycle = 1.0
         explosiveRiseActiveThisCycle = false
         projectedMinNoInsulinThisCycle = -1.0
+        newMealWeightThisCycle = 0.0
+        newMealAdvanceShareThisCycle = 0.0
         tempOverrideActiveThisCycle = false
         tempOverrideTargetPctThisCycle = 100
         tempOverrideEffectiveMulThisCycle = 1.0
@@ -9819,15 +9838,44 @@ class FCLvNext(
                 val nieuweMaaltijdCooldownOver =
                     lastNieuweMaaltijdResetAt == null ||
                         minutesSince(lastNieuweMaaltijdResetAt, now) >= NIEUWE_MAALTIJD_COOLDOWN_MIN
-                val nieuweMaaltijdHerkend =
-                    nieuweMaaltijdTrogBevestigd &&
+                // 3/12/2026: the reset is gradual now, see NewMealReset. A weight from 0 to 1 replaces the hard
+                // gates on slope, recentSlope and iobRatio. At weight 1 it is the old full reset.
+                if (!nieuweMaaltijdTrogBevestigd) newMealBlendActive = false
+                val nieuweMaaltijdWeight =
+                    if (nieuweMaaltijdTrogBevestigd &&
                         nieuweMaaltijdCooldownOver &&
-                        ctx.slope >= NIEUWE_MAALTIJD_SLOPE_MIN &&
-                        ctx.recentSlope >= NIEUWE_MAALTIJD_RECENT_SLOPE_MIN &&
                         ctx.consistency >= config.episodeMinConsistency &&
-                        ctx.iobRatio <= NIEUWE_MAALTIJD_IOB_MAX &&
-                        episodeCommitCount + 1 > NIEUWE_MAALTIJD_COMMIT_NR_MIN
+                        (episodeCommitCount + 1 > NIEUWE_MAALTIJD_COMMIT_NR_MIN || newMealBlendActive)
+                    ) NewMealReset.weight(ctx.slope, ctx.recentSlope, ctx.iobRatio) else 0.0
+                val nieuweMaaltijdHerkend = nieuweMaaltijdWeight >= NEW_MEAL_FULL_WEIGHT
+                if (!nieuweMaaltijdHerkend && nieuweMaaltijdWeight > NEW_MEAL_MIN_WEIGHT) {
+                    // Partial: give back a share of the old meal's counters. Hypo brakes and debt are NOT touched
+                    // here, only the full reset does that.
+                    val w = nieuweMaaltijdWeight
+                    val oldCount = episodeCommitCount
+                    val oldDecay = lastKnownLateDecayMul
+                    episodeCommitCount = NewMealReset.scaledCount(episodeCommitCount, w)
+                    episodeCommitWeightSum *= (1.0 - w)
+                    // The boost budget is kept on purpose: it is what makes later commits smaller (see budgetDecay).
+                    episodePeakCommitU *= (1.0 - w)
+                    lastKnownLateDecayMul = NewMealReset.blend(lastKnownLateDecayMul, 1.0, w)
+                    newMealBlendActive = true
+                    newMealWeightThisCycle = w
+                    newMealAdvanceShareThisCycle = NewMealPayback.advanceShare(
+                        oldDecay, lastKnownLateDecayMul, NewMealReset.oldRuleMet(ctx.slope, ctx.recentSlope, ctx.iobRatio)
+                    )
+                    status.append(
+                        "NIEUWE MAALTIJD GEDEELTELIJK (w=${"%.2f".format(w)}): teller $oldCount→$episodeCommitCount, " +
+                            "late_decay ${"%.2f".format(oldDecay)}→${"%.2f".format(lastKnownLateDecayMul)}, " +
+                            "slope=${"%.2f".format(ctx.slope)} rSlope=${"%.2f".format(ctx.recentSlope)} " +
+                            "iobR=${"%.2f".format(ctx.iobRatio)}\n"
+                    )
+                }
                 if (nieuweMaaltijdHerkend) {
+                    newMealBlendActive = false
+                    // A full reset is what the old rule did too (nothing moved forward): weight 1, no advance
+                    newMealWeightThisCycle = 1.0
+                    newMealAdvanceShareThisCycle = 0.0
                     status.append(
                         "NIEUWE MAALTIJD HERKEND (na trog): episodeCommitCount " +
                             "${episodeCommitCount}→0, lateDecayMul→1.0 (was " +
@@ -11667,32 +11715,46 @@ class FCLvNext(
             logRow.guardPeakLimited = true
         }
 
-        // ── Proef "Snelle stijging" (6/11/2026) ─────────────────────────────────────────
-        // De algemene "Begrenzing per stijging" is op 8/11/2026 verwijderd (geen aantoonbare winst). Dit extra plafond
-        // voor snelle maaltijden (standaard uit) gebruikt dezelfde persoonlijke referentie en hetzelfde begin van de
-        // stijging. Zie FastMealCap. Glijdend, alleen omlaag, en vóór de post-hypo-rem.
+        // ── Voorschot terugnemen (3/12/2026) ────────────────────────────────────────────
+        // Zie NewMealPayback. De geleidelijke nieuwe-maaltijd-reset geeft eerder insuline dan de oude regel. Dat deel is
+        // een voorschot. Latere doses van dezelfde stijging worden met dat voorschot (plus de extra van de gebruiker)
+        // verlaagd. Alleen omlaag, nooit onder 10% van de dosis.
         run {
-            val fastStrength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.FAST_MEAL)
-            if (fastStrength <= 0.0 || commandedDose <= 0.0) return@run
-            val budgetHistory = ctx.input.bgHistory.map { it.first.millis to it.second }
-            val budgetBase = InsulinBudget.riseBase(budgetHistory, now.millis, ctx.input.bgNow) ?: return@run
-            // De insuline sinds het begin van de stijging komt uit recentEpisodeCommits: een lijst van 90 minuten
-            // die op schijf wordt bewaard (overleeft een herstart of update). deliveryHistory is te kort (7 doses).
-            val budgetSinceMs = budgetBase.second - 2 * 60_000L
-            val budgetGivenU = recentEpisodeCommits.filter { it.first.millis >= budgetSinceMs }.sumOf { it.second }
-            val fastBefore = commandedDose
-            val fast = FastMealCap.calculate(
-                fastStrength, InsulinBudget.reference(context), fastBefore,
-                ctx.input.bgNow - budgetBase.first, budgetGivenU, ctx.recentSlope
-            )
-            if (fast.limitedU < fastBefore - 1e-9) {
-                commandedDose = fast.limitedU
-                FastMealCap.record(context, now.millis, fastBefore, fast)
-                status.append(
-                    "SNELLE-MAALTIJD-BEGRENZING: ${"%.2f".format(fastBefore)}→${"%.2f".format(fast.limitedU)}U " +
-                        "(ruimte ${"%.2f".format(fast.roomU)}U)\n"
+            val nowMs = now.millis
+            val last = newMealBalanceAt
+            if (newMealBalanceU > 0.0 &&
+                ((last != null && nowMs - last.millis > NewMealPayback.EXPIRE_MINUTES * 60_000L) || activeMealEpisodeId == -1L)
+            ) {
+                newMealBalanceU = 0.0
+                newMealBalanceAt = null
+            }
+            var advanceU = 0.0
+            var paybackU = 0.0
+            if (newMealAdvanceShareThisCycle > NewMealPayback.ADVANCE_SHARE_MIN && commandedDose > 0.0) {
+                advanceU = commandedDose * newMealAdvanceShareThisCycle
+                newMealBalanceU += advanceU
+                newMealBalanceAt = now
+            } else if (newMealWeightThisCycle <= NEW_MEAL_MIN_WEIGHT && newMealBalanceU > 0.0 && commandedDose > 0.0) {
+                val extra = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.NEWMEAL_PAYBACK)
+                val before = commandedDose
+                val back = NewMealPayback.payback(before, newMealBalanceU, extra)
+                if (back.cutU > 1e-9) {
+                    paybackU = back.cutU
+                    commandedDose = before - back.cutU
+                    newMealBalanceU = back.balanceAfterU
+                    status.append(
+                        "VOORSCHOT TERUGNEMEN: ${"%.2f".format(before)}→${"%.2f".format(commandedDose)}U " +
+                            "(saldo ${"%.2f".format(newMealBalanceU)}U, extra ${"%.0f".format(extra * 100)}%)\n"
+                    )
+                    doseCutTrace.mark("NEWMEAL_PAYBACK", commandedDose)
+                }
+            }
+            // The CSV columns come from these events (merged at export), so the log row is not touched.
+            if (newMealWeightThisCycle > NEW_MEAL_MIN_WEIGHT || advanceU > 0.0 || paybackU > 0.0) {
+                NewMealPayback.addEvent(
+                    context,
+                    NewMealPayback.Event(nowMs, newMealWeightThisCycle, advanceU, paybackU, newMealBalanceU)
                 )
-                doseCutTrace.mark("FAST_MEAL_CAP", commandedDose)
             }
         }
 

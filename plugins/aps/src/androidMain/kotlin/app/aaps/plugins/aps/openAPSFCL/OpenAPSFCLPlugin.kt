@@ -43,6 +43,7 @@ import app.aaps.core.interfaces.profile.Profile
 import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.interfaces.profile.ProfileUtil
 import app.aaps.core.interfaces.profiling.Profiler
+import app.aaps.core.interfaces.queue.CommandQueue
 import app.aaps.core.interfaces.resources.ResourceHelper
 import app.aaps.core.interfaces.rx.bus.RxBus
 import app.aaps.core.interfaces.rx.events.EventAPSCalculationFinished
@@ -72,6 +73,14 @@ import app.aaps.core.ui.compose.preference.PreferenceSubScreenDef
 import app.aaps.plugins.aps.R
 import app.aaps.plugins.aps.events.EventOpenAPSUpdateGui
 import app.aaps.plugins.aps.events.EventResetOpenAPSGui
+import app.aaps.plugins.aps.openAPSFCL.vnext.TempBasalWatchdog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import app.aaps.core.ui.compose.icons.IcPluginOpenAPS
 import app.aaps.core.interfaces.aps.oapsProfileFCL
@@ -157,7 +166,10 @@ open class OpenAPSFCLPlugin @Inject constructor(
     // FCLSettingsScreen.kt, niet via Compose's LocalContext.current bereikbaar omdat
     // overviewOverride een gewone property is, geen @Composable). Metro injecteert de
     // Application-context hier rechtstreeks — zelfde patroon als DetermineBasalFCL.kt.
-    private val context: Context
+    private val context: Context,
+    // 03/12/2026 — alleen nodig voor de timer die een hoge tijdelijke basaal annuleert als er geen nieuwe
+    // cyclus komt (zie TempBasalWatchdog). Zelfde AppScope-singleton als LoopPlugin gebruikt.
+    private val commandQueue: CommandQueue
 ) : PluginBaseWithPreferences(
     PluginDescription()
         .mainType(PluginType.APS)
@@ -235,6 +247,42 @@ open class OpenAPSFCLPlugin @Inject constructor(
     // glucosedata worden overgeslagen (geen herhaalde ingreep nodig/gewenst).
     private var lastCycleHadMissingGlucose: Boolean = false
 
+    // 03/12/2026 — timer die een hoge tijdelijke basaal annuleert als er geen nieuwe cyclus komt. Zie
+    // TempBasalWatchdog voor de reden en de berekening. Eén lopende timer tegelijk: een nieuwe cyclus
+    // (invoke) zet hem uit, het einde van een cyclus met een hoge rate start hem opnieuw.
+    private val watchdogScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var watchdogJob: Job? = null
+
+    private fun armTempBasalWatchdog(cycleStartMs: Long, rateUh: Double) {
+        val waitMs = TempBasalWatchdog.waitMillis(rateUh) ?: return
+        watchdogJob?.cancel()
+        watchdogJob = watchdogScope.launch {
+            try {
+                delay(waitMs)
+                val nowMs = dateUtil.now()
+                val profile = profileFunction.getProfile(nowMs)
+                val tb = processedTbrEbData.getTempBasalIncludingConvertedExtended(nowMs)
+                val runningRate = if (tb != null && profile != null) tb.convertedToAbsolute(nowMs, profile) else 0.0
+                // Niets te annuleren als er geen hoge temp meer loopt (bv. al vervangen of stopgezet).
+                if (runningRate < TempBasalWatchdog.MIN_RATE_UH) return@launch
+                aapsLogger.warn(
+                    LTag.APS,
+                    "FCL watchdog: geen nieuwe cyclus na ${"%.1f".format(waitMs / 60_000.0)} min, " +
+                        "tijdelijke basaal van $runningRate U/u wordt geannuleerd"
+                )
+                TempBasalWatchdog.addEvent(
+                    context,
+                    TempBasalWatchdog.Event(cycleStartMs, runningRate, waitMs / 60_000.0)
+                )
+                commandQueue.cancelTempBasal(enforceNew = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                aapsLogger.error(LTag.APS, "FCL watchdog mislukt: ${e.message}")
+            }
+        }
+    }
+
     override fun getGlucoseStatusData(allowOldData: Boolean): GlucoseStatus? =
         glucoseStatusCalculatorFCL.getGlucoseStatusData(allowOldData)
 
@@ -279,6 +327,9 @@ open class OpenAPSFCLPlugin @Inject constructor(
     override suspend fun invoke(initiator: String, tempBasalFallback: Boolean) {
         aapsLogger.debug(LTag.APS, "invoke from $initiator tempBasalFallback: $tempBasalFallback")
         lastAPSResult = null
+        // Er is een nieuwe cyclus: de timer van de vorige cyclus is niet meer nodig.
+        watchdogJob?.cancel()
+        watchdogJob = null
         val glucoseStatus = glucoseStatusProvider.glucoseStatusData
         val profile = profileFunction.getProfile()
         val pump = activePlugin.activePump
@@ -522,6 +573,7 @@ open class OpenAPSFCLPlugin @Inject constructor(
 
             lastAPSResult = determineBasalResult
             lastAPSRun = now
+            armTempBasalWatchdog(now, rt.rate ?: 0.0)
 
             aapsLogger.debug(LTag.APS, "FCL variableSens mg/dl: $usedIsfMgdl | profile sens mg/dl: ${oapsProfile.sens}")
             rxBus.send(EventAPSCalculationFinished())

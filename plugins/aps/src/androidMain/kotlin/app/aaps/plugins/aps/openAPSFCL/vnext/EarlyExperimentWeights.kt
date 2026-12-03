@@ -44,10 +44,6 @@ object EarlyExperimentWeights {
     fun peakStartThreshold(strength: Double): Double =
         (PEAK_START_DEFAULT - PEAK_DROP_AT_100 * strength.coerceAtLeast(0.0)).coerceIn(PEAK_START_MIN, PEAK_START_DEFAULT)
 
-    /** Strength in percent that gives the same threshold as an old absolute setting. For the move of old values. */
-    fun percentFromOldThreshold(threshold: Double): Int =
-        Math.round((PEAK_START_DEFAULT - threshold.coerceIn(PEAK_START_MIN, PEAK_START_DEFAULT)) / PEAK_DROP_AT_100 * 10.0).toInt() * 10
-
     private fun smooth01(x: Double): Double {
         val t = x.coerceIn(0.0, 1.0)
         return t * t * (3.0 - 2.0 * t)

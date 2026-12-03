@@ -9,7 +9,9 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.FclActiveConfigBridge
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyBoostCap
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyExperimentLog
 import app.aaps.plugins.aps.openAPSFCL.vnext.IobRelativeLog
-import app.aaps.plugins.aps.openAPSFCL.vnext.FastMealCap
+import app.aaps.plugins.aps.openAPSFCL.vnext.NewMealPayback
+import app.aaps.plugins.aps.openAPSFCL.vnext.RiseStats
+import app.aaps.plugins.aps.openAPSFCL.vnext.TempBasalWatchdog
 import app.aaps.plugins.aps.openAPSFCL.vnext.FlatHighCorrection
 import app.aaps.plugins.aps.openAPSFCL.vnext.OverrideBrakeScale
 import app.aaps.plugins.aps.openAPSFCL.vnext.SlowRiseSupport
@@ -807,11 +809,12 @@ class FCLCycleLogRepository @Inject constructor(
         val flatEvents = try { FlatHighCorrection.loadEvents(context) } catch (_: Exception) { emptyList() }
         val ovrBrakeEvents = try { OverrideBrakeScale.loadEvents(context) } catch (_: Exception) { emptyList() }
         val slowRiseEvents = try { SlowRiseSupport.loadEvents(context) } catch (_: Exception) { emptyList() }
-        val fastCapEvents = try { FastMealCap.loadEvents(context) } catch (_: Exception) { emptyList() }
         val coverDecayEvents = try { CoverDecay.loadEvents(context) } catch (_: Exception) { emptyList() }
         val doseCutEvents = try { DoseCutLog.loadEvents(context) } catch (_: Exception) { emptyList() }
         val earlyExperimentEvents = try { EarlyExperimentLog.loadEvents(context) } catch (_: Exception) { emptyList() }
         val iobRelativeEvents = try { IobRelativeLog.loadEvents(context) } catch (_: Exception) { emptyList() }
+        val newMealEvents = try { NewMealPayback.loadEvents(context) } catch (_: Exception) { emptyList() }
+        val watchdogEvents = try { TempBasalWatchdog.loadEvents(context) } catch (_: Exception) { emptyList() }
         // The personal reference as it is now (it changes slowly), for the relative cover column.
         val coverReference = try { InsulinBudget.reference(context) } catch (_: Exception) { Double.NaN }
 
@@ -843,11 +846,29 @@ class FCLCycleLogRepository @Inject constructor(
                         persist?.persistentCounter ?: 0, persist?.doseU ?: 0.0,
                         persist?.escalationFactor ?: 1.0, persist?.reason ?: "",
                         capEvents, flatEvents, ovrBrakeEvents,
-                        slowRiseEvents, fastCapEvents, coverDecayEvents, doseCutEvents, coverReference, earlyExperimentEvents, iobRelativeEvents
+                        slowRiseEvents, coverDecayEvents, doseCutEvents, coverReference, earlyExperimentEvents, iobRelativeEvents,
+                        newMealEvents, watchdogEvents
                     )
                 )
                 writer.newLine()
             }
+        }
+
+        // Statistics per rise (3/12/2026): second file, made from the same rows. See RiseStats.
+        try {
+            val samples = rows.map {
+                RiseStats.Sample(it.timestampMs, it.glucoseIob.bg, it.glucoseIob.iob, it.delivery.finalDose, it.trends.recentSlope)
+            }
+            File(dir, "FCLvNext_Stijgingen.csv").bufferedWriter().use { w ->
+                w.write(RiseStats.header(sep))
+                w.newLine()
+                RiseStats.find(samples).forEach { r ->
+                    w.write(RiseStats.line(sep, r, fmt.format(java.time.Instant.ofEpochMilli(r.startMs)), newMealEvents))
+                    w.newLine()
+                }
+            }
+        } catch (e: Exception) {
+            // The rise statistics are extra: never break the main export
         }
     }
 
@@ -955,7 +976,7 @@ private fun csvHeader(sep: String): String = listOf(
     "early_uncapped_u", "early_cap_u", "early_cover_weight",
     "flat_high_u", "flat_high_excess", "flat_high_weight",
     "ovr_brake_severity", "ovr_brake_portion_cut_u",
-    "slow_rise_u", "slow_rise_weight", "fast_cap_cut_u",
+    "slow_rise_u", "slow_rise_weight",
     // ── COVER DECAY (10/11/2026) — see CoverDecay. iob_per_need is worked out from bg/target/iob/slope/recent_slope
     // for every cycle. The other three are 0,00 in cycles where the experiment did not change the decay. ──
     "cover_decay_iob_per_need", "cover_decay_old_mul", "cover_decay_new_mul", "cover_decay_rel_cover",
@@ -976,7 +997,12 @@ private fun csvHeader(sep: String): String = listOf(
     "iob_relax_weight", "iob_factor_original",
     // step_decel_brake_original = the step brake before the cover decay experiment let it fade (16/11/2026). The
     // step_decel_brake column is the value used. 0,00 when unknown.
-    "step_decel_brake_original"
+    "step_decel_brake_original",
+    // New meal payback (3/12/2026): weight of the gradual reset, advance given, dose taken back, balance after the cycle (U).
+    "newmeal_w", "newmeal_advance_u", "newmeal_payback_u", "newmeal_saldo_u",
+    // Temp basal watchdog (3/12/2026): 1 when the timer cancelled the temp basal that this cycle set (no new cycle came in
+    // time), and the rate (U/h) that was running then. See TempBasalWatchdog.
+    "watchdog_cancel", "watchdog_rate_uh"
 ).joinToString(sep)
 
 // ── CSV regel — delta_target afgeleid als bg - target ────────────────────
@@ -1015,19 +1041,21 @@ private fun FCLCycleLogEntity.toCsvLine(
     flatEvents: List<FlatHighCorrection.Event>,
     ovrBrakeEvents: List<OverrideBrakeScale.Event>,
     slowRiseEvents: List<SlowRiseSupport.Event>,
-    fastCapEvents: List<FastMealCap.Event>,
     coverDecayEvents: List<CoverDecay.Event>,
     doseCutEvents: List<DoseCutLog.Event>,
     coverReference: Double,
     earlyExperimentEvents: List<EarlyExperimentLog.Event> = emptyList(),
-    iobRelativeEvents: List<IobRelativeLog.Event> = emptyList()
+    iobRelativeEvents: List<IobRelativeLog.Event> = emptyList(),
+    newMealEvents: List<NewMealPayback.Event> = emptyList(),
+    watchdogEvents: List<TempBasalWatchdog.Event> = emptyList()
 ): String {
+    val watchdogEvent = TempBasalWatchdog.nearest(watchdogEvents, timestampMs, TempBasalWatchdog.CSV_TOLERANCE_MS)
+    val newMealEvent = NewMealPayback.nearest(newMealEvents, timestampMs, NewMealPayback.CSV_TOLERANCE_MS)
     val iobRelativeEvent = IobRelativeLog.nearest(iobRelativeEvents, timestampMs, IobRelativeLog.CSV_TOLERANCE_MS)
     val earlyExperimentEvent = EarlyExperimentLog.nearest(earlyExperimentEvents, timestampMs, EarlyExperimentLog.CSV_TOLERANCE_MS)
     val doseCutEvent = DoseCutLog.nearest(doseCutEvents, timestampMs, DoseCutLog.CSV_TOLERANCE_MS)
     val coverDecayEvent = CoverDecay.nearest(coverDecayEvents, timestampMs, CoverDecay.CSV_TOLERANCE_MS)
     val slowRiseEvent = SlowRiseSupport.nearest(slowRiseEvents, timestampMs, SlowRiseSupport.CSV_TOLERANCE_MS)
-    val fastCapEvent = FastMealCap.nearest(fastCapEvents, timestampMs, FastMealCap.CSV_TOLERANCE_MS)
     val ovrBrakeEvent = OverrideBrakeScale.nearest(ovrBrakeEvents, timestampMs, OverrideBrakeScale.CSV_TOLERANCE_MS)
     val capEvent = EarlyBoostCap.nearest(capEvents, timestampMs, EarlyBoostCap.CSV_TOLERANCE_MS)
     val flatEvent = FlatHighCorrection.nearest(flatEvents, timestampMs, FlatHighCorrection.CSV_TOLERANCE_MS)
@@ -1147,8 +1175,8 @@ private fun FCLCycleLogEntity.toCsvLine(
         d3(flatEvent?.doseU ?: 0.0), d2(flatEvent?.excess ?: 0.0), d2(flatEvent?.weight ?: 0.0),
         // ── OVERRIDE-REM (5/11/2026) ── 0,00 / 0,00 zonder positieve override of zonder recente lage BG. Zie OverrideBrakeScale.
         d2(ovrBrakeEvent?.severity ?: 0.0), d2(ovrBrakeEvent?.portionCutU ?: 0.0),
-        // ── EXPERIMENTEN TRAGE/SNELLE MAALTIJD (6/11/2026) ── 0,00 als er deze cyclus niets is gedaan. Zie SlowRiseSupport en FastMealCap.
-        d3(slowRiseEvent?.doseU ?: 0.0), d2(slowRiseEvent?.weight ?: 0.0), d3(fastCapEvent?.cutU ?: 0.0),
+        // ── EXPERIMENT TRAGE MAALTIJD (6/11/2026) ── 0,00 als er deze cyclus niets is gedaan. Zie SlowRiseSupport.
+        d3(slowRiseEvent?.doseU ?: 0.0), d2(slowRiseEvent?.weight ?: 0.0),
         // ── COVER DECAY (10/11/2026) ── The first is worked out at export, so no extra column in the database. See CoverDecay.
         d3(CoverDecay.iobPerNeed(glucoseIob.iob, glucoseIob.bg - glucoseIob.target, trends.slope, trends.recentSlope)),
         d2(coverDecayEvent?.oldMul ?: 0.0), d2(coverDecayEvent?.newMul ?: 0.0), d2(coverDecayEvent?.relativeCover ?: 0.0),
@@ -1167,6 +1195,11 @@ private fun FCLCycleLogEntity.toCsvLine(
         d3(coverDecayEvent?.needsWeight ?: 0.0), d3(coverDecayEvent?.floorMul ?: 0.0), d3(coverDecayEvent?.omslagScale ?: 1.0),
         // ── IOB RELAX experiment (15/11/2026) ── see IobRelax.
         d3(iobRelativeEvent?.relaxWeight ?: 0.0), d3(iobRelativeEvent?.factorOriginal?.takeUnless { it.isNaN() } ?: 0.0),
-        d3(iobRelativeEvent?.stepBrakeOriginal?.takeUnless { it.isNaN() } ?: 0.0)
+        d3(iobRelativeEvent?.stepBrakeOriginal?.takeUnless { it.isNaN() } ?: 0.0),
+        // ── NEW MEAL PAYBACK (3/12/2026) ── see NewMealPayback.
+        d3(newMealEvent?.weight ?: 0.0), d3(newMealEvent?.advanceU ?: 0.0),
+        d3(newMealEvent?.paybackU ?: 0.0), d3(newMealEvent?.balanceU ?: 0.0),
+        // ── TEMP BASAL WATCHDOG (3/12/2026) ── see TempBasalWatchdog.
+        if (watchdogEvent != null) "1" else "0", d2(watchdogEvent?.rateUh ?: 0.0)
     ).joinToString(sep)
 }

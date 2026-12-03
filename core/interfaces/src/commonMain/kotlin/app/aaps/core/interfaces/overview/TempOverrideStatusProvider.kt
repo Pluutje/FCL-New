@@ -2,7 +2,7 @@ package app.aaps.core.interfaces.overview
 
 /**
  * Bridge for the FCLvNext "Tijdelijke aanpassing" (Temp Override) plugin-local setting
- * (11/09/2026, de gebruiker) — read by the Overview COB chip (see `CobChip`/`IobCobChips` in the `ui`
+ * (11/09/2026, de gebruiker) — read by the Overview COB chip (see `IobCobValues` in the `ui`
  * module) without the `ui` module depending on `plugins:aps` directly.
  *
  * `ui` and `plugins:aps` have no gradle dependency edge in either direction — this interface lives

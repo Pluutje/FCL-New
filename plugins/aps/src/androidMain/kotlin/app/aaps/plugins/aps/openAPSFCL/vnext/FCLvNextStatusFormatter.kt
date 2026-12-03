@@ -103,7 +103,7 @@ data class FclUiSnapshot(
  * FCLvNext.kt, zoals voorheen. Versions.versionCode in buildSrc NIET meer
  * aanraken.
  */
-const val FCL_STATUS_VERSION = 170
+const val FCL_STATUS_VERSION = 171
 
 class FCLvNextStatusFormatter(
     private val prefs: Preferences,

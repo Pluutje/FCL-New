@@ -15,6 +15,10 @@ data class IobUiState(
     val iobTotal: Double = 0.0
 )
 
+/**
+ * @param text the COB value with its unit, e.g. "12 g"
+ * @param carbsReq the carbs the loop asks for, in g, shown under the value; 0 when none are asked for
+ */
 @Immutable
 data class CobUiState(
     val text: String = "",
@@ -22,7 +26,7 @@ data class CobUiState(
     val cobValue: Double = 0.0,
     // 11/09/2026 (de gebruiker) — Temp Override deelt dit chip-slot met COB, zie kdoc bij
     // TempOverrideStatusProvider.kt (core:interfaces) voor de aanleiding. Als beide tegelijk gelden
-    // (zeldzaam) wint de override: zie CobChip.kt.
+    // (zeldzaam) wint de override: zie IobCobValues.kt.
     val tempOverrideActive: Boolean = false,
     val tempOverrideText: String = ""
 )

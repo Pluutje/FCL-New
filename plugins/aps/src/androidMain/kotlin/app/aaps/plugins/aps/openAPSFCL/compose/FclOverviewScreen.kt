@@ -108,7 +108,8 @@ import app.aaps.ui.compose.overview.graphs.OverrideBandSpec
 import app.aaps.ui.compose.overview.graphs.SecondaryGraphCompose
 import app.aaps.ui.compose.overview.graphs.graphInspectTouch
 import app.aaps.ui.compose.overview.graphs.timestampToX
-import app.aaps.ui.compose.overview.chips.RunningModeChip
+import app.aaps.ui.compose.overview.RunningModeRing
+import app.aaps.ui.compose.overview.SmbState
 import com.patrykandpatrick.vico.compose.cartesian.Scroll
 import com.patrykandpatrick.vico.compose.cartesian.VicoScrollState
 import com.patrykandpatrick.vico.compose.cartesian.VicoZoomState
@@ -337,6 +338,7 @@ fun FclOverviewScreen(
     // scherm — en daarmee de ViewModel — opnieuw opbouwde). now verandert elke 30s
     // (graphViewModel.nowTimestamp), zelfde herhaal-ritme als het standaard IOB/TBR-chipje.
     LaunchedEffect(now) { deviceViewModel.refresh() }
+    val fclTargetLine by deviceViewModel.fclTargetLine.collectAsStateWithLifecycle()
 
     // Na een reset (nieuwe scroll/zoom-instanties) opnieuw verankeren zodat "nu" op
     // WINDOW_HOURS_FORWARD uur van de rechterrand staat (ruimte voor voorspellingen) — zelfde
@@ -425,31 +427,28 @@ fun FclOverviewScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                BgInfoSection(
-                    bgInfo = bgInfo,
-                    timeAgoText = timeAgoText(bgInfo?.timestamp, dateUtil),
-                    // 15/09/2026 (de gebruiker) — kleiner dan de standaard 17sp: op dit compacte
-                    // scherm past de tekst anders net niet mooi binnen de cirkel.
-                    timeAgoStyle = MaterialTheme.typography.labelSmall
-                )
-                // 17/11/2026 — loop-icoon in de ruimte tussen de BG-cirkel en de pillen (zie boven).
-                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    if (rmData != null) {
-                        val rmTemporary = rmData.mode.mustBeTemporary() && rmFinite && !rmExpired
-                        val rmProgress = if (rmFinite && !rmExpired) {
-                            ((now - rmData.timestamp).toFloat() / rmData.duration.toFloat()).coerceIn(0f, 1f)
-                        } else 0f
-                        val rmRemaining = if (rmTemporary) formatRemaining(rmData.timestamp + rmData.duration - now) else ""
-                        RunningModeChip(
-                            mode = rmData.mode,
-                            text = rmData.mode.name,
-                            progress = rmProgress,
-                            remaining = rmRemaining,
-                            enabled = LocalClientRole.current.allows(ElementType.RUNNING_MODE.role),
-                            onClick = { navigationRequest(NavigationRequest.Element(ElementType.RUNNING_MODE)) }
-                        )
-                    }
+                // Dev update (12/2026): de loop-stand is nu een pijl om de BG-cirkel (RunningModeRing)
+                // in plaats van een eigen chip. Zelfde klik als eerst: opent het scherm voor de loop-stand.
+                val rmTemporary = rmData != null && rmData.mode.mustBeTemporary() && rmFinite && !rmExpired
+                val rmRemaining = if (rmData != null && rmTemporary) formatRemaining(rmData.timestamp + rmData.duration - now) else ""
+                RunningModeRing(
+                    mode = rmData?.mode,
+                    modeName = rmData?.mode?.name ?: "",
+                    remaining = rmRemaining,
+                    sceneManaged = false,
+                    smbState = SmbState.OFF,
+                    enabled = LocalClientRole.current.allows(ElementType.RUNNING_MODE.role),
+                    onClick = { navigationRequest(NavigationRequest.Element(ElementType.RUNNING_MODE)) }
+                ) {
+                    BgInfoSection(
+                        bgInfo = bgInfo,
+                        timeAgoText = timeAgoText(bgInfo?.timestamp, dateUtil),
+                        // 15/09/2026 (de gebruiker) — kleiner dan de standaard 17sp: op dit compacte
+                        // scherm past de tekst anders net niet mooi binnen de cirkel.
+                        timeAgoStyle = MaterialTheme.typography.labelSmall
+                    )
                 }
+                Spacer(modifier = Modifier.weight(1f))
                 // IOB/Basaal rechts uitgelijnd tegen de kaartrand, en onderling even breed (binnenste
                 // Column krijgt de breedte van zijn breedste kind via IntrinsicSize.Max, beide
                 // pillen vullen die breedte i.p.v. allebei hun eigen, mogelijk verschillende,
@@ -528,7 +527,7 @@ fun FclOverviewScreen(
             title = "BG",
             height = bgGraphHeight,
             onHeightChange = { h -> bgGraphHeight = h; prefs.edit().putInt(PREF_BG_HEIGHT, h).apply() },
-            trailingText = "Target: " + targetValueText(targetLine.targets.lastOrNull()?.value)
+            trailingText = "Target: " + targetValueText((fclTargetLine.targets.lastOrNull() ?: targetLine.targets.lastOrNull())?.value)
         ) { graphModifier ->
             Box(modifier = Modifier.graphInspectTouch(inspect)) {
                 BgGraphCompose(
@@ -543,6 +542,8 @@ fun FclOverviewScreen(
                     inRangeColorOverride = DashBgInRangeColor,
                     highColorOverride = DashBgHighColor,
                     overrideBand = overrideBandSpec,
+                    // The target FCLvNext used, so the shifts of the activity monitor show in the line
+                    targetLineOverride = fclTargetLine,
                     inspect = inspect,
                     modifier = graphModifier
                 )

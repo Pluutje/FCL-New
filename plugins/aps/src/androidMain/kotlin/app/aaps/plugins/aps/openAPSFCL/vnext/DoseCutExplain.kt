@@ -17,7 +17,7 @@ object DoseCutExplain {
     private val enoughForThisRise = setOf(
         "COMMIT_DECAY_ANCHOR_CAPS", "COMMIT_PEAK_CAP", "TAPER_CLAMP", "POST_COMMIT_CEILING", "BURST_CAP",
         "PEAK_APPROACH_TAPER", "EARLY_FLOOR", "EARLY_CONFIRM", "EARLY_FRONTLOAD", "WATCHING_FRONTLOAD",
-        "TOP_GUARD", "FAST_MEAL_CAP"
+        "TOP_GUARD"
     )
     private val maximumReached = setOf("MAX_SMB_CAP", "ABSOLUTE_SAFETY_CAP")
     private val notRisingAnyMore = setOf(
