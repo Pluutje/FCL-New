@@ -37,6 +37,7 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.plugins.aps.openAPSFCL.vnext.AapsLayerGate
 import app.aaps.plugins.aps.openAPSFCL.vnext.CircadianIsf
 import app.aaps.plugins.aps.openAPSFCL.vnext.CircadianIsfSettings
 import app.aaps.plugins.aps.openAPSFCL.vnext.FCLvNextDayNightHelper
@@ -1655,7 +1656,13 @@ class DetermineBasalFCL @Inject constructor(
             }
 
             // Schaal insulinReq met aaps_multiplier voor AAPS-laag correcties
-            insulinReq = insulinReq * aaps_multiplier
+            // The weight fades the AAPS layer out at and just above target (0), up to full strength
+            // 3 mmol/L above target. It never exceeds 1, so aaps_multiplier stays the upper limit.
+            val aapsLayerWeight = AapsLayerGate.weight(bg, target_bg)
+            if (insulinReq > 0.0 && aapsLayerWeight < 1.0) {
+                rT.reason.append("AAPS layer weight ${"%.2f".format(aapsLayerWeight)}; ")
+            }
+            insulinReq = insulinReq * aaps_multiplier * aapsLayerWeight
             insulinReq = round(insulinReq, 3)
             rT.insulinReq = insulinReq
 

@@ -64,8 +64,8 @@ class FclOverviewViewModel(
         private const val MANUAL_COINCIDENCE_TOLERANCE_MS = 15_000L
 
         /** Zie kdoc bij `loadDoseHistory()`. */
-        private const val DOSE_HISTORY_LIMIT = 20
-        private const val DOSE_HISTORY_FETCH_MARGIN = 40
+        private const val DOSE_HISTORY_LIMIT = 30
+        private const val DOSE_HISTORY_FETCH_MARGIN = 60
         private const val DOSE_HISTORY_LOOKBACK_MS = 3L * 24 * 60 * 60 * 1000L
         private const val BG_LOOKUP_MAX_GAP_MS = 10 * 60_000L
     }

@@ -565,7 +565,7 @@ fun FclOverviewScreen(
         // ── IOB/basaal-grafiek: eigen kaart, maar dezelfde scroll/zoom-status als de BG-grafiek
         // hierboven — zoomen/schuiven op de ene beweegt de andere automatisch mee.
         GraphCard(
-            title = "IOB / basaal",
+            title = "IOB",
             height = iobGraphHeight,
             onHeightChange = { h -> iobGraphHeight = h; prefs.edit().putInt(PREF_IOB_HEIGHT, h).apply() },
             // 21/09/2026 (de gebruiker) — laatste dosis (ongeacht bron) + tijdstip + compacte

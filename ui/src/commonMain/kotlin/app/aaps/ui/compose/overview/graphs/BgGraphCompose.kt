@@ -740,7 +740,20 @@ private suspend fun submitBgModel(
         visibleMaxX = visibleTimeRange?.let { timestampToX(it.second, minTimestamp) },
         maxBasal = input.basalData.maxBasal
     )
-    val basalToBg = if (basalMax > 0.0) chartConfig.lowMark * BASAL_TOP_OF_LOW_MARK / basalMax else 0.0
+    // The basal starts at the bottom of the axis. With an axis that starts at 0 this is the same as before.
+    // With an axis that starts higher (the own screen starts at 2), the basal keeps its share of the room
+    // between the bottom of the axis and the low mark, so it stays readable.
+    val basalBase = niceBgScale.min.coerceIn(0.0, chartConfig.lowMark)
+    val basalRoom = chartConfig.lowMark - basalBase
+    // The own screens (they give their own axis range) are big enough to let the highest basal reach the
+    // target line. The standard graph keeps the share of the low mark.
+    val targetNow = input.targetData.targets.maxByOrNull { it.timestamp }?.value
+    val basalTop = if (input.yRangeOverride != null && targetNow != null && targetNow > basalBase) {
+        targetNow
+    } else {
+        basalBase + basalRoom * BASAL_TOP_OF_LOW_MARK
+    }
+    val basalToBg = if (basalMax > 0.0) (basalTop - basalBase) / basalMax else 0.0
 
     // Activity overlay: zero anchored on the low mark (the LOW band),
     // scaled from the visible window like every other curve. The BG axis above is never changed
@@ -756,7 +769,7 @@ private suspend fun submitBgModel(
         activityMax = windowedActivity.maxOrNull() ?: 0.0,
         zeroLevel = chartConfig.lowMark,
         roomAbove = niceBgScale.max - chartConfig.lowMark,
-        roomBelow = chartConfig.lowMark * (1.0 - BASAL_TOP_OF_LOW_MARK)
+        roomBelow = basalRoom * (1.0 - BASAL_TOP_OF_LOW_MARK)
     )
 
     // Treatment markers: heights come from the curve itself, so they are rebuilt with the axis
@@ -785,7 +798,7 @@ private suspend fun submitBgModel(
         // Block 1 → Basal layer (layer 0, start axis): actual first, then profile, as the lines
         lineModel {
             for (pts in listOf(basalActual, basalProfile)) {
-                val (x, y) = if (pts.size >= 2) pts.map { it.first } to pts.map { it.second * basalToBg } else EMPTY_BASAL
+                val (x, y) = if (pts.size >= 2) pts.map { it.first } to pts.map { basalBase + it.second * basalToBg } else EMPTY_BASAL
                 series(x = x, y = y)
             }
         }

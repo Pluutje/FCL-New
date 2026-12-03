@@ -348,7 +348,7 @@ fun AlternativeOverviewScreen() {
 
         // IOB and basal graph: same scroll and zoom as the BG graph above.
         GraphCard(
-            title = "IOB / basaal",
+            title = "IOB",
             height = iobGraphHeight,
             onHeightChange = { h ->
                 iobGraphHeight = h

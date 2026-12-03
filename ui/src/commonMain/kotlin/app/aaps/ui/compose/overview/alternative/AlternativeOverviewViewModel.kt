@@ -55,7 +55,7 @@ class AlternativeOverviewViewModel(
     private companion object {
         /** A manual bolus within this time of an SMB counts as one dose (they are added). */
         const val MANUAL_COINCIDENCE_TOLERANCE_MS = 15_000L
-        const val DOSE_HISTORY_LIMIT = 20
+        const val DOSE_HISTORY_LIMIT = 30
         const val DOSE_HISTORY_LOOKBACK_MS = 3L * 24 * 60 * 60 * 1000L
         const val BG_LOOKUP_MAX_GAP_MS = 10 * 60_000L
     }
