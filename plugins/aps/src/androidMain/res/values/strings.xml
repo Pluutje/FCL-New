@@ -299,6 +299,14 @@
     <string name="fcl_payback_slider_intro">Kies hoeveel je extra terugneemt, bovenop het voorschot.</string>
     <string name="fcl_payback_slider_note">0% = precies het voorschot terug (in totaal evenveel). Hoogstens 50%. Standaard 15%.</string>
     <string name="fcl_payback_effect" comment="%1$.2f=amount taken back later for 1.0 U of advance, in U. Example: 1.15">Bij 1,0 E voorschot wordt later %1$.2f E afgetrokken.</string>
+    <string name="fcl_nightplateau_title">Nacht: hangende BG sneller laten zakken</string>
+    <string name="fcl_nightplateau_state" comment="%1$d=slider in percent, %2$d=learned quality in percent. Example: 15, 50">Schuif: %1$d%%, kwaliteit: %2$d%%</string>
+    <string name="fcl_nightplateau_intro">Na een stijging in de nacht houdt het algoritme de volgende doses soms uren op een laag plafond (TAPER CLAMP), ook als het geen maaltijd was (dextro, ochtendeffect). Met deze kaart gaat dat plafond een stukje omhoog zolang de BG boven target hangt en niet daalt.</string>
+    <string name="fcl_nightplateau_note">Alleen in de nacht. Dichtbij de lage grens (het hoogste van 4,0 en target min 1,0) gaat het gewicht naar 0. Na een lage waarde blijft de kaart uit tot de BG 30 minuten ruim erboven is geweest. De kaart leert zelf: na een echte low wordt hij voorzichtiger, na een goede nacht iets sterker. Een compressie-low telt niet mee.</string>
+    <string name="fcl_nightplateau_slider_intro">Kies hoeveel van het verschil tussen plafond en gewenste dosis hoogstens loskomt.</string>
+    <string name="fcl_nightplateau_slider_note">0% = uit. Hoogstens 25%. Begin laag, de kaart schaalt zelf nog mee met haar kwaliteit.</string>
+    <string name="fcl_nightplateau_effect" comment="%1$d=largest share of the gap between ceiling and wanted dose that can be released, in percent. Example: 15">Nu komt hoogstens %1$d%% van dat verschil los.</string>
+    <string name="fcl_nightplateau_results" comment="%1$d=number of days, %2$d=number of cycles, %3$.2f=extra insulin in U. Example: 7, 9, 0.35">In de laatste %1$d dagen: %2$d keer iets losgelaten, samen %3$.2f E extra.</string>
     <string name="fcl_payback_results" comment="%1$d=number of days, %2$d=number of cycles with an advance, %3$.1f=advance in U, %4$.1f=taken back in U. Example: 7, 3, 1.4, 1.6">In de laatste %1$d dagen: %2$d keer een voorschot (samen %3$.1f E), en %4$.1f E teruggenomen.</string>
     <string name="fcl_strength_pin_label">Pincode</string>
     <string name="fcl_strength_pin_wrong">De pincode klopt niet.</string>

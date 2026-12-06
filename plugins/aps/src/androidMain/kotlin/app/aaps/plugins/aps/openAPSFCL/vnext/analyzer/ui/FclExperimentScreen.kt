@@ -28,6 +28,7 @@ fun FclExperimentScreen() {
     ) {
         GroepMaaltijdStartKaart(context)
         NewMealPaybackKaart(context)
+        NightPlateauKaart(context)
         GroepRemmenLosserKaart(context)
         GroepVoorzichtigKaart(context)
         InsulinTimingKaart(context)

@@ -59,7 +59,13 @@ object ExperimentStrengths {
          * advance that the gradual new-meal reset gave. See [NewMealPayback]. Not an on/off switch: the advance is always
          * paid back one to one, this is only the extra.
          */
-        NEWMEAL_PAYBACK("newmeal_payback", maxPercent = 50, defaultPercent = 15, stepPercent = 5, lowerIsRisky = true)
+        NEWMEAL_PAYBACK("newmeal_payback", maxPercent = 50, defaultPercent = 15, stepPercent = 5, lowerIsRisky = true),
+
+        /**
+         * At night the TAPER CLAMP ceiling moves toward the wanted dose when the BG hangs above target (0 to 25 percent,
+         * off by default). Also scaled by a quality that the card learns itself. See [NightPlateau].
+         */
+        NIGHT_PLATEAU("night_plateau", maxPercent = 25, stepPercent = 5)
     }
 
     /** Old settings from before 8/11/2026. They are read once, until the user saves a new strength. */

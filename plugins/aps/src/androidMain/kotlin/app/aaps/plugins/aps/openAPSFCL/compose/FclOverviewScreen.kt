@@ -109,7 +109,6 @@ import app.aaps.ui.compose.overview.graphs.SecondaryGraphCompose
 import app.aaps.ui.compose.overview.graphs.graphInspectTouch
 import app.aaps.ui.compose.overview.graphs.timestampToX
 import app.aaps.ui.compose.overview.RunningModeRing
-import app.aaps.ui.compose.overview.SmbState
 import com.patrykandpatrick.vico.compose.cartesian.Scroll
 import com.patrykandpatrick.vico.compose.cartesian.VicoScrollState
 import com.patrykandpatrick.vico.compose.cartesian.VicoZoomState
@@ -429,14 +428,9 @@ fun FclOverviewScreen(
             ) {
                 // Dev update (12/2026): de loop-stand is nu een pijl om de BG-cirkel (RunningModeRing)
                 // in plaats van een eigen chip. Zelfde klik als eerst: opent het scherm voor de loop-stand.
-                val rmTemporary = rmData != null && rmData.mode.mustBeTemporary() && rmFinite && !rmExpired
-                val rmRemaining = if (rmData != null && rmTemporary) formatRemaining(rmData.timestamp + rmData.duration - now) else ""
                 RunningModeRing(
                     mode = rmData?.mode,
                     modeName = rmData?.mode?.name ?: "",
-                    remaining = rmRemaining,
-                    sceneManaged = false,
-                    smbState = SmbState.OFF,
                     enabled = LocalClientRole.current.allows(ElementType.RUNNING_MODE.role),
                     onClick = { navigationRequest(NavigationRequest.Element(ElementType.RUNNING_MODE)) }
                 ) {

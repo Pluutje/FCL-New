@@ -105,7 +105,8 @@ fun OverviewScreenStacked(
     // With the compact header (a large font) everything scrolls too: that header is tall, and pinned it
     // left the graphs only a strip.
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val compact = isCompactHeader(maxWidth)
+        val layout = headerLayout(maxWidth)
+        val compact = layout == HeaderLayout.UNDER_BG
         // The pinned part grows with the font, the window does not
         val pinned = !compact && maxHeight >= PINNED_LAYOUT_MIN_HEIGHT * LocalDensity.current.fontScale.coerceAtLeast(1f)
         val scrollState = rememberScrollState()
@@ -138,7 +139,7 @@ fun OverviewScreenStacked(
             eatReminderBanner()
             // Right under the version line: the pill, then BG, the first thing looked at
             OverviewHeader(
-                compact = compact,
+                layout = layout,
                 runningMode = runningMode,
                 runningModeText = runningModeText,
                 runningModeRemaining = runningModeRemaining,
@@ -163,6 +164,7 @@ fun OverviewScreenStacked(
                 onTbrChipClick = onTbrChipClick,
                 onIobChipClick = onIobChipClick,
                 commandsAllowed = commandsAllowed,
+                updateProgress = updateProgressOf(calcProgress),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 2.dp, bottom = 8.dp),
@@ -172,7 +174,7 @@ fun OverviewScreenStacked(
                     BgInfoSection(
                         bgInfo = bgInfoState.bgInfo,
                         timeAgoText = bgInfoState.timeAgoText,
-                        updateProgress = if (calcProgress in 1..99) calcProgress / 100f else 0f
+                        updateProgress = updateProgressOf(calcProgress)
                     )
                 }
             )

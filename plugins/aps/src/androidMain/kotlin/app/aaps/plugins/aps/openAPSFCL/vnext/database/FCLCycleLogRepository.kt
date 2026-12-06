@@ -11,6 +11,8 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyExperimentLog
 import app.aaps.plugins.aps.openAPSFCL.vnext.IobRelativeLog
 import app.aaps.plugins.aps.openAPSFCL.vnext.NewMealPayback
 import app.aaps.plugins.aps.openAPSFCL.vnext.RiseStats
+import app.aaps.plugins.aps.openAPSFCL.vnext.InsulinActivityLog
+import app.aaps.plugins.aps.openAPSFCL.vnext.NightPlateau
 import app.aaps.plugins.aps.openAPSFCL.vnext.TempBasalWatchdog
 import app.aaps.plugins.aps.openAPSFCL.vnext.FlatHighCorrection
 import app.aaps.plugins.aps.openAPSFCL.vnext.OverrideBrakeScale
@@ -815,6 +817,8 @@ class FCLCycleLogRepository @Inject constructor(
         val iobRelativeEvents = try { IobRelativeLog.loadEvents(context) } catch (_: Exception) { emptyList() }
         val newMealEvents = try { NewMealPayback.loadEvents(context) } catch (_: Exception) { emptyList() }
         val watchdogEvents = try { TempBasalWatchdog.loadEvents(context) } catch (_: Exception) { emptyList() }
+        val activityEvents = try { InsulinActivityLog.loadEvents(context) } catch (_: Exception) { emptyList() }
+        val nightPlateauEvents = try { NightPlateau.loadEvents(context) } catch (_: Exception) { emptyList() }
         // The personal reference as it is now (it changes slowly), for the relative cover column.
         val coverReference = try { InsulinBudget.reference(context) } catch (_: Exception) { Double.NaN }
 
@@ -847,7 +851,7 @@ class FCLCycleLogRepository @Inject constructor(
                         persist?.escalationFactor ?: 1.0, persist?.reason ?: "",
                         capEvents, flatEvents, ovrBrakeEvents,
                         slowRiseEvents, coverDecayEvents, doseCutEvents, coverReference, earlyExperimentEvents, iobRelativeEvents,
-                        newMealEvents, watchdogEvents
+                        newMealEvents, watchdogEvents, activityEvents, nightPlateauEvents
                     )
                 )
                 writer.newLine()
@@ -1002,7 +1006,14 @@ private fun csvHeader(sep: String): String = listOf(
     "newmeal_w", "newmeal_advance_u", "newmeal_payback_u", "newmeal_saldo_u",
     // Temp basal watchdog (3/12/2026): 1 when the timer cancelled the temp basal that this cycle set (no new cycle came in
     // time), and the rate (U/h) that was running then. See TempBasalWatchdog.
-    "watchdog_cancel", "watchdog_rate_uh"
+    "watchdog_cancel", "watchdog_rate_uh",
+    // Log only (4/12/2026): AAPS insulin activity (U/min, same model as the yellow graph line) and the IOB that acts in the
+    // next 60 minutes. See InsulinActivityLog.
+    "insulin_activity", "iob_next60",
+    // Night plateau experiment (4/12/2026): the weight of the card in this cycle (0 to 1, 0 = nothing), the quality that the
+    // card learned (0.3 to 1.0), the dose (U) that the release of the TAPER CLAMP added, and 1 when the card was locked
+    // after a low BG. See NightPlateau.
+    "night_plateau_w", "night_plateau_q", "night_plateau_released_u", "night_plateau_locked"
 ).joinToString(sep)
 
 // ── CSV regel — delta_target afgeleid als bg - target ────────────────────
@@ -1047,8 +1058,12 @@ private fun FCLCycleLogEntity.toCsvLine(
     earlyExperimentEvents: List<EarlyExperimentLog.Event> = emptyList(),
     iobRelativeEvents: List<IobRelativeLog.Event> = emptyList(),
     newMealEvents: List<NewMealPayback.Event> = emptyList(),
-    watchdogEvents: List<TempBasalWatchdog.Event> = emptyList()
+    watchdogEvents: List<TempBasalWatchdog.Event> = emptyList(),
+    activityEvents: List<InsulinActivityLog.Event> = emptyList(),
+    nightPlateauEvents: List<NightPlateau.Event> = emptyList()
 ): String {
+    val activityEvent = InsulinActivityLog.nearest(activityEvents, timestampMs, InsulinActivityLog.CSV_TOLERANCE_MS)
+    val nightPlateauEvent = NightPlateau.nearest(nightPlateauEvents, timestampMs, NightPlateau.CSV_TOLERANCE_MS)
     val watchdogEvent = TempBasalWatchdog.nearest(watchdogEvents, timestampMs, TempBasalWatchdog.CSV_TOLERANCE_MS)
     val newMealEvent = NewMealPayback.nearest(newMealEvents, timestampMs, NewMealPayback.CSV_TOLERANCE_MS)
     val iobRelativeEvent = IobRelativeLog.nearest(iobRelativeEvents, timestampMs, IobRelativeLog.CSV_TOLERANCE_MS)
@@ -1200,6 +1215,11 @@ private fun FCLCycleLogEntity.toCsvLine(
         d3(newMealEvent?.weight ?: 0.0), d3(newMealEvent?.advanceU ?: 0.0),
         d3(newMealEvent?.paybackU ?: 0.0), d3(newMealEvent?.balanceU ?: 0.0),
         // ── TEMP BASAL WATCHDOG (3/12/2026) ── see TempBasalWatchdog.
-        if (watchdogEvent != null) "1" else "0", d2(watchdogEvent?.rateUh ?: 0.0)
+        if (watchdogEvent != null) "1" else "0", d2(watchdogEvent?.rateUh ?: 0.0),
+        // ── INSULIN ACTIVITY (4/12/2026) ── see InsulinActivityLog.
+        "%.4f".format(activityEvent?.activity ?: 0.0), d3(activityEvent?.iobNext60 ?: 0.0),
+        // ── NIGHT PLATEAU (4/12/2026) ── see NightPlateau.
+        d3(nightPlateauEvent?.weight ?: 0.0), d3(nightPlateauEvent?.quality ?: 0.0),
+        d3(nightPlateauEvent?.releasedU ?: 0.0), if (nightPlateauEvent?.locked == true) "1" else "0"
     ).joinToString(sep)
 }

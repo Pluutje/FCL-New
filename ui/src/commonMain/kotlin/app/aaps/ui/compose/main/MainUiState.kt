@@ -52,7 +52,7 @@ data class MainUiState(
     val tbrText: String = "",
     /** Share of the TBR's time that has passed, 0 with no end */
     val tbrProgress: Float = 0f,
-    /** SMB on, off, or on but not allowed now: the small triangle at the bottom right of the BG circle */
+    /** SMB on, off, or on but not allowed now: the small triangle on the closed-loop icon in the pill */
     val smbState: SmbState = SmbState.OFF,
     // 15/09/2026 (de gebruiker) — optional home-screen replacement contributed by the active APS
     // plugin (APS.overviewOverride, "alternatief hoofdscherm" toggle for FCLvNext). Read here (in

@@ -147,7 +147,8 @@ fun OverviewScreenTablet(
                 ) {
                     // The large clock above the pill: the time of day and the age of the reading
                     OverviewHeader(
-                        compact = compact,
+                        // The tablet keeps its chips in a row under BG: beside BG is its clock
+                        layout = if (compact) HeaderLayout.UNDER_BG else HeaderLayout.VALUES_BESIDE_BG,
                         runningMode = runningMode,
                         runningModeText = runningModeText,
                         runningModeRemaining = runningModeRemaining,
@@ -172,6 +173,7 @@ fun OverviewScreenTablet(
                         onTbrChipClick = onTbrChipClick,
                         onIobChipClick = onIobChipClick,
                         commandsAllowed = commandsAllowed,
+                        updateProgress = updateProgressOf(calcProgress),
                         modifier = Modifier.fillMaxWidth(),
                         horizontalPadding = AapsSpacing.small,
                         onMenuClick = onCompactMenuClick,
@@ -187,7 +189,7 @@ fun OverviewScreenTablet(
                                 bgInfo = bgInfoState.bgInfo,
                                 timeAgoText = bgInfoState.timeAgoText,
                                 showTimeAgo = false,
-                                updateProgress = if (calcProgress in 1..99) calcProgress / 100f else 0f
+                                updateProgress = updateProgressOf(calcProgress)
                             )
                         }
                     )

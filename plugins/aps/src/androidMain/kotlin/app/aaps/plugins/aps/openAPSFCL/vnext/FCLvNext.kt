@@ -5760,7 +5760,7 @@ class FCLvNext(
     // "vNN-jjjj-mm-dd-uumm" (aanmaaktijdstip, geen omschrijving; die van
     // eerdere versies raakten toch achter). Alleen als het écht relevant
     // is een korte omschrijving toevoegen.
-    private val FCL_CODE_VERSION = "v171-2026-12-03-1800"
+    private val FCL_CODE_VERSION = "v172-2026-12-04-2000"
 
     // ── Restart-detectie (16/07/2026) ─────────────────────────────────
     // true op precies de EERSTE cyclus na het (her)starten van dit class-
@@ -12434,6 +12434,14 @@ class FCLvNext(
         if (!coverDecayAppliedThisCycle) {
             lateDecayMul = blendCoverDecay(ctx, lateDecayMul, episodeCommitCount + 1, now.millis, status)
         }
+        // Experiment "night plateau" (4/12/2026, see NightPlateau): state per cycle (samples, lock, quality). Not a dose layer
+        // by itself. It only lets the ceiling below go up a little, at night, when the BG hangs above target.
+        val nightPlateauStrength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.NIGHT_PLATEAU)
+        val nightPlateau = NightPlateau.onCycle(
+            context, now.millis, ctx.input.bgNow, ctx.input.targetBG, input.isNight, input.nightTransitionFraction,
+            ctx.recentSlope, nightPlateauStrength
+        )
+        var nightPlateauReleasedU = 0.0
         if (commandedDose > 0.0 && !lastBgStijgtNogFors && !commandedDoseIsFromCommit) {
             val taperCeiling = when {
                 episodePeakCommitU > 0.0 ->
@@ -12444,7 +12452,10 @@ class FCLvNext(
             }
             if (taperCeiling != null && commandedDose > taperCeiling) {
                 val before = commandedDose
-                commandedDose = taperCeiling
+                commandedDose = NightPlateau.releasedCeiling(
+                    taperCeiling, before, nightPlateauStrength, nightPlateau.quality, nightPlateau.weight
+                )
+                nightPlateauReleasedU = commandedDose - taperCeiling
                 status.append(
                     "TAPER CLAMP: ${"%.2f".format(before)}->${"%.2f".format(commandedDose)}U " +
                         "(episodePeakCommitU=${"%.2f".format(episodePeakCommitU)} " +
@@ -12452,7 +12463,21 @@ class FCLvNext(
                         "lastKnownCommitDoseFinalU=${"%.2f".format(lastKnownCommitDoseFinalU)} " +
                         "xlateDecayMul=${"%.2f".format(lateDecayMul)})\n"
                 )
+                if (nightPlateauReleasedU > 0.005) {
+                    status.append(
+                        "NACHT-PLATEAU: plafond ${"%.2f".format(taperCeiling)}->${"%.2f".format(commandedDose)}U " +
+                            "(gewicht ${"%.2f".format(nightPlateau.weight)}, kwaliteit ${"%.2f".format(nightPlateau.quality)})\n"
+                    )
+                    NightPlateau.recordRelease(context, now.millis)
+                }
             }
+        }
+        // The CSV columns come from these events (merged at export), so the log row is not touched.
+        if (nightPlateauStrength > 0.0 && (nightPlateau.weight > 0.001 || nightPlateau.locked || nightPlateauReleasedU > 0.005)) {
+            NightPlateau.addEvent(
+                context,
+                NightPlateau.Event(now.millis, nightPlateau.weight, nightPlateau.quality, nightPlateauReleasedU, nightPlateau.locked)
+            )
         }
         doseCutTrace.mark("TAPER_CLAMP", commandedDose)
 

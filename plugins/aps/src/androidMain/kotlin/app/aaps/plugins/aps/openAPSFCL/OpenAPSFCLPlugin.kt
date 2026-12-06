@@ -73,6 +73,7 @@ import app.aaps.core.ui.compose.preference.PreferenceSubScreenDef
 import app.aaps.plugins.aps.R
 import app.aaps.plugins.aps.events.EventOpenAPSUpdateGui
 import app.aaps.plugins.aps.events.EventResetOpenAPSGui
+import app.aaps.plugins.aps.openAPSFCL.vnext.InsulinActivityLog
 import app.aaps.plugins.aps.openAPSFCL.vnext.TempBasalWatchdog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -437,6 +438,17 @@ open class OpenAPSFCLPlugin @Inject constructor(
 
         val autosensResult = AutosensResult()
         val iobArray = iobCobCalculator.calculateIobArrayForSMB(autosensResult, SMBDefaults.exercise_mode, SMBDefaults.half_basal_exercise_target, isTempTarget)
+        // 4/12/2026: log only (CSV), not used in the dosing. See InsulinActivityLog.
+        try {
+            if (iobArray.isNotEmpty()) {
+                val iobIn60 = iobArray[minOf(12, iobArray.size - 1)].iob
+                InsulinActivityLog.addEvent(
+                    context,
+                    InsulinActivityLog.Event(now, iobArray[0].activity, iobArray[0].iob - iobIn60)
+                )
+            }
+        } catch (_: Exception) {
+        }
         val mealData = iobCobCalculator.getMealDataWithWaitingForCalculationFinish()
 
         val oapsProfile = OapsProfileFCL(

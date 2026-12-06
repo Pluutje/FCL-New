@@ -20,6 +20,7 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.ExperimentStrengths.Experiment
 import app.aaps.plugins.aps.openAPSFCL.vnext.InsulinBudget
 import app.aaps.plugins.aps.openAPSFCL.vnext.IobRelativeLog
 import app.aaps.plugins.aps.openAPSFCL.vnext.NewMealPayback
+import app.aaps.plugins.aps.openAPSFCL.vnext.NightPlateau
 import app.aaps.plugins.aps.openAPSFCL.vnext.ReboundBrake
 import kotlin.math.roundToInt
 
@@ -126,6 +127,44 @@ fun NewMealPaybackKaart(context: Context) {
             } else {
                 Text(stringResource(R.string.fcl_payback_results, STRENGTH_WINDOW_DAYS, advances.size,
                                     advances.sumOf { it.advanceU }.toFloat(), events.sumOf { it.paybackU }.toFloat()),
+                     style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+/**
+ * The card "Nacht: hangende BG sneller laten zakken" (4/12/2026): at night the TAPER CLAMP ceiling goes up a little when the
+ * BG hangs above target. The slider is the largest share (0 to 25 percent) of the gap that may be released. The card also
+ * learns a quality (0.3 to 1.0) itself. See [NightPlateau].
+ */
+@Composable
+fun NightPlateauKaart(context: Context) {
+    val headColor = MaterialTheme.colorScheme.onSurfaceVariant
+    var strength by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.NIGHT_PLATEAU)) }
+    val quality = remember { NightPlateau.quality(context) }
+    val events = remember { NightPlateau.loadEvents(context).filter { it.timestampMs >= sinceMs() } }
+    ExperimentKaart(
+        title = stringResource(R.string.fcl_nightplateau_title),
+        badge = stringResource(R.string.fcl_card_adjusts),
+        extraLine = stringResource(R.string.fcl_nightplateau_state, strength, (quality * 100).roundToInt())
+    ) {
+        Text(stringResource(R.string.fcl_nightplateau_intro), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_nightplateau_note), style = MaterialTheme.typography.labelSmall, color = headColor)
+        StrengthSectie(
+            context, Experiment.NIGHT_PLATEAU, strength, { strength = it },
+            R.string.fcl_nightplateau_title, R.string.fcl_nightplateau_slider_intro, R.string.fcl_nightplateau_slider_note,
+            showTitle = false,
+            belowSlider = {
+                Text(stringResource(R.string.fcl_nightplateau_effect, (strength * quality).roundToInt()), style = MaterialTheme.typography.bodySmall)
+            }
+        ) {
+            val released = events.filter { it.releasedU > 0.005 }
+            if (released.isEmpty()) {
+                Text(stringResource(R.string.fcl_strength_results_none), style = MaterialTheme.typography.bodySmall)
+            } else {
+                Text(stringResource(R.string.fcl_nightplateau_results, STRENGTH_WINDOW_DAYS, released.size,
+                                    released.sumOf { it.releasedU }.toFloat()),
                      style = MaterialTheme.typography.bodySmall)
             }
         }

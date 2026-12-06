@@ -128,9 +128,10 @@ fun OverviewScreenSplit(
                     .weight(1f)
                     .fillMaxHeight()
             ) {
-                // The same rule as in portrait, for the width of this column: with a large font BG goes
-                // above the chips. This column scrolls with BG in it, so it goes back to the top on return.
-                val compact = isCompactHeader(maxWidth - 4.dp)
+                // The same rule as in portrait, for the width of this column: the chips beside BG where they fit,
+                // and with a large font BG above the values. This column scrolls with BG in it, so it goes back
+                // to the top on return.
+                val layout = headerLayout(maxWidth - 4.dp)
                 val scrollState = rememberScrollState()
                 ScrollToTopOnStart(scrollState, enabled = true)
                 Column(
@@ -143,10 +144,9 @@ fun OverviewScreenSplit(
                     // No large clock here, unlike the tablet layout: this layout is lower than 600 dp (a phone in
                     // landscape, a small window), and the clock row took about a fifth of that height for a time
                     // the status bar already shows, and pushed BG down. At the top of the row, as in portrait:
-                    // BG is the first thing looked at. The menu button lies over the start of the pill while
-                    // the bars are hidden, so the pill keeps that room free.
+                    // BG is the first thing looked at. While the bars are hidden, the menu button is left of the pill.
                     OverviewHeader(
-                        compact = compact,
+                        layout = layout,
                         runningMode = runningMode,
                         runningModeText = runningModeText,
                         runningModeRemaining = runningModeRemaining,
@@ -171,6 +171,7 @@ fun OverviewScreenSplit(
                         onTbrChipClick = onTbrChipClick,
                         onIobChipClick = onIobChipClick,
                         commandsAllowed = commandsAllowed,
+                        updateProgress = updateProgressOf(calcProgress),
                         modifier = Modifier.fillMaxWidth(),
                         horizontalPadding = 4.dp,
                         onMenuClick = onCompactMenuClick,
@@ -178,7 +179,7 @@ fun OverviewScreenSplit(
                             BgInfoSection(
                                 bgInfo = bgInfoState.bgInfo,
                                 timeAgoText = bgInfoState.timeAgoText,
-                                updateProgress = if (calcProgress in 1..99) calcProgress / 100f else 0f
+                                updateProgress = updateProgressOf(calcProgress)
                             )
                         }
                     )
