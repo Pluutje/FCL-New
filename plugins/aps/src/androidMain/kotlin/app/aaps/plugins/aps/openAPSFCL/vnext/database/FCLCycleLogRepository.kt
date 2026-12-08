@@ -979,7 +979,7 @@ private fun csvHeader(sep: String): String = listOf(
     // ── PLAFOND VROEGE BOOST (2/11/2026) — alleen gevuld in cycli waarin het plafond of de dekking-demping ingreep ──
     "early_uncapped_u", "early_cap_u", "early_cover_weight",
     "flat_high_u", "flat_high_excess", "flat_high_weight",
-    "ovr_brake_severity", "ovr_brake_portion_cut_u",
+    "ovr_brake_severity", "ovr_brake_portion_cut_u", "ovr_gate_weight",
     "slow_rise_u", "slow_rise_weight",
     // ── COVER DECAY (10/11/2026) — see CoverDecay. iob_per_need is worked out from bg/target/iob/slope/recent_slope
     // for every cycle. The other three are 0,00 in cycles where the experiment did not change the decay. ──
@@ -1189,7 +1189,7 @@ private fun FCLCycleLogEntity.toCsvLine(
         // ── VLAKKE-HOOG CORRECTIE (4/11/2026) ── 0,00 als er deze cyclus niets extra is gegeven. Zie FlatHighCorrection.
         d3(flatEvent?.doseU ?: 0.0), d2(flatEvent?.excess ?: 0.0), d2(flatEvent?.weight ?: 0.0),
         // ── OVERRIDE-REM (5/11/2026) ── 0,00 / 0,00 zonder positieve override of zonder recente lage BG. Zie OverrideBrakeScale.
-        d2(ovrBrakeEvent?.severity ?: 0.0), d2(ovrBrakeEvent?.portionCutU ?: 0.0),
+        d2(ovrBrakeEvent?.severity ?: 0.0), d2(ovrBrakeEvent?.portionCutU ?: 0.0), d2(ovrBrakeEvent?.gateWeight ?: 0.0),
         // ── EXPERIMENT TRAGE MAALTIJD (6/11/2026) ── 0,00 als er deze cyclus niets is gedaan. Zie SlowRiseSupport.
         d3(slowRiseEvent?.doseU ?: 0.0), d2(slowRiseEvent?.weight ?: 0.0),
         // ── COVER DECAY (10/11/2026) ── The first is worked out at export, so no extra column in the database. See CoverDecay.

@@ -39,8 +39,11 @@ object ExperimentStrengths {
          */
         EARLY_ALERT("early_alert", fixedPercent = 75),
 
-        /** A part of the dose passes when the BG falls mildly but is still well above target. See [DowntrendPass]. */
-        DOWNTREND_PASS("downtrend_pass"),
+        /**
+         * A part of the dose passes when the BG falls mildly but is still well above target. See [DowntrendPass].
+         * Fixed at 75 since 8/12/2026: the users had 70 and 80 with the same effect.
+         */
+        DOWNTREND_PASS("downtrend_pass", fixedPercent = 75),
 
         /**
          * The decay after the first commit follows the IOB cover and not the number of commits. See [CoverDecay].
@@ -51,15 +54,20 @@ object ExperimentStrengths {
         /** A part of the dose is held back in the first hour after a low BG, while the BG rises again. See [ReboundBrake]. */
         REBOUND_BRAKE("rebound_brake"),
 
-        /** The IOB brakes may be looser when the relative IOB cover is low. See [IobRelax]. */
-        IOB_RELAX("iob_relax"),
+        /**
+         * The IOB brakes may be looser when the relative IOB cover is low. See [IobRelax].
+         * Fixed at 0 (off) since 8/12/2026: in a week of data (Rick, 30 percent) the brake changed in only 34 of 1093
+         * active cycles, so there is no measurable effect. The old behaviour stays. The code can be removed later.
+         */
+        IOB_RELAX("iob_relax", fixedPercent = 0),
 
         /**
          * Extra share (0 to 50 percent, on by default at 15) that is taken back from later doses of a rise, on top of the
          * advance that the gradual new-meal reset gave. See [NewMealPayback]. Not an on/off switch: the advance is always
          * paid back one to one, this is only the extra.
+         * Fixed at 15 since 8/12/2026: it came into play only 2 times in a week, too few to tune. No card.
          */
-        NEWMEAL_PAYBACK("newmeal_payback", maxPercent = 50, defaultPercent = 15, stepPercent = 5, lowerIsRisky = true),
+        NEWMEAL_PAYBACK("newmeal_payback", maxPercent = 50, defaultPercent = 15, stepPercent = 5, lowerIsRisky = true, fixedPercent = 15),
 
         /**
          * At night the TAPER CLAMP ceiling moves toward the wanted dose when the BG hangs above target (0 to 25 percent,

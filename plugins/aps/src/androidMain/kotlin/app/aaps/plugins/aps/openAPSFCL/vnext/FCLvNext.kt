@@ -3000,6 +3000,8 @@ private fun hypoProtection(
     effectiveISF: Double,
     config: FCLvNextConfig,
     mealSignal: MealSignal? = null,
+    // 6/12/2026 (de gebruiker): gewicht 0..1 van een positieve override, zie OverrideGateRelax. 0 = oud gedrag.
+    overrideRelax: Double = 0.0,
 ): HypoProtection {
 
     fun trendBgAt(min: Int): Double {
@@ -3151,10 +3153,14 @@ private fun hypoProtection(
         }
     } else 1.0
 
+    // 6/12/2026: bij een positieve override komen er koolhydraten. Dan telt maar een deel van de insulinewerking mee.
+    val overrideCompensation = OverrideGateRelax.lerp(1.0, OverrideGateRelax.MEAL_COMPENSATION_FACTOR, overrideRelax)
+    val effectiveCompensation = minOf(mealCompensationFactor, overrideCompensation)
+
     fun insulinActionFrac(min: Int): Double = when {
-        min <= 30 -> config.hypoInsulinFrac30 * mealCompensationFactor
-        min <= 60 -> config.hypoInsulinFrac60 * mealCompensationFactor
-        else      -> config.hypoInsulinFrac90 * mealCompensationFactor
+        min <= 30 -> config.hypoInsulinFrac30 * effectiveCompensation
+        min <= 60 -> config.hypoInsulinFrac60 * effectiveCompensation
+        else      -> config.hypoInsulinFrac90 * effectiveCompensation
     }
 
     val horizons = listOf(30, 60, 90)
@@ -3176,7 +3182,12 @@ private fun hypoProtection(
     val projectedMin = minOf(projectedMinNoInsulin, projectedMinWithInsulin)
 
     // Safety threshold: iets hoger dan 4.4 om "net-niet" hypos te voorkomen.
-    val blockThreshold = config.hypoBlockThreshold
+    // 6/12/2026: bij een positieve override zakt de drempel glijdend, zie OverrideGateRelax.
+    val blockThreshold = OverrideGateRelax.lerp(
+        config.hypoBlockThreshold,
+        minOf(config.hypoBlockThreshold, OverrideGateRelax.BLOCK_THRESHOLD_MMOL),
+        overrideRelax
+    )
 
     // ── Maximaal veilige dosis (17/07/2026) ────────────────────────
     // Vervangt straks bij de aanroep het alles-of-niets-gedrag: i.p.v. de
@@ -3248,7 +3259,10 @@ private fun hypoProtection(
     // van opnieuw doseren midden in een nog niet afgeronde ernstige low. De
     // twee gevallen op exact bgNow=4,9 (30/7 18:28, 31/7 13:33 — beide bleven
     // stabiel) vallen er met een STRIKTE "<4,9" bewust buiten.
-    if (ctx.input.bgNow < HYPO_CURRENT_BG_HARD_FLOOR) {
+    // 6/12/2026 (de gebruiker): bij een positieve override zakt de vloer glijdend van 4,9 naar 3,8.
+    // Het gewicht is 0 bij BG <= 3,8 of een dalende BG, dus daar blijft de vloer volledig.
+    val hardFloor = OverrideGateRelax.lerp(HYPO_CURRENT_BG_HARD_FLOOR, OverrideGateRelax.HARD_FLOOR_MMOL, overrideRelax)
+    if (ctx.input.bgNow < hardFloor) {
         return HypoProtection(
             active = true,
             projectedMin = projectedMin,
@@ -5760,7 +5774,7 @@ class FCLvNext(
     // "vNN-jjjj-mm-dd-uumm" (aanmaaktijdstip, geen omschrijving; die van
     // eerdere versies raakten toch achter). Alleen als het écht relevant
     // is een korte omschrijving toevoegen.
-    private val FCL_CODE_VERSION = "v172-2026-12-04-2000"
+    private val FCL_CODE_VERSION = "v173-2026-12-07-0900"
 
     // ── Restart-detectie (16/07/2026) ─────────────────────────────────
     // true op precies de EERSTE cyclus na het (her)starten van dit class-
@@ -8236,6 +8250,16 @@ class FCLvNext(
         }
 
 
+        // 6/12/2026 (de gebruiker): wie een positieve override start, eet. Dan vallen de lage-BG blokkades glijdend weg
+        // zodra de BG weer omhoog komt, zie OverrideGateRelax. Zonder positieve override is het gewicht 0.
+        val gateOverrideStatus = FclTempOverrideSettings.status(context, now.millis)
+        val overrideGateWeight = OverrideGateRelax.weight(
+            positiveOverride = gateOverrideStatus.active &&
+                (gateOverrideStatus.targetPct > 100 || FclTempOverrideSettings.isActiveExtraPositive(context)),
+            bgNow = ctx.input.bgNow,
+            recentDelta5m = ctx.recentDelta5m
+        )
+
         var accessLevel = computeDoseAccessLevel(ctx, zoneEnum)
         val mealAccessOverride =
             mealSignal.state != MealState.NONE || prePeakCommitWindow
@@ -8257,15 +8281,27 @@ class FCLvNext(
             accessLevel = DoseAccessLevel.BLOCKED
         }
 
+        // 6/12/2026: positieve override. De dosis-cap groeit glijdend mee met het gewicht (zie hieronder). Het niveau zelf
+        // is een categorie: de commit-route eist NORMAL. Vanaf NORMAL_ACCESS_FROM telt het als NORMAL.
+        if (overrideGateWeight >= OverrideGateRelax.NORMAL_ACCESS_FROM && accessLevel != DoseAccessLevel.NORMAL) {
+            status.append("ACCESS OVERRIDE: positieve override, BG komt omhoog ($accessLevel → NORMAL, gewicht ${"%.2f".format(overrideGateWeight)})\n")
+            accessLevel = DoseAccessLevel.NORMAL
+        }
+
         status.append("DoseAccess=$accessLevel\n")
 
 
 // Universele caps als fractie van maxSMB
-        val microCap = maxOf(0.05, config.microCapFracOfMaxSmb * config.maxSMB)
-        val smallCap = maxOf(0.10, config.smallCapFracOfMaxSmb * config.maxSMB)
+        val microCap = OverrideGateRelax.accessCap(
+            maxOf(0.05, config.microCapFracOfMaxSmb * config.maxSMB), config.maxSMB, overrideGateWeight
+        )
+        val smallCap = OverrideGateRelax.accessCap(
+            maxOf(0.10, config.smallCapFracOfMaxSmb * config.maxSMB), config.maxSMB, overrideGateWeight
+        )
+        val blockedCap = OverrideGateRelax.accessCap(0.0, config.maxSMB, overrideGateWeight)
 
         val accessCap = when (accessLevel) {
-            DoseAccessLevel.BLOCKED -> 0.0
+            DoseAccessLevel.BLOCKED -> blockedCap
             DoseAccessLevel.MICRO_ONLY -> microCap
             DoseAccessLevel.SMALL -> smallCap
             DoseAccessLevel.NORMAL -> Double.POSITIVE_INFINITY
@@ -8276,9 +8312,15 @@ class FCLvNext(
         when (accessLevel) {
 
             DoseAccessLevel.BLOCKED -> {
-                status.append("ACCESS BLOCKED → finalDose=0\n")
-                finalDose = 0.0
-                logRow.guardZoneLimited = true
+                if (blockedCap <= 0.0) {
+                    status.append("ACCESS BLOCKED → finalDose=0\n")
+                    finalDose = 0.0
+                    logRow.guardZoneLimited = true
+                } else if (finalDose > blockedCap) {
+                    status.append("ACCESS BLOCKED, positieve override: cap ${"%.2f".format(blockedCap)}\n")
+                    finalDose = blockedCap
+                    logRow.guardZoneLimited = true
+                }
             }
 
             DoseAccessLevel.MICRO_ONLY -> {
@@ -8396,7 +8438,8 @@ class FCLvNext(
             plannedDoseU = 0.0,   // geen geplande dosis → pure trend-projectie
             effectiveISF = input.effectiveISF,
             config = config,
-            mealSignal = mealSignal
+            mealSignal = mealSignal,
+            overrideRelax = overrideGateWeight
         ).projectedMinNoInsulin
         // Elke cyclus loggen (los van de EXPLOSIVE_RISE-boost hieronder, die
         // dit hergebruikt als veiligheidspoort) — puur diagnostisch, zie
@@ -11371,7 +11414,8 @@ class FCLvNext(
             plannedDoseU = commandedDose,
             effectiveISF = input.effectiveISF,
             config = config,
-            mealSignal = mealSignal
+            mealSignal = mealSignal,
+            overrideRelax = overrideGateWeight
         )
         logRow.hypoActive = hypoProj.active
         logRow.hypoProjectedBg = hypoProj.projectedMin
@@ -11668,7 +11712,8 @@ class FCLvNext(
                 plannedDoseU = commandedDose,
                 effectiveISF = input.effectiveISF,
                 config = config,
-                mealSignal = mealSignal
+                mealSignal = mealSignal,
+                overrideRelax = overrideGateWeight
             )
             logRow.hypoActive = hypoFinal.active
             if (hypoFinal.active) {
@@ -12472,6 +12517,28 @@ class FCLvNext(
                 }
             }
         }
+        doseCutTrace.mark("TAPER_CLAMP", commandedDose)
+        // 7/12/2026: the same release for the layers that held the BG at night (persistence hold, peak suppression, trajectory
+        // damping). A part of what they cut comes back, never when a safety layer cut in this cycle or the hypo check is active.
+        if (nightPlateauStrength > 0.0 && !commandedDoseIsFromCommit) {
+            val plateauCutU = doseCutTrace.cutBy(NightPlateau.PLATEAU_LAYERS)
+            val safetyCutU = doseCutTrace.cutBy(NightPlateau.SAFETY_LAYERS) + (if (logRow.hypoActive) 1.0 else 0.0)
+            val extraU = NightPlateau.extraRelease(
+                plateauCutU, safetyCutU, nightPlateauStrength, nightPlateau.quality, nightPlateau.weight
+            )
+            if (extraU > 0.005) {
+                val beforeExtra = commandedDose
+                commandedDose += extraU
+                nightPlateauReleasedU += extraU
+                status.append(
+                    "NACHT-PLATEAU: afgekapt door plateau-lagen ${"%.2f".format(plateauCutU)}U, " +
+                        "${"%.2f".format(beforeExtra)}->${"%.2f".format(commandedDose)}U " +
+                        "(gewicht ${"%.2f".format(nightPlateau.weight)}, kwaliteit ${"%.2f".format(nightPlateau.quality)})\n"
+                )
+                NightPlateau.recordRelease(context, now.millis)
+                doseCutTrace.mark("NIGHT_PLATEAU", commandedDose)
+            }
+        }
         // The CSV columns come from these events (merged at export), so the log row is not touched.
         if (nightPlateauStrength > 0.0 && (nightPlateau.weight > 0.001 || nightPlateau.locked || nightPlateauReleasedU > 0.005)) {
             NightPlateau.addEvent(
@@ -12479,7 +12546,6 @@ class FCLvNext(
                 NightPlateau.Event(now.millis, nightPlateau.weight, nightPlateau.quality, nightPlateauReleasedU, nightPlateau.locked)
             )
         }
-        doseCutTrace.mark("TAPER_CLAMP", commandedDose)
 
         // v151: ceiling for a normal dose right after a commit (see POST_COMMIT_*).
         // The commit cooldown does not stop this path, so a second big dose could follow 4 min later.
@@ -13287,10 +13353,11 @@ class FCLvNext(
         // FclTempOverrideSettings.nextDuePortionRequest()/erodeOutstandingPortions().
         // 5/11/2026: de override-rem (ernst, achtergehouden portie) voor de CSV. Alleen bij een positieve override
         // met een recente lage BG.
-        if (overridePositive && overrideBrakeSeverity > 0.01) {
+        // 6/12/2026: ook als de lage-BG blokkades zijn losgelaten (overrideGateWeight), kolom ovr_gate_weight.
+        if (overridePositive && (overrideBrakeSeverity > 0.01 || overrideGateWeight > 0.01)) {
             OverrideBrakeScale.addEvent(
                 context,
-                OverrideBrakeScale.Event(now.millis, overrideBrakeSeverity, ovrBrakePortionCutU)
+                OverrideBrakeScale.Event(now.millis, overrideBrakeSeverity, ovrBrakePortionCutU, overrideGateWeight)
             )
         }
         var portionDeliveredThisCycle = 0.0

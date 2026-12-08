@@ -14,6 +14,45 @@ class NightPlateauTest {
         values.mapIndexed { i, v -> Sample(startMs + i * 5 * min, v) }
 
     @Test
+    fun extraReleaseIsAPartOfWhatThePlateauLayersCut() {
+        // the night of 7/12/2026: wanted 0.45 U, cut to 0.03 U. Slider 15 percent, quality 0.5, weight 1.
+        assertThat(NightPlateau.extraRelease(0.42, 0.0, 0.15, 0.5, 1.0)).isWithin(1e-9).of(0.42 * 0.075)
+        assertThat(NightPlateau.extraRelease(0.42, 0.0, 0.25, 1.0, 1.0)).isWithin(1e-9).of(0.42 * 0.25)
+    }
+
+    @Test
+    fun extraReleaseIsZeroWithoutACutOrWithASafetyCut() {
+        assertThat(NightPlateau.extraRelease(0.0, 0.0, 0.25, 1.0, 1.0)).isEqualTo(0.0)
+        assertThat(NightPlateau.extraRelease(0.42, 0.3, 0.25, 1.0, 1.0)).isEqualTo(0.0)
+        assertThat(NightPlateau.extraRelease(0.42, 0.0, 0.0, 1.0, 1.0)).isEqualTo(0.0)
+        assertThat(NightPlateau.extraRelease(0.42, 0.0, 0.25, 1.0, 0.0)).isEqualTo(0.0)
+        assertThat(NightPlateau.extraRelease(Double.NaN, 0.0, 0.25, 1.0, 1.0)).isEqualTo(0.0)
+    }
+
+    @Test
+    fun extraReleaseGrowsSmoothlyWithTheWeightAndIsNeverMoreThanTheCut() {
+        var last = 0.0
+        var w = 0.0
+        while (w <= 1.0) {
+            val e = NightPlateau.extraRelease(0.5, 0.0, 0.25, 1.0, w)
+            assertThat(e).isAtLeast(last)
+            assertThat(e).isAtMost(0.5)
+            last = e
+            w += 0.05
+        }
+    }
+
+    @Test
+    fun theTraceSumsTheCutsOfTheChosenLayers() {
+        val trace = DoseCutTrace()
+        trace.mark("START", 0.45)
+        trace.mark("PERSIST", 0.05)
+        trace.mark("HYPO_PROTECTION", 0.0)
+        assertThat(trace.cutBy(NightPlateau.PLATEAU_LAYERS)).isWithin(1e-9).of(0.40)
+        assertThat(trace.cutBy(NightPlateau.SAFETY_LAYERS)).isWithin(1e-9).of(0.05)
+    }
+
+    @Test
     fun lowLimitIsTheHighestOfFourAndTargetMinusOne() {
         assertThat(NightPlateau.lowLimit(5.4)).isWithin(1e-9).of(4.4)
         assertThat(NightPlateau.lowLimit(5.0)).isWithin(1e-9).of(4.0)

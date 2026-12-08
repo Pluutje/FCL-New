@@ -10,11 +10,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import app.aaps.plugins.aps.R
 
 /**
- * Experimenteel-tabblad: alle proeven en metingen op één plek, elke kaart met een eigen titel.
- * Elke kaart zegt zelf of hij de dosering aanpast of alleen signaleert. Krijgt een meting later een
- * instelling (aan/uit of een niveau), dan blijft hij op dezelfde kaart staan.
+ * Experimenteel-tabblad: alle proeven en metingen op één plek, in vier vaste categorieën (zie ExperimentGroepen.kt).
+ * Elke kaart hoort bij precies één categorie. Elke kaart zegt zelf of hij de dosering aanpast of alleen signaleert.
+ * Een nieuwe kaart komt altijd in een van deze categorieën.
  */
 @Composable
 fun FclExperimentScreen() {
@@ -26,11 +27,16 @@ fun FclExperimentScreen() {
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        GroepMaaltijdStartKaart(context)
-        NewMealPaybackKaart(context)
+        CategorieKop(R.string.fcl_cat_start_title, R.string.fcl_cat_start_intro)
+        MaaltijdStartKaart(context)
+
+        CategorieKop(R.string.fcl_cat_hang_title, R.string.fcl_cat_hang_intro)
         NightPlateauKaart(context)
-        GroepRemmenLosserKaart(context)
-        GroepVoorzichtigKaart(context)
+
+        CategorieKop(R.string.fcl_cat_low_title, R.string.fcl_cat_low_intro)
+        NaLageBgKaart(context)
+
+        CategorieKop(R.string.fcl_cat_watch_title, R.string.fcl_cat_watch_intro)
         InsulinTimingKaart(context)
     }
 }

@@ -409,7 +409,14 @@ object FclTempOverrideSettings {
          */
         val alwaysGive: Boolean = false,
         /** Totaal al echt gegeven van deze portie (zelfde teken als amountU). Voor de status-UI: onderscheid "gegeven" en "vervallen". */
-        val deliveredU: Double = 0.0
+        val deliveredU: Double = 0.0,
+        /**
+         * 6/12/2026 (de gebruiker): het moment van de eerste en de laatste echte levering van deze portie (ms, 0 = nog niets
+         * geleverd). Een portie kan door de remschaal over meerdere cycli worden uitbetaald, dus de status-UI toont niet
+         * meer alleen de geplande tijd, maar ook wanneer de insuline echt is gegeven.
+         */
+        val firstDeliveredAtMs: Long = 0L,
+        val lastDeliveredAtMs: Long = 0L
     )
 
     /** Eén concreet verzoek om nu, dit cyclus, requestU bij commandedDose op te tellen — dit IS de (eventueel al door erodeOutstandingPortions() verlaagde) remainingU van de betreffende portie op het moment van de aanvraag, zie nextDuePortionRequest(). */
@@ -624,6 +631,8 @@ object FclTempOverrideSettings {
                     put("remainingU", p.remainingU)
                     put("alwaysGive", p.alwaysGive)
                     put("deliveredU", p.deliveredU)
+                    put("firstDeliveredAtMs", p.firstDeliveredAtMs)
+                    put("lastDeliveredAtMs", p.lastDeliveredAtMs)
                 }
             )
         }
@@ -667,7 +676,10 @@ object FclTempOverrideSettings {
                     alwaysGive = obj.optBoolean("alwaysGive", false),
                     // Oud schema zonder deliveredU: wat niet meer open staat telt als gegeven.
                     deliveredU = if (obj.has("deliveredU")) obj.optDouble("deliveredU", 0.0)
-                        else amountU - (if (obj.has("remainingU")) obj.optDouble("remainingU", amountU) else amountU)
+                        else amountU - (if (obj.has("remainingU")) obj.optDouble("remainingU", amountU) else amountU),
+                    // Oud schema zonder levertijden: 0 = onbekend, de status-UI toont dan geen tijd.
+                    firstDeliveredAtMs = obj.optLong("firstDeliveredAtMs", 0L),
+                    lastDeliveredAtMs = obj.optLong("lastDeliveredAtMs", 0L)
                 )
             }
         } catch (e: Exception) {
@@ -695,6 +707,8 @@ object FclTempOverrideSettings {
                     put("remainingU", p.remainingU)
                     put("alwaysGive", p.alwaysGive)
                     put("deliveredU", p.deliveredU)
+                    put("firstDeliveredAtMs", p.firstDeliveredAtMs)
+                    put("lastDeliveredAtMs", p.lastDeliveredAtMs)
                 }
             )
         }
@@ -798,9 +812,12 @@ object FclTempOverrideSettings {
                 (p.remainingU - deliveredU).coerceAtLeast(0.0)
             else
                 (p.remainingU - deliveredU).coerceAtMost(0.0)
+            val delivered = kotlin.math.abs(deliveredU) >= PORTION_EPS_U
             p.copy(
                 remainingU = if (kotlin.math.abs(newRemaining) < PORTION_EPS_U) 0.0 else newRemaining,
-                deliveredU = p.deliveredU + deliveredU
+                deliveredU = p.deliveredU + deliveredU,
+                firstDeliveredAtMs = if (delivered && p.firstDeliveredAtMs <= 0L) nowMs else p.firstDeliveredAtMs,
+                lastDeliveredAtMs = if (delivered) nowMs else p.lastDeliveredAtMs
             )
         }
         saveActivePortions(context, updated)

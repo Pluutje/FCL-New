@@ -41,7 +41,9 @@ object OverrideBrakeScale {
         /** 0 to 1: how deep and how recent the low was. */
         val severity: Double,
         /** Override portion (U) that was held back in this cycle. */
-        val portionCutU: Double
+        val portionCutU: Double,
+        /** 0 to 1: weight of the relaxed low-BG gates in this cycle, see [OverrideGateRelax]. Old events: 0. */
+        val gateWeight: Double = 0.0
     )
 
     private fun smooth01(x: Double): Double {
@@ -58,10 +60,16 @@ object OverrideBrakeScale {
      *  - level: 0 at [RECOVER_BG_START_MMOL] and lower, 1 at [RECOVER_BG_START_MMOL] + [RECOVER_BG_SPAN_MMOL] and higher
      *  - rising: 0 at a 5 min delta of 0 or lower, 1 from [RECOVER_DELTA_FULL] per 5 min
      * While the BG is still low or falling the brake stays as before (this is the hypo safety).
+     *
+     * 6/12/2026 (de gebruiker): the release was too slow. After a low of 3.8 at 18:05 the override "Moeilijke maaltijd"
+     * (portions 3.0, 2.0 and 1.5 U) gave only 0.55 U of the first portion at 18:20 (BG 4.6, rising 0.25 per 5 min), and
+     * the first portion took until 18:35. The portions after it wait for the first one to be paid. Now the level part is
+     * 0 at 4.0 and full at 4.4 (was 4.4 to 5.4), and the rising part is full from 0.12 per 5 min (was 0.20). When the BG
+     * stops rising or falls, the rising part goes to 0 and the brake is back at once.
      */
-    const val RECOVER_BG_START_MMOL = 4.4
-    const val RECOVER_BG_SPAN_MMOL = 1.0
-    const val RECOVER_DELTA_FULL = 0.2
+    const val RECOVER_BG_START_MMOL = 4.0
+    const val RECOVER_BG_SPAN_MMOL = 0.4
+    const val RECOVER_DELTA_FULL = 0.12
 
     /** 0 to 1: how far the BG has come back from the low, see above. */
     fun recovery(bgNow: Double, recentDelta5m: Double): Double =
@@ -102,9 +110,9 @@ object OverrideBrakeScale {
         if (raw.isBlank()) return emptyList()
         return raw.split("\n").mapNotNull { line ->
             val p = line.split(SEP)
-            if (p.size != 3) return@mapNotNull null
+            if (p.size != 3 && p.size != 4) return@mapNotNull null
             try {
-                Event(p[0].toLong(), p[1].toDouble(), p[2].toDouble())
+                Event(p[0].toLong(), p[1].toDouble(), p[2].toDouble(), if (p.size == 4) p[3].toDouble() else 0.0)
             } catch (_: Exception) { null }
         }.sortedBy { it.timestampMs }
     }
@@ -113,7 +121,7 @@ object OverrideBrakeScale {
     fun addEvent(context: Context, event: Event) {
         val first = System.currentTimeMillis() - KEEP_DAYS * 86_400_000L
         val all = (loadEvents(context) + event).filter { it.timestampMs >= first }.takeLast(MAX_EVENTS)
-        val text = all.joinToString("\n") { "${it.timestampMs}$SEP${it.severity}$SEP${it.portionCutU}" }
+        val text = all.joinToString("\n") { "${it.timestampMs}$SEP${it.severity}$SEP${it.portionCutU}$SEP${it.gateWeight}" }
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_EVENTS, text).apply()
     }
 

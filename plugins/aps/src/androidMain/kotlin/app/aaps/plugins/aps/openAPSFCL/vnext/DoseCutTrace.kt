@@ -57,6 +57,9 @@ class DoseCutTrace {
 
     fun totalCutU(): Double = cuts.values.sum()
 
+    /** The sum of the cuts of the given layers in this cycle (0 when they did not cut). Read only. */
+    fun cutBy(layers: Collection<String>): Double = layers.sumOf { cuts[it] ?: 0.0 }
+
     /** The layer with the biggest cut, or the hard stop, or empty. */
     fun topLayer(): String =
         if (hardStopLayer.isNotEmpty()) hardStopLayer else cuts.maxByOrNull { it.value }?.key ?: ""

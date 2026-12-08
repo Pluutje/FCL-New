@@ -97,11 +97,39 @@ class OverrideBrakeScaleTest {
 
     @Test
     fun `the release is smooth`() {
-        val a = OverrideBrakeScale.severity(3.3, 20.0, 4.7, 0.3)
-        val b = OverrideBrakeScale.severity(3.3, 20.0, 5.0, 0.3)
-        val c = OverrideBrakeScale.severity(3.3, 20.0, 5.3, 0.3)
+        val a = OverrideBrakeScale.severity(3.3, 20.0, 4.1, 0.3)
+        val b = OverrideBrakeScale.severity(3.3, 20.0, 4.2, 0.3)
+        val c = OverrideBrakeScale.severity(3.3, 20.0, 4.3, 0.3)
         assertThat(a).isGreaterThan(b)
         assertThat(b).isGreaterThan(c)
         assertThat(a).isLessThan(1.0)
+        assertThat(OverrideBrakeScale.severity(3.3, 20.0, 4.4, 0.3)).isWithin(1e-9).of(0.0)
+    }
+
+    @Test
+    fun `the release is smooth in the rise too`() {
+        val a = OverrideBrakeScale.severity(3.3, 20.0, 4.8, 0.03)
+        val b = OverrideBrakeScale.severity(3.3, 20.0, 4.8, 0.06)
+        val c = OverrideBrakeScale.severity(3.3, 20.0, 4.8, 0.09)
+        assertThat(a).isGreaterThan(b)
+        assertThat(b).isGreaterThan(c)
+        assertThat(OverrideBrakeScale.severity(3.3, 20.0, 4.8, 0.12)).isWithin(1e-9).of(0.0)
+    }
+
+    @Test
+    fun `the evening of 6 12 2026 releases the first portion at once`() {
+        // lowest 3.8 at 18:05. 18:20: BG 4.6, +0.25 per 5 min. Before: 82 percent brake, 0.55 of 3.0 U passed.
+        val severity = OverrideBrakeScale.severity(3.8, 15.0, 4.6, 0.25)
+        assertThat(severity).isWithin(1e-9).of(0.0)
+        assertThat(OverrideBrakeScale.portionScale(true, severity)).isWithin(1e-9).of(1.0)
+        // 18:10: BG 4.0 is still fully braked, and at 18:15 (BG 4.3, +0.19) most of the brake is already gone.
+        assertThat(OverrideBrakeScale.severity(3.8, 5.0, 4.0, 0.09)).isGreaterThan(0.8)
+        assertThat(OverrideBrakeScale.severity(3.8, 10.0, 4.3, 0.19)).isLessThan(0.3)
+    }
+
+    @Test
+    fun `a BG that falls again brings the brake back at once`() {
+        assertThat(OverrideBrakeScale.severity(3.8, 15.0, 4.6, 0.0)).isGreaterThan(0.8)
+        assertThat(OverrideBrakeScale.severity(3.8, 15.0, 4.6, -0.2)).isGreaterThan(0.8)
     }
 }

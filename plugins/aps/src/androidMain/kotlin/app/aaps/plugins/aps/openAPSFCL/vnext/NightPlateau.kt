@@ -116,6 +116,29 @@ object NightPlateau {
         return ceiling + (wanted - ceiling) * share
     }
 
+    /**
+     * 7/12/2026 (night of 6 to 7/12): the hanging BG at night was not held down by the TAPER CLAMP but by other layers: the
+     * persistence hold (PERSIST), the peak suppression and the trajectory damping took 90 percent of a wanted dose of about
+     * 0.45 U per cycle for hours. These layers also let the card release a part of what they cut.
+     */
+    val PLATEAU_LAYERS: List<String> = listOf("PERSIST", "PEAK_SUPPRESSION", "TRAJECTORY_DAMPING")
+
+    /** If one of these layers cut in the cycle, the card releases nothing: they are the safety layers. */
+    val SAFETY_LAYERS: List<String> = listOf(
+        "HYPO_PROTECTION", "ACCESS_LEVEL", "POSTPEAK_LOCKOUT", "DOWNTREND_GATE", "RESERVE_STASH", "PRE_RESERVE_SPLIT"
+    )
+
+    /**
+     * The extra dose (U) that the card releases from what the plateau layers cut ([plateauCutU]). Zero when a safety layer
+     * cut in the same cycle ([safetyCutU] above a small noise level). Never more than the cut itself.
+     */
+    fun extraRelease(plateauCutU: Double, safetyCutU: Double, strength: Double, quality: Double, weight: Double): Double {
+        if (!plateauCutU.isFinite() || plateauCutU <= 0.0) return 0.0
+        if (safetyCutU > 0.005) return 0.0
+        val share = strength.coerceIn(0.0, 1.0) * quality.coerceIn(0.0, 1.0) * weight.coerceIn(0.0, 1.0)
+        return plateauCutU * share
+    }
+
     /** The lock after a low BG. All times are 0 when not set. */
     data class Lock(val lockedAtMs: Long = 0L, val recoverSinceMs: Long = 0L, val reentryFromMs: Long = 0L)
 

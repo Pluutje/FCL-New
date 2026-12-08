@@ -762,13 +762,20 @@ private fun OverrideStatusBottomSheet(
                     // afbouw of erosie is geschrapt, stond ook op 0. deliveredU maakt het verschil.
                     val deliveredAbs = kotlin.math.abs(p.deliveredU)
                     val givenFully = deliveredAbs >= kotlin.math.abs(p.amountU) - 0.005
+                    // 6/12/2026 (de gebruiker): toon wanneer de insuline echt is gegeven. Een portie kan door de remschaal
+                    // over meerdere cycli worden uitbetaald: dan staat er "18:20–18:35". Een oud schema heeft geen tijden.
+                    val givenAtText = if (p.firstDeliveredAtMs > 0L) {
+                        val first = dateUtil.timeString(p.firstDeliveredAtMs)
+                        val last = dateUtil.timeString(p.lastDeliveredAtMs)
+                        if (last == first) " $first" else " $first–$last"
+                    } else ""
                     val (statusText, statusColor) = when {
-                        fullyDone && givenFully -> "✓ gegeven" to MaterialTheme.colorScheme.primary
+                        fullyDone && givenFully -> "✓ gegeven$givenAtText" to MaterialTheme.colorScheme.primary
                         fullyDone && deliveredAbs >= 0.005 ->
-                            "◐ deels gegeven ${"%+.2f".format(p.deliveredU)} E" to MaterialTheme.colorScheme.tertiary
+                            "◐ deels gegeven ${"%+.2f".format(p.deliveredU)} E$givenAtText" to MaterialTheme.colorScheme.tertiary
                         fullyDone -> "✗ vervallen (niet gegeven)" to MaterialTheme.colorScheme.error
                         untouched -> "⏳ gepland" to MaterialTheme.colorScheme.onSurfaceVariant
-                        else -> "◐ nog ${"%+.2f".format(p.remainingU)} E" to MaterialTheme.colorScheme.tertiary
+                        else -> "◐ nog ${"%+.2f".format(p.remainingU)} E$givenAtText" to MaterialTheme.colorScheme.tertiary
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
