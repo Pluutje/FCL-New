@@ -23,7 +23,10 @@ android {
         }
         named("debug") {
             enableUnitTestCoverage = true
-            enableAndroidTestCoverage = true
+            // Off since 9/12/2026. With this on, Jacoco puts counters in every class of the debug APK. FCLvNext.getAdvice
+            // is so large that it then goes over the 64 KB method limit ("Method too large") and the APK cannot be built.
+            // This only gave coverage for connectedAndroidTest, which is not run. Unit test coverage stays on.
+            enableAndroidTestCoverage = false
         }
     }
 

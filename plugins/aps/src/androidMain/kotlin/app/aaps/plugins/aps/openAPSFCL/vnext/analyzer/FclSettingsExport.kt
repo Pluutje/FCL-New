@@ -46,7 +46,6 @@ object FclSettingsExport {
 
     /** Internal tuning values (Double). Add a key here and it is exported. */
     private val TUNING_DOUBLE_KEYS = listOf(
-        DoubleKey.fcl_vnext_peak_prediction_threshold,
         DoubleKey.fcl_vnext_watching_frontload_frac,
         DoubleKey.fcl_vnext_watching_min_delta,
         DoubleKey.fcl_vnext_peak_prediction_horizon_h,
@@ -54,10 +53,7 @@ object FclSettingsExport {
         DoubleKey.fcl_vnext_peak_iob_brake_suppress,
         DoubleKey.fcl_vnext_early_boost_factor,
         DoubleKey.fcl_vnext_early_boost_min_confidence,
-        DoubleKey.fcl_vnext_early_rise_frac_min,
-        DoubleKey.fcl_vnext_peak_max_slope_weight,
         DoubleKey.fcl_vnext_late_commit_decay_factor,
-        DoubleKey.fcl_vnext_late_commit_decay_threshold,
         DoubleKey.fcl_vnext_sustained_rise_slope_min,
         DoubleKey.fcl_vnext_early_peak_bias_mmol,
     )

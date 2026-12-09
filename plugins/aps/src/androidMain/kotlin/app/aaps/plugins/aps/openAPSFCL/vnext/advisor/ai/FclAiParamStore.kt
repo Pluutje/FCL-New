@@ -87,9 +87,7 @@ object FclAiParamStore {
     const val K_COMMIT_COOLDOWN_MINUTES    = "commitCooldownMinutes"
     const val K_EARLY_BOOST_MIN_CONFIDENCE = "earlyBoostMinConfidence"
     const val K_EARLY_BOOST_MAX_COMMITS    = "earlyBoostMaxCommits"
-    const val K_EARLY_RISE_FRAC_MIN        = "earlyRiseFracMin"
     const val K_LATE_COMMIT_DECAY_FACTOR   = "lateCommitDecayFactor"
-    const val K_LATE_COMMIT_DECAY_THRESHOLD= "lateCommitDecayThreshold"
     const val K_SUSTAINED_RISE_SLOPE_MIN   = "sustainedRiseSlopeMin"
     const val K_SUSTAINED_RISE_MIN_TARGET  = "sustainedRiseMinTarget"
 }

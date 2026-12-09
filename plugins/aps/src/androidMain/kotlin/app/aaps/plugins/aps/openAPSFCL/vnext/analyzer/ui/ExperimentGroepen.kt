@@ -15,6 +15,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.aaps.plugins.aps.R
+import app.aaps.plugins.aps.openAPSFCL.vnext.BigRiseRelax
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyExperimentWeights
 import app.aaps.plugins.aps.openAPSFCL.vnext.ExperimentStrengths
 import app.aaps.plugins.aps.openAPSFCL.vnext.ExperimentStrengths.Experiment
@@ -26,7 +27,7 @@ import kotlin.math.roundToInt
  * The tab "Experimenteel" is split in four categories (8/12/2026). Every card, now and in the future, belongs to exactly
  * one of them:
  *
- *  1. Maaltijd starten: more insulin early in a meal ([Experiment.T1_BOOST]).
+ *  1. Maaltijd starten: more insulin early in a meal ([Experiment.T1_BOOST], [Experiment.BIG_RISE_RELAX]).
  *  2. BG hangt boven target: the BG stays too high ([Experiment.NIGHT_PLATEAU]). The part for a slowly falling BG
  *     ([Experiment.DOWNTREND_PASS]) is fixed in the code and has no card.
  *  3. Veiligheid na een lage BG: less insulin after a low ([Experiment.REBOUND_BRAKE]).
@@ -72,6 +73,30 @@ fun MaaltijdStartKaart(context: Context) {
             belowSlider = {
                 val bonus = EarlyExperimentWeights.BONUS_AT_100 * strength
                 Text(stringResource(R.string.fcl_t1_effect, bonus.toFloat()), style = MaterialTheme.typography.bodySmall)
+            }
+        )
+    }
+}
+
+/** Category 1: looser brakes on a big, fast rise. See [BigRiseRelax]. */
+@Composable
+fun GroteStijgingKaart(context: Context) {
+    val headColor = MaterialTheme.colorScheme.onSurfaceVariant
+    var strength by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.BIG_RISE_RELAX)) }
+    ExperimentKaart(
+        title = stringResource(R.string.fcl_bigrise_title),
+        badge = stringResource(if (strength > 0) R.string.fcl_card_adjusts else R.string.fcl_card_off),
+        extraLine = stringResource(R.string.fcl_strength_state, strength)
+    ) {
+        Text(stringResource(R.string.fcl_bigrise_intro), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_bigrise_note), style = MaterialTheme.typography.labelSmall, color = headColor)
+        StrengthSectie(
+            context, Experiment.BIG_RISE_RELAX, strength, { strength = it },
+            R.string.fcl_bigrise_title, R.string.fcl_strength_slider_intro, R.string.fcl_strength_slider_note,
+            showTitle = false,
+            belowSlider = {
+                val giveBack = BigRiseRelax.MAX_GIVE_BACK * strength.coerceAtMost(100)
+                Text(stringResource(R.string.fcl_bigrise_effect, giveBack.roundToInt()), style = MaterialTheme.typography.bodySmall)
             }
         )
     }

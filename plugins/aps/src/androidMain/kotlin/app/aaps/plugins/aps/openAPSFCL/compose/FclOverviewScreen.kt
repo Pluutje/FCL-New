@@ -109,6 +109,7 @@ import app.aaps.ui.compose.overview.graphs.SecondaryGraphCompose
 import app.aaps.ui.compose.overview.graphs.graphInspectTouch
 import app.aaps.ui.compose.overview.graphs.timestampToX
 import app.aaps.ui.compose.overview.RunningModeRing
+import app.aaps.ui.compose.overview.bgRingArc
 import com.patrykandpatrick.vico.compose.cartesian.Scroll
 import com.patrykandpatrick.vico.compose.cartesian.VicoScrollState
 import com.patrykandpatrick.vico.compose.cartesian.VicoZoomState
@@ -439,7 +440,9 @@ fun FclOverviewScreen(
                         timeAgoText = timeAgoText(bgInfo?.timestamp, dateUtil),
                         // 15/09/2026 (de gebruiker) — kleiner dan de standaard 17sp: op dit compacte
                         // scherm past de tekst anders net niet mooi binnen de cirkel.
-                        timeAgoStyle = MaterialTheme.typography.labelSmall
+                        timeAgoStyle = MaterialTheme.typography.labelSmall,
+                        // Dev update (12/2026): de pijl van de loop-stand staat in de ring, dus daar blijft een stuk van de ring leeg.
+                        ringArc = bgRingArc(rmData?.mode)
                     )
                 }
                 Spacer(modifier = Modifier.weight(1f))

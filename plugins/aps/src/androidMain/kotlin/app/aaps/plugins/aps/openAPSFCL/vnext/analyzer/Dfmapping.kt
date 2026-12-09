@@ -144,9 +144,6 @@ object DFMapping {
             // niet kan overschrijven via de DoubleKey-fix in FCLvNextConfig).
             // Zie ook DFMapping.toStvMap() voor de stv-blok waarden.
 
-            // Piek-drempel: D hoog = agressiever = eerder remmen gewenst
-            peakPredictionThreshold       = max(10.5, 12.5 - (dEff - 1.0) * 2.0),
-
             // Actiedrempel: D hoog = systeem activeert bij kleinere stijging
             // F hoog = eerder frontload gewenst = ook lagere activatiedrempel
             // Gecombineerd: D verlaagt (meer insuline nodig), F verlaagt (eerder actief)
@@ -213,11 +210,6 @@ object DFMapping {
                 val minLcd = if (fEff >= 0.65) 0.45 else 0.0
                 rawLcd.coerceIn(minLcd, REF_LCD_MAX + 0.65)
             },
-            lateCommitDecayThreshold      = max(0.40, 0.55 - (fEff - 0.5) * 0.10),
-
-            // Piekkalibr.: F hoog = steilere vroege stijging verwacht
-            earlyRiseFracMin              = min(0.65, 0.35 + (fEff - 0.5) * 0.50),
-            peakMaxSlopeWeight            = max(0.0, (fEff - 0.6) * 0.5),
 
             // Sustained Rise Response: F hoog = makkelijker triggeren
             // F=0.50: drempel=0.40 (conservatief)

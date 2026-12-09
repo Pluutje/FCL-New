@@ -372,9 +372,9 @@ object DFLearner {
     // van de AI-adviseur soepel kan "afbouwen" in plaats van abrupt terug te
     // vallen op de D/F-formule.
     //
-    // De overige 7 AI-aanpasbare parameters (watchingMinDeltaToTarget,
+    // De overige 5 AI-aanpasbare parameters (watchingMinDeltaToTarget,
     // commitCooldownMinutes, earlyBoostMinConfidence, earlyBoostMaxCommits,
-    // earlyRiseFracMin, lateCommitDecayThreshold, sustainedRiseSlopeMin) zijn
+    // sustainedRiseSlopeMin) zijn
     // pure, verse D/F-formule-uitkomsten zonder zo'n eigen tussenstap. Deze
     // generieke opslag + zachte-convergentie-functie geeft ze dezelfde
     // soepele overgang, zonder voor elk van de 7 een eigen los functiepaar te

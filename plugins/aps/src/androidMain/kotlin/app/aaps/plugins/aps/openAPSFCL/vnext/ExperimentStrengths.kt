@@ -73,7 +73,13 @@ object ExperimentStrengths {
          * At night the TAPER CLAMP ceiling moves toward the wanted dose when the BG hangs above target (0 to 25 percent,
          * off by default). Also scaled by a quality that the card learns itself. See [NightPlateau].
          */
-        NIGHT_PLATEAU("night_plateau", maxPercent = 25, stepPercent = 5)
+        NIGHT_PLATEAU("night_plateau", maxPercent = 25, stepPercent = 5),
+
+        /**
+         * On a big, fast rise with a high BG, no recent low and a low IOB cover, up to half of the cut of the IOB brake and
+         * the step decay brake is given back (0 to 100 percent, off by default). See [BigRiseRelax].
+         */
+        BIG_RISE_RELAX("big_rise_relax", maxPercent = 100)
     }
 
     /** Old settings from before 8/11/2026. They are read once, until the user saves a new strength. */

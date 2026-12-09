@@ -29,6 +29,7 @@ fun FclExperimentScreen() {
     ) {
         CategorieKop(R.string.fcl_cat_start_title, R.string.fcl_cat_start_intro)
         MaaltijdStartKaart(context)
+        GroteStijgingKaart(context)
 
         CategorieKop(R.string.fcl_cat_hang_title, R.string.fcl_cat_hang_intro)
         NightPlateauKaart(context)

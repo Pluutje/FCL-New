@@ -12,8 +12,7 @@ object ConfigOverrideWriter {
 
     // ── Defaults Groep-3 params ───────────────────────────────────────────
     object Defaults {
-        const val PEAK_PREDICTION_THRESHOLD  = 12.5
-        const val WATCHING_FRONTLOAD_FRAC    = 0.64
+        const val WATCHING_FRONTLOAD_FRAC   = 0.64
         const val WATCHING_MIN_DELTA_TARGET  = 1.50
         const val COMMIT_COOLDOWN_MINUTES    = 13
         const val PEAK_PREDICTION_HORIZON_H  = 1.2
@@ -22,10 +21,7 @@ object ConfigOverrideWriter {
         const val EARLY_BOOST_FACTOR         = 1.0
         const val EARLY_BOOST_MIN_CONFIDENCE = 0.50
         const val EARLY_BOOST_MAX_COMMITS    = 2
-        const val EARLY_RISE_FRAC_MIN        = 0.35
-        const val PEAK_MAX_SLOPE_WEIGHT      = 0.0
         const val LATE_COMMIT_DECAY_FACTOR   = 0.0
-        const val LATE_COMMIT_DECAY_THRESHOLD = 0.55
         const val SUSTAINED_RISE_SLOPE_MIN   = 0.40
         const val SUSTAINED_RISE_MIN_TARGET  = 12
         const val EARLY_PEAK_BIAS_MMOL       = 0.0
@@ -43,7 +39,6 @@ object ConfigOverrideWriter {
 
     // ── ActiveParams: actuele FCLvNext parameterwaarden ──────────────────
     data class ActiveParams(
-        val peakPredictionThreshold:       Double  = Defaults.PEAK_PREDICTION_THRESHOLD,
         val watchingFrontloadFrac:         Double  = Defaults.WATCHING_FRONTLOAD_FRAC,
         val watchingMinDeltaToTarget:      Double  = Defaults.WATCHING_MIN_DELTA_TARGET,
         val commitCooldownMinutes:         Int     = Defaults.COMMIT_COOLDOWN_MINUTES,
@@ -53,10 +48,7 @@ object ConfigOverrideWriter {
         val earlyBoostFactor:              Double  = Defaults.EARLY_BOOST_FACTOR,
         val earlyBoostMinConfidence:       Double  = Defaults.EARLY_BOOST_MIN_CONFIDENCE,
         val earlyBoostMaxCommits:          Int     = Defaults.EARLY_BOOST_MAX_COMMITS,
-        val earlyRiseFracMin:              Double  = Defaults.EARLY_RISE_FRAC_MIN,
-        val peakMaxSlopeWeight:            Double  = Defaults.PEAK_MAX_SLOPE_WEIGHT,
         val lateCommitDecayFactor:         Double  = Defaults.LATE_COMMIT_DECAY_FACTOR,
-        val lateCommitDecayThreshold:      Double  = Defaults.LATE_COMMIT_DECAY_THRESHOLD,
         val sustainedRiseSlopeMin:         Double  = Defaults.SUSTAINED_RISE_SLOPE_MIN,
         val sustainedRiseMinTarget:        Int     = Defaults.SUSTAINED_RISE_MIN_TARGET,
         val earlyPeakBiasMmol:             Double  = Defaults.EARLY_PEAK_BIAS_MMOL,
@@ -70,7 +62,6 @@ object ConfigOverrideWriter {
 
     // ── ParamOverrides: Groep-3 fijnafstelling ────────────────────────────
     data class ParamOverrides(
-        val peakPredictionThreshold:       Double? = null,
         val watchingFrontloadFrac:         Double? = null,
         val watchingMinDeltaToTarget:      Double? = null,
         val commitCooldownMinutes:         Int?    = null,
@@ -80,17 +71,13 @@ object ConfigOverrideWriter {
         val earlyBoostFactor:              Double? = null,
         val earlyBoostMinConfidence:       Double? = null,
         val earlyBoostMaxCommits:          Int?    = null,
-        val earlyRiseFracMin:              Double? = null,
-        val peakMaxSlopeWeight:            Double? = null,
         val lateCommitDecayFactor:         Double? = null,
-        val lateCommitDecayThreshold:      Double? = null,
         val sustainedRiseSlopeMin:         Double? = null,
         val sustainedRiseMinTarget:        Int?    = null,
         val earlyPeakBiasMmol:             Double? = null
     ) {
         fun isEmpty() =
-            peakPredictionThreshold       == null &&
-                watchingFrontloadFrac         == null &&
+            watchingFrontloadFrac         == null &&
                 watchingMinDeltaToTarget      == null &&
                 commitCooldownMinutes         == null &&
                 peakPredictionHorizonH        == null &&
@@ -99,10 +86,7 @@ object ConfigOverrideWriter {
                 earlyBoostFactor              == null &&
                 earlyBoostMinConfidence       == null &&
                 earlyBoostMaxCommits          == null &&
-                earlyRiseFracMin              == null &&
-                peakMaxSlopeWeight            == null &&
                 lateCommitDecayFactor         == null &&
-                lateCommitDecayThreshold      == null &&
                 sustainedRiseSlopeMin         == null &&
                 sustainedRiseMinTarget        == null &&
                 earlyPeakBiasMmol             == null
@@ -119,7 +103,6 @@ object ConfigOverrideWriter {
             ?: return ActiveParams()
         val c = snap.config
         return ActiveParams(
-            peakPredictionThreshold       = c.peakPredictionThreshold,
             watchingFrontloadFrac         = c.watchingFrontloadFrac,
             watchingMinDeltaToTarget      = c.watchingMinDeltaToTarget,
             commitCooldownMinutes         = c.commitCooldownMinutes,
@@ -129,10 +112,7 @@ object ConfigOverrideWriter {
             earlyBoostFactor              = c.earlyBoostFactor,
             earlyBoostMinConfidence       = c.earlyBoostMinConfidence,
             earlyBoostMaxCommits          = c.earlyBoostMaxCommits,
-            earlyRiseFracMin              = c.earlyRiseFracMin,
-            peakMaxSlopeWeight            = c.peakMaxSlopeWeight,
             lateCommitDecayFactor         = c.lateCommitDecayFactor,
-            lateCommitDecayThreshold      = c.lateCommitDecayThreshold,
             sustainedRiseSlopeMin         = c.sustainedRiseSlopeMin,
             sustainedRiseMinTarget        = c.sustainedRiseMinTarget,
             earlyPeakBiasMmol             = c.earlyPeakBiasMmol,
@@ -252,7 +232,6 @@ object ConfigOverrideWriter {
                     } ?: false
 
                     app.aaps.plugins.aps.openAPSFCL.vnext.FCLvNextConfigOverride.ParamOverrides(
-                        peakPredictionThreshold       = p.peakPredictionThreshold,
                         // ── AI-PARAM-STORE PRIORITEIT (01/07/2026) ─────────────────
                         // Als de AI-advisor een waarde heeft goedgekeurd voor deze parameters,
                         // wint die altijd boven de DFLearner-fallback. Zo is er één waarheid:
@@ -293,22 +272,9 @@ object ConfigOverrideWriter {
                             DFLearner.getTrackedParam(it, "earlyBoostMaxCommits", (p.earlyBoostMaxCommits ?: 0).toDouble()).let { v -> kotlin.math.round(v).toInt() }
                         },
 
-                        earlyRiseFracMin = (if (aiEnabled) context?.let {
-                            app.aaps.plugins.aps.openAPSFCL.vnext.advisor.ai.FclAiParamStore.getDouble(it, app.aaps.plugins.aps.openAPSFCL.vnext.advisor.ai.FclAiParamStore.K_EARLY_RISE_FRAC_MIN)
-                        } else null) ?: p.earlyRiseFracMin ?: context?.let {
-                            DFLearner.getTrackedParam(it, "earlyRiseFracMin", p.earlyRiseFracMin ?: 0.0)
-                        },
-                        peakMaxSlopeWeight            = p.peakMaxSlopeWeight,
-
                         lateCommitDecayFactor = (if (aiEnabled) context?.let {
                             app.aaps.plugins.aps.openAPSFCL.vnext.advisor.ai.FclAiParamStore.getDouble(it, app.aaps.plugins.aps.openAPSFCL.vnext.advisor.ai.FclAiParamStore.K_LATE_COMMIT_DECAY_FACTOR)
                         } else null) ?: p.lateCommitDecayFactor,
-
-                        lateCommitDecayThreshold = (if (aiEnabled) context?.let {
-                            app.aaps.plugins.aps.openAPSFCL.vnext.advisor.ai.FclAiParamStore.getDouble(it, app.aaps.plugins.aps.openAPSFCL.vnext.advisor.ai.FclAiParamStore.K_LATE_COMMIT_DECAY_THRESHOLD)
-                        } else null) ?: p.lateCommitDecayThreshold ?: context?.let {
-                            DFLearner.getTrackedParam(it, "lateCommitDecayThreshold", p.lateCommitDecayThreshold ?: 0.0)
-                        },
 
                         sustainedRiseSlopeMin = (if (aiEnabled) context?.let {
                             app.aaps.plugins.aps.openAPSFCL.vnext.advisor.ai.FclAiParamStore.getDouble(it, app.aaps.plugins.aps.openAPSFCL.vnext.advisor.ai.FclAiParamStore.K_SUSTAINED_RISE_SLOPE_MIN)

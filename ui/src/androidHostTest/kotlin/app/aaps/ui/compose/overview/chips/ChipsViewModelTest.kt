@@ -11,7 +11,6 @@ import app.aaps.core.interfaces.overview.graph.IobGraphData
 import app.aaps.core.interfaces.overview.graph.OverviewDataCache
 import app.aaps.core.interfaces.resources.ResourceHelper
 import app.aaps.core.interfaces.rx.bus.RxBus
-import app.aaps.core.interfaces.utils.DecimalFormatter
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -36,7 +35,6 @@ internal class ChipsViewModelTest {
     @Mock private lateinit var persistenceLayer: PersistenceLayer
     @Mock private lateinit var sensitivityOverview: SensitivityOverview
     @Mock private lateinit var rh: ResourceHelper
-    @Mock private lateinit var decimalFormatter: DecimalFormatter
     @Mock private lateinit var rxBus: RxBus
     @Mock private lateinit var tempOverrideStatusProvider: TempOverrideStatusProvider
 
@@ -59,8 +57,7 @@ internal class ChipsViewModelTest {
             TempOverrideStatusProvider.Snapshot(active = false, targetPct = 100, effectiveMul = 1.0, remainingMinutes = -1)
         )
         sut = ChipsViewModel(
-            cache, iobCobCalculator, loop, config, persistenceLayer, sensitivityOverview, rh, decimalFormatter,
-            rxBus, tempOverrideStatusProvider
+            cache, iobCobCalculator, loop, config, persistenceLayer, sensitivityOverview, rh, rxBus, tempOverrideStatusProvider
         )
     }
 

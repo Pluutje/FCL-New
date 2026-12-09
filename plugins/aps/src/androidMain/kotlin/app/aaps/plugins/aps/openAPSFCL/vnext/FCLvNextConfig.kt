@@ -142,7 +142,6 @@ data class FCLvNextConfig(
     val enableFastCarbOverride: Boolean,
 
     // peak prediction (updatePeakEstimate)
-    val peakPredictionThreshold: Double,
     val peakConfirmCycles: Int,
     val peakMinConsistency: Double,
     val peakMinSlope: Double,
@@ -247,20 +246,11 @@ data class FCLvNextConfig(
     val earlyBoostMaxCommits: Int,          // max aantal commits waarbij boost actief is (1–3)
 
 
-    // ── Peak Prediction Calibration ── Analyzer-optimaliseerbaar ────────
-    /** Ondergrens riseFrac aan het begin van episode. Was hardcoded 0.35.
-     *  Hoger = langere vroege horizon. Bereik 0.35–0.85. */
-    val earlyRiseFracMin: Double,
-    /** Gewicht maxSlope in v-berekening: v = vBlended*(1-w) + maxSlope*w.
-     *  0.0 = huidig gedrag. Bereik 0.0–0.60. */
-    val peakMaxSlopeWeight: Double,
-
     // ── Frontload-shift: late commit demping na vroege boost ─────────
     // Na earlyBoost (boostCommitCount > 0), dempt commits als iobRatio
     // de drempel overschrijdt. Doel: insuline vroeg concentreren,
     // minder laat — lagere IOB op en na de piek.
     val lateCommitDecayFactor: Double,    // 0.0 = uit, bereik 0.0–1.0
-    val lateCommitDecayThreshold: Double, // iobRatio drempel. Bereik 0.30–0.70
 
     // ── Sustained Rise Response ───────────────────────────────────────────
     // sustainedRiseSlopeMin: slopedrempel (mmol/min) voor de aanhoudende-stijging teller.
@@ -328,8 +318,7 @@ fun loadFCLvNextConfig(
     // de config_override.json (consume_after_use: true).
     val po = override?.paramOverrides
     if (po != null) {
-        po.peakPredictionThreshold?.let       { prefs.put(DoubleKey.fcl_vnext_peak_prediction_threshold, it) }
-        po.watchingFrontloadFrac?.let         { prefs.put(DoubleKey.fcl_vnext_watching_frontload_frac, it) }
+        po.watchingFrontloadFrac?.let        { prefs.put(DoubleKey.fcl_vnext_watching_frontload_frac, it) }
         po.watchingMinDeltaToTarget?.let      { prefs.put(DoubleKey.fcl_vnext_watching_min_delta, it) }
         po.commitCooldownMinutes?.let         { prefs.put(IntKey.fcl_vnext_commit_cooldown_minutes, it) }
         po.peakPredictionHorizonH?.let        { prefs.put(DoubleKey.fcl_vnext_peak_prediction_horizon_h, it) }
@@ -338,10 +327,7 @@ fun loadFCLvNextConfig(
         po.earlyBoostFactor?.let              { prefs.put(DoubleKey.fcl_vnext_early_boost_factor, it) }
         po.earlyBoostMinConfidence?.let       { prefs.put(DoubleKey.fcl_vnext_early_boost_min_confidence, it) }
         po.earlyBoostMaxCommits?.let          { prefs.put(IntKey.fcl_vnext_early_boost_max_commits, it) }
-        po.earlyRiseFracMin?.let              { prefs.put(DoubleKey.fcl_vnext_early_rise_frac_min, it) }
-        po.peakMaxSlopeWeight?.let            { prefs.put(DoubleKey.fcl_vnext_peak_max_slope_weight, it) }
         po.lateCommitDecayFactor?.let         { prefs.put(DoubleKey.fcl_vnext_late_commit_decay_factor, it) }
-        po.lateCommitDecayThreshold?.let      { prefs.put(DoubleKey.fcl_vnext_late_commit_decay_threshold, it) }
         po.sustainedRiseSlopeMin?.let         { prefs.put(DoubleKey.fcl_vnext_sustained_rise_slope_min, it) }
         po.sustainedRiseMinTarget?.let        { prefs.put(IntKey.fcl_vnext_sustained_rise_min_target, it) }
         po.earlyPeakBiasMmol?.let             { prefs.put(DoubleKey.fcl_vnext_early_peak_bias_mmol, it) }
@@ -490,7 +476,6 @@ fun loadFCLvNextConfig(
         earlyStage1ThresholdMul  = 0.80,
         enableFastCarbOverride   = true,
 
-        peakPredictionThreshold  = po?.peakPredictionThreshold ?: prefs.get(DoubleKey.fcl_vnext_peak_prediction_threshold),
         peakConfirmCycles        = 2,
         peakMinConsistency       = 0.55,
         peakMinSlope             = 0.5,
@@ -569,10 +554,7 @@ fun loadFCLvNextConfig(
         earlyBoostMinConfidence  = (po?.earlyBoostMinConfidence ?: prefs.get(DoubleKey.fcl_vnext_early_boost_min_confidence))
             .coerceAtMost(0.40),
         earlyBoostMaxCommits     = po?.earlyBoostMaxCommits    ?: prefs.get(IntKey.fcl_vnext_early_boost_max_commits),
-        earlyRiseFracMin         = po?.earlyRiseFracMin        ?: prefs.get(DoubleKey.fcl_vnext_early_rise_frac_min),
-        peakMaxSlopeWeight       = po?.peakMaxSlopeWeight      ?: prefs.get(DoubleKey.fcl_vnext_peak_max_slope_weight),
         lateCommitDecayFactor    = po?.lateCommitDecayFactor   ?: prefs.get(DoubleKey.fcl_vnext_late_commit_decay_factor),
-        lateCommitDecayThreshold = po?.lateCommitDecayThreshold ?: prefs.get(DoubleKey.fcl_vnext_late_commit_decay_threshold),
 
         sustainedRiseSlopeMin    = po?.sustainedRiseSlopeMin   ?: prefs.get(DoubleKey.fcl_vnext_sustained_rise_slope_min),
         sustainedRiseMinTarget   = po?.sustainedRiseMinTarget  ?: prefs.get(IntKey.fcl_vnext_sustained_rise_min_target),
@@ -765,7 +747,6 @@ private fun applyParamOverridesFromWriter(
 ): FCLvNextConfig = applyParamOverrides(
     cfg,
     FCLvNextConfigOverride.ParamOverrides(
-        peakPredictionThreshold       = overrides.peakPredictionThreshold,
         watchingFrontloadFrac         = overrides.watchingFrontloadFrac,
         watchingMinDeltaToTarget      = overrides.watchingMinDeltaToTarget,
         commitCooldownMinutes         = overrides.commitCooldownMinutes,
@@ -775,10 +756,7 @@ private fun applyParamOverridesFromWriter(
         earlyBoostFactor              = overrides.earlyBoostFactor,
         earlyBoostMinConfidence       = overrides.earlyBoostMinConfidence,
         earlyBoostMaxCommits          = overrides.earlyBoostMaxCommits,
-        earlyRiseFracMin              = overrides.earlyRiseFracMin,
-        peakMaxSlopeWeight            = overrides.peakMaxSlopeWeight,
         lateCommitDecayFactor         = overrides.lateCommitDecayFactor,
-        lateCommitDecayThreshold      = overrides.lateCommitDecayThreshold,
         sustainedRiseSlopeMin         = overrides.sustainedRiseSlopeMin,
         sustainedRiseMinTarget        = overrides.sustainedRiseMinTarget,
         earlyPeakBiasMmol             = overrides.earlyPeakBiasMmol
@@ -797,10 +775,6 @@ private fun applyParamOverrides(
     if (overrides == null) return cfg
 
     return cfg.copy(
-        peakPredictionThreshold = overrides.peakPredictionThreshold
-            ?.coerceIn(9.5, 14.0)
-            ?: cfg.peakPredictionThreshold,
-
         watchingFrontloadFrac = overrides.watchingFrontloadFrac
             ?.coerceIn(0.40, 0.90)
             ?: cfg.watchingFrontloadFrac,
@@ -842,21 +816,9 @@ private fun applyParamOverrides(
             ?.coerceIn(1, 3)
             ?: cfg.earlyBoostMaxCommits,
 
-        earlyRiseFracMin = overrides.earlyRiseFracMin
-            ?.coerceIn(0.35, 0.85)
-            ?: cfg.earlyRiseFracMin,
-
-        peakMaxSlopeWeight = overrides.peakMaxSlopeWeight
-            ?.coerceIn(0.0, 0.60)
-            ?: cfg.peakMaxSlopeWeight,
-
         lateCommitDecayFactor = overrides.lateCommitDecayFactor
             ?.coerceIn(0.0, 1.0)
             ?: cfg.lateCommitDecayFactor,
-
-        lateCommitDecayThreshold = overrides.lateCommitDecayThreshold
-            ?.coerceIn(0.30, 0.70)
-            ?: cfg.lateCommitDecayThreshold,
 
         sustainedRiseSlopeMin = overrides.sustainedRiseSlopeMin
             ?.coerceIn(0.15, 0.80)

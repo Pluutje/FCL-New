@@ -256,6 +256,10 @@
     <string name="fcl_t1_intro">Geeft wat extra insuline aan het begin van een maaltijd, maar pas als de stijging een paar metingen aanhoudt. Hoe sterker de stijging aanhoudt, hoe meer extra.</string>
     <string name="fcl_t1_note">Nooit bij de allereerste dosis, want dan weet het algoritme nog niet zeker dat je eet. Verhoog in kleine stappen.</string>
     <string name="fcl_t1_effect" comment="%1$.1f=extra part of the early dose in percent. Example: 15.0">Extra op de vroege dosis: %1$.1f%%</string>
+    <string name="fcl_bigrise_title">Minder afremmen bij een grote, snelle stijging</string>
+    <string name="fcl_bigrise_intro">Bij een hoge BG die snel stijgt remt het algoritme de dosis soms af omdat er al insuline aan boord is. Met deze kaart wordt een deel van die afremming teruggegeven, zodat de insuline eerder komt.</string>
+    <string name="fcl_bigrise_note">Alleen bij een hoge BG die snel stijgt, zonder lage waarde in de laatste uren en met weinig insuline aan boord. Dit gaat geleidelijk. Alle andere veiligheden blijven gewoon werken.</string>
+    <string name="fcl_bigrise_effect" comment="%1$d=largest part of the brake that is given back, in percent. Example: 25">Hoogstens %1$d%% van de afremming wordt teruggegeven.</string>
     <string name="fcl_strength_state" comment="%1$d=strength in percent. Example: 50">Sterkte: %1$d%%</string>
     <string name="fcl_ai_apply">Pas toe</string>
     <string name="fcl_ai_experiments_tab">Proeven</string>

@@ -1,0 +1,25 @@
+{
+  "schema": 2,
+  "written_at": "2026-12-08T22:09:54.649683200Z",
+  "stv": {
+    "sterkte": 114,
+    "timing": 120,
+    "volhoudendheid": 123,
+    "nf_level": 1.5
+  },
+  "params": {
+    "watchingFrontloadFrac":    { "active": 0.9500,    "default": 0.6400,    "delta": "+0,31",    "src": "modified" },
+    "watchingMinDeltaToTarget": { "active": 0.5000, "default": 1.5000, "delta": "-1,00", "src": "modified" },
+    "commitCooldownMinutes":    { "active": 13,          "default": 13,          "delta": "0",  "src": "default" },
+    "peakPredictionHorizonH":   { "active": 1.0270,   "default": 1.2000,   "delta": "-0,17",   "src": "modified" },
+    "iobStart":                 { "active": 0.1923,                 "default": 0.4000,                 "delta": "-0,21",                 "src": "modified" },
+    "peakIobBrakeSuppressThreshold": { "active": 0.3000, "default": 0.4200, "delta": "-0,12", "src": "modified" },
+    "earlyBoostFactor":         { "active": 2.8000,         "default": 1.0000,         "delta": "+1,80",         "src": "modified" },
+    "earlyBoostMinConfidence":  { "active": 0.4000,  "default": 0.5000,  "delta": "-0,10",  "src": "modified" },
+    "earlyBoostMaxCommits":     { "active": 2,          "default": 2,          "delta": "0", "src": "default" },
+    "lateCommitDecayFactor":   { "active": 0.4877,   "default": 0.0000,   "delta": "+0,49",   "src": "modified" },
+    "sustainedRiseSlopeMin":   { "active": 0.2558,   "default": 0.4000,   "delta": "-0,14",   "src": "modified" },
+    "sustainedRiseMinTarget":   { "active": 12,          "default": 12,          "delta": "0", "src": "default" },
+    "earlyPeakBiasMmol":        { "active": 1.5000,        "default": 0.0000,        "delta": "+1,50",        "src": "modified" }
+  }
+}

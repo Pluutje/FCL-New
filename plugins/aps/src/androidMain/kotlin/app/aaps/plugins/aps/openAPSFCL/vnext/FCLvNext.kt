@@ -3816,6 +3816,9 @@ private fun deliveredInLastMinutes(now: DateTime, minutes: Int): Double {
 }
 
 
+/** Raw BG rise (mmol/L between the last two readings) from which the fallback turn veto no longer cuts the dose. */
+private const val FALLBACK_VETO_FULL_RISE = 0.15
+
 private fun smooth01(x: Double): Double {
     val t = x.coerceIn(0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)   // smoothstep
@@ -7355,6 +7358,48 @@ class FCLvNext(
     }
 
     /**
+     * Fallback turn veto, made gradual on 8/12/2026. The old rule was a hard step at "raw BG not risen". Now the dose is
+     * kept by a smooth ramp over the last raw rise: no rise (or a fall) keeps 0% (same as before), a rise of
+     * [FALLBACK_VETO_FULL_RISE] or more keeps 100%. Member function on purpose: getAdvice is so large that it went over
+     * the method size limit of the JVM (Jacoco error "Method too large").
+     */
+    private fun fallbackTurnVeto(ctx: FCLvNextContext, dose: Double, status: StringBuilder): Double {
+        if (dose <= 0.0) return dose
+        val sortedBg = ctx.input.bgHistory.sortedBy { it.first.millis }
+        if (sortedBg.size < 2) return dose
+        val bgNowRaw = sortedBg[sortedBg.size - 1].second
+        val bgPrevRaw = sortedBg[sortedBg.size - 2].second
+        val keepFraction = smooth01((bgNowRaw - bgPrevRaw) / FALLBACK_VETO_FULL_RISE)
+        if (keepFraction >= 1.0) return dose
+        val reduced = dose * keepFraction
+        status.append(
+            "FALLBACK-OMSLAG-VETO: ruwe BG ${"%.2f".format(bgPrevRaw)}→${"%.2f".format(bgNowRaw)}, " +
+                "houd ${"%.0f".format(keepFraction * 100)}% → " +
+                "commandedDose ${"%.2f".format(dose)}→${"%.2f".format(reduced)}U\n"
+        )
+        doseCutTrace.mark("FALLBACK_TURN_VETO", reduced)
+        return reduced
+    }
+
+    /**
+     * Experiment BIG_RISE_RELAX (8/12/2026): the combined brake [brake] (IOB factor x step decay brake) after a part of its
+     * cut is given back on a big rise. Strength 0 (the default) gives [brake] back unchanged. Member function on purpose
+     * (getAdvice is very large, more locals there gave a VerifyError before).
+     */
+    private fun bigRiseRelaxedBrake(ctx: FCLvNextContext, brake: Double, nowMs: Long, status: StringBuilder): Double {
+        val strength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.BIG_RISE_RELAX)
+        if (strength <= 0.0) return brake
+        val lowest = BigRiseRelax.lowestInWindow(ctx.input.bgHistory.map { it.first.millis to it.second }, nowMs)
+        val weight = BigRiseRelax.weight(strength, ctx.input.bgNow, ctx.recentDelta5m, lowest, ctx.iobRatio)
+        if (weight <= 0.0) return brake
+        val relaxed = BigRiseRelax.relax(brake, weight)
+        status.append(
+            "GROTE-STIJGING-VERSOEPELING: rem ×${"%.2f".format(brake)}→×${"%.2f".format(relaxed)} (gewicht ${"%.2f".format(weight)})\n"
+        )
+        return relaxed
+    }
+
+    /**
      * Experiment IOB_RELAX (15/11/2026): weight (0..1) of the relative IOB cover in the IOB brakes. See [IobRelax.weight].
      * 0 when the strength is 0, when there is no personal reference, or at night.
      */
@@ -8232,8 +8277,10 @@ class FCLvNext(
         })
 
         doseCutTrace.mark("START", decidedDose)
+        // 8/12/2026, experiment BIG_RISE_RELAX: gives back a part of the cut of the two brakes on a big rise. See BigRiseRelax.
+        val bigRiseBrake = bigRiseRelaxedBrake(ctx, iobFactor * stepDecelBrake, now.millis, status)
         var finalDose =
-            (decidedDose * iobFactor * config.doseStrengthMul * stepDecelBrake)
+            (decidedDose * bigRiseBrake * config.doseStrengthMul)
                 .coerceAtLeast(0.0)
         doseCutTrace.mark("IOB_STEP_BRAKE", finalDose)
         // 15/11/2026, log only: what the IOB brake would be with the relative IOB cover (see IobRelativeLog).
@@ -11272,23 +11319,9 @@ class FCLvNext(
         // raken.
         if (!commandedDoseIsFromCommit &&
             !persistentOverrideActive &&
-            mealSignal.state != MealState.NONE &&
-            commandedDose > 0.0
+            mealSignal.state != MealState.NONE
         ) {
-            val sortedBgForVeto = ctx.input.bgHistory.sortedBy { it.first.millis }
-            if (sortedBgForVeto.size >= 2) {
-                val bgNowRaw = sortedBgForVeto[sortedBgForVeto.size - 1].second
-                val bgPrevRaw = sortedBgForVeto[sortedBgForVeto.size - 2].second
-                if (bgNowRaw <= bgPrevRaw + 0.001) {
-                    status.append(
-                        "FALLBACK-OMSLAG-VETO: ruwe BG niet gestegen " +
-                            "(${"%.2f".format(bgPrevRaw)}→${"%.2f".format(bgNowRaw)}) → " +
-                            "commandedDose ${"%.2f".format(commandedDose)}→0.00U\n"
-                    )
-                    commandedDose = 0.0
-                    doseCutTrace.mark("FALLBACK_TURN_VETO", commandedDose)
-                }
-            }
+            commandedDose = fallbackTurnVeto(ctx, commandedDose, status)
         }
 
         // ─────────────────────────────────────────────

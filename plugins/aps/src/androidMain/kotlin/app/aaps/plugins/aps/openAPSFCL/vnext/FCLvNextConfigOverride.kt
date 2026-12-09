@@ -47,8 +47,7 @@ object FCLvNextConfigOverride {
      * Worden ALTIJD toegepast NA applySTVModel() — winnen dus van S/T/V voor deze params.
      */
     data class ParamOverrides(
-        val peakPredictionThreshold:       Double? = null,  // 9.5 – 14.0 mmol
-        val watchingFrontloadFrac:         Double? = null,  // 0.40 – 0.90
+        val watchingFrontloadFrac:        Double? = null,  // 0.40 – 0.90
         val watchingMinDeltaToTarget:      Double? = null,  // 0.5 – 3.5 mmol
         val commitCooldownMinutes:         Int?    = null,  // 5 – 25 min
         val peakPredictionHorizonH:        Double? = null,  // 0.8 – 1.8 uur
@@ -58,10 +57,7 @@ object FCLvNextConfigOverride {
         val earlyBoostFactor:              Double? = null,  // 1.0–2.0: vermenigvuldiger op earlyTargetU
         val earlyBoostMinConfidence:       Double? = null,  // 0.40–0.85: minimale confidence om boost te activeren
         val earlyBoostMaxCommits:          Int?    = null,
-        val earlyRiseFracMin:              Double? = null,  // 0.35–0.85
-        val peakMaxSlopeWeight:            Double? = null,  // 0.0–0.60
         val lateCommitDecayFactor:         Double? = null,  // 0.0–1.0
-        val lateCommitDecayThreshold:      Double? = null,  // 0.30–0.70
         val sustainedRiseSlopeMin:         Double? = null,  // 0.15–0.80 mmol/min
         val sustainedRiseMinTarget:        Int?    = null,  // 5–20 minuten
         val earlyPeakBiasMmol:             Double? = null   // 0.0–1.5 mmol, vroege piek-correctie
@@ -109,8 +105,7 @@ object FCLvNextConfigOverride {
     private fun parseParamOverrides(block: String): ParamOverrides? {
         return try {
             ParamOverrides(
-                peakPredictionThreshold       = extractDouble(block, "peakPredictionThreshold"),
-                watchingFrontloadFrac         = extractDouble(block, "watchingFrontloadFrac"),
+                watchingFrontloadFrac        = extractDouble(block, "watchingFrontloadFrac"),
                 watchingMinDeltaToTarget      = extractDouble(block, "watchingMinDeltaToTarget"),
                 commitCooldownMinutes         = extractInt(block, "commitCooldownMinutes"),
                 peakPredictionHorizonH        = extractDouble(block, "peakPredictionHorizonH"),
@@ -119,10 +114,7 @@ object FCLvNextConfigOverride {
                 earlyBoostFactor              = extractDouble(block, "earlyBoostFactor"),
                 earlyBoostMinConfidence       = extractDouble(block, "earlyBoostMinConfidence"),
                 earlyBoostMaxCommits          = extractInt(block, "earlyBoostMaxCommits"),
-                earlyRiseFracMin              = extractDouble(block, "earlyRiseFracMin"),
-                peakMaxSlopeWeight            = extractDouble(block, "peakMaxSlopeWeight"),
                 lateCommitDecayFactor         = extractDouble(block, "lateCommitDecayFactor"),
-                lateCommitDecayThreshold      = extractDouble(block, "lateCommitDecayThreshold"),
                 sustainedRiseSlopeMin         = extractDouble(block, "sustainedRiseSlopeMin"),
                 sustainedRiseMinTarget        = extractInt(block, "sustainedRiseMinTarget"),
                 earlyPeakBiasMmol             = extractDouble(block, "earlyPeakBiasMmol")

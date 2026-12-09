@@ -24,7 +24,6 @@ import app.aaps.core.data.model.ActiveSceneState
 import app.aaps.core.data.model.RM
 import app.aaps.core.data.model.TT
 import app.aaps.core.interfaces.notifications.AapsNotification
-import app.aaps.core.interfaces.overview.graph.TbrState
 import app.aaps.core.interfaces.pump.BolusProgressState
 import app.aaps.core.ui.compose.CrashSafeContent
 import app.aaps.core.ui.compose.OverviewOverrideContent
@@ -38,6 +37,7 @@ import app.aaps.core.ui.compose.pump.PumpActivityDialog
 import app.aaps.core.ui.compose.pump.PumpActivityFab
 import app.aaps.core.ui.compose.smallestScreenWidthDp
 import app.aaps.ui.compose.main.TempTargetChipState
+import app.aaps.ui.compose.overview.chips.InsulinNowUiState
 import app.aaps.ui.compose.manageSheet.ManageViewModel
 import app.aaps.ui.compose.notificationsSheet.NotificationBottomSheet
 import app.aaps.ui.compose.notificationsSheet.NotificationFab
@@ -55,6 +55,7 @@ fun OverviewScreen(
     isProfileModified: Boolean,
     profileProgress: Float,
     tempTargetText: String,
+    tempTargetShortText: String = "",
     tempTargetState: TempTargetChipState,
     tempTargetProgress: Float,
     tempTargetReason: TT.Reason?,
@@ -63,9 +64,7 @@ fun OverviewScreen(
     runningModeText: String,
     runningModeRemaining: String,
     runningModeRecordId: Long = 0,
-    tbrState: TbrState,
-    tbrText: String = "",
-    tbrProgress: Float = 0f,
+    insulinNow: InsulinNowUiState = InsulinNowUiState(),
     smbState: SmbState,
     isSimpleMode: Boolean,
     calcProgress: Int,
@@ -189,6 +188,7 @@ fun OverviewScreen(
                     isProfileModified = isProfileModified,
                     profileProgress = profileProgress,
                     tempTargetText = tempTargetText,
+                    tempTargetShortText = tempTargetShortText,
                     tempTargetState = tempTargetState,
                     tempTargetProgress = tempTargetProgress,
                     tempTargetReason = tempTargetReason,
@@ -197,9 +197,7 @@ fun OverviewScreen(
                     runningModeText = runningModeText,
                     runningModeRemaining = runningModeRemaining,
                     runningModeRecordId = runningModeRecordId,
-                    tbrState = tbrState,
-                    tbrText = tbrText,
-                    tbrProgress = tbrProgress,
+                    insulinNow = insulinNow,
                     smbState = smbState,
                     isSimpleMode = isSimpleMode,
                     calcProgress = calcProgress,
@@ -246,6 +244,7 @@ fun OverviewScreen(
             isProfileModified = isProfileModified,
             profileProgress = profileProgress,
             tempTargetText = tempTargetText,
+            tempTargetShortText = tempTargetShortText,
             tempTargetState = tempTargetState,
             tempTargetProgress = tempTargetProgress,
             tempTargetReason = tempTargetReason,
@@ -254,9 +253,7 @@ fun OverviewScreen(
             runningModeText = runningModeText,
             runningModeRemaining = runningModeRemaining,
             runningModeRecordId = runningModeRecordId,
-            tbrState = tbrState,
-            tbrText = tbrText,
-            tbrProgress = tbrProgress,
+            insulinNow = insulinNow,
             smbState = smbState,
             isSimpleMode = isSimpleMode,
             calcProgress = calcProgress,
@@ -304,6 +301,7 @@ private fun StandardOverviewScreenContent(
     isProfileModified: Boolean,
     profileProgress: Float,
     tempTargetText: String,
+    tempTargetShortText: String = "",
     tempTargetState: TempTargetChipState,
     tempTargetProgress: Float,
     tempTargetReason: TT.Reason?,
@@ -312,9 +310,7 @@ private fun StandardOverviewScreenContent(
     runningModeText: String,
     runningModeRemaining: String,
     runningModeRecordId: Long = 0,
-    tbrState: TbrState,
-    tbrText: String = "",
-    tbrProgress: Float = 0f,
+    insulinNow: InsulinNowUiState = InsulinNowUiState(),
     smbState: SmbState,
     isSimpleMode: Boolean,
     calcProgress: Int,
@@ -413,6 +409,7 @@ private fun StandardOverviewScreenContent(
                     profileProgress = profileProgress,
                     profileSceneManaged = profileSceneManaged,
                     tempTargetText = tempTargetText,
+                    tempTargetShortText = tempTargetShortText,
                     tempTargetState = tempTargetState,
                     tempTargetProgress = tempTargetProgress,
                     tempTargetReason = tempTargetReason,
@@ -421,9 +418,7 @@ private fun StandardOverviewScreenContent(
                     runningModeText = runningModeText,
                     runningModeRemaining = runningModeRemaining,
                     runningModeSceneManaged = runningModeSceneManaged,
-                    tbrState = tbrState,
-                    tbrText = tbrText,
-                    tbrProgress = tbrProgress,
+                    insulinNow = insulinNow,
                     smbState = smbState,
                     isSimpleMode = isSimpleMode,
                     graphViewModel = graphViewModel,
@@ -455,6 +450,7 @@ private fun StandardOverviewScreenContent(
                     profileProgress = profileProgress,
                     profileSceneManaged = profileSceneManaged,
                     tempTargetText = tempTargetText,
+                    tempTargetShortText = tempTargetShortText,
                     tempTargetState = tempTargetState,
                     tempTargetProgress = tempTargetProgress,
                     tempTargetReason = tempTargetReason,
@@ -463,9 +459,7 @@ private fun StandardOverviewScreenContent(
                     runningModeText = runningModeText,
                     runningModeRemaining = runningModeRemaining,
                     runningModeSceneManaged = runningModeSceneManaged,
-                    tbrState = tbrState,
-                    tbrText = tbrText,
-                    tbrProgress = tbrProgress,
+                    insulinNow = insulinNow,
                     smbState = smbState,
                     isSimpleMode = isSimpleMode,
                     graphViewModel = graphViewModel,
@@ -497,6 +491,7 @@ private fun StandardOverviewScreenContent(
                     profileProgress = profileProgress,
                     profileSceneManaged = profileSceneManaged,
                     tempTargetText = tempTargetText,
+                    tempTargetShortText = tempTargetShortText,
                     tempTargetState = tempTargetState,
                     tempTargetProgress = tempTargetProgress,
                     tempTargetReason = tempTargetReason,
@@ -505,9 +500,7 @@ private fun StandardOverviewScreenContent(
                     runningModeText = runningModeText,
                     runningModeRemaining = runningModeRemaining,
                     runningModeSceneManaged = runningModeSceneManaged,
-                    tbrState = tbrState,
-                    tbrText = tbrText,
-                    tbrProgress = tbrProgress,
+                    insulinNow = insulinNow,
                     smbState = smbState,
                     isSimpleMode = isSimpleMode,
                     graphViewModel = graphViewModel,

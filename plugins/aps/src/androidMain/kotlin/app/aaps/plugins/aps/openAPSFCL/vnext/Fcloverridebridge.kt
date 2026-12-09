@@ -74,8 +74,7 @@ object FclOverrideBridge {
         incoming: FCLvNextConfigOverride.ParamOverrides
     ): FCLvNextConfigOverride.ParamOverrides =
         FCLvNextConfigOverride.ParamOverrides(
-            peakPredictionThreshold       = incoming.peakPredictionThreshold       ?: base.peakPredictionThreshold,
-            watchingFrontloadFrac         = incoming.watchingFrontloadFrac         ?: base.watchingFrontloadFrac,
+            watchingFrontloadFrac        = incoming.watchingFrontloadFrac         ?: base.watchingFrontloadFrac,
             watchingMinDeltaToTarget      = incoming.watchingMinDeltaToTarget      ?: base.watchingMinDeltaToTarget,
             commitCooldownMinutes         = incoming.commitCooldownMinutes         ?: base.commitCooldownMinutes,
             peakPredictionHorizonH        = incoming.peakPredictionHorizonH        ?: base.peakPredictionHorizonH,
@@ -84,10 +83,7 @@ object FclOverrideBridge {
             earlyBoostFactor              = incoming.earlyBoostFactor              ?: base.earlyBoostFactor,
             earlyBoostMinConfidence       = incoming.earlyBoostMinConfidence       ?: base.earlyBoostMinConfidence,
             earlyBoostMaxCommits          = incoming.earlyBoostMaxCommits          ?: base.earlyBoostMaxCommits,
-            earlyRiseFracMin              = incoming.earlyRiseFracMin              ?: base.earlyRiseFracMin,
-            peakMaxSlopeWeight            = incoming.peakMaxSlopeWeight            ?: base.peakMaxSlopeWeight,
             lateCommitDecayFactor         = incoming.lateCommitDecayFactor         ?: base.lateCommitDecayFactor,
-            lateCommitDecayThreshold      = incoming.lateCommitDecayThreshold      ?: base.lateCommitDecayThreshold,
             sustainedRiseSlopeMin         = incoming.sustainedRiseSlopeMin         ?: base.sustainedRiseSlopeMin,
             sustainedRiseMinTarget        = incoming.sustainedRiseMinTarget        ?: base.sustainedRiseMinTarget,
             earlyPeakBiasMmol             = incoming.earlyPeakBiasMmol             ?: base.earlyPeakBiasMmol
