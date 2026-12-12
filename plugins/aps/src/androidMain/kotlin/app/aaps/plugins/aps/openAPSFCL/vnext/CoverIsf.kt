@@ -23,11 +23,21 @@ object CoverIsf {
     private val CURVE_X = doubleArrayOf(0.0, 1.5, 3.0, 4.5, 7.0, 10.0, 13.0)
     private val CURVE_Y = doubleArrayOf(1.0, 0.85, 0.67, 0.58, 0.50, 0.42, 0.36)
 
-    /** Factor on the profile ISF for the cover calculation. 1.0 at or below target. */
+    /**
+     * Extra scale on the whole curve. 1.0 in the app. Only the simulation changes it (12/12/2026), to test whether the
+     * cover is too high: in the logs the BG falls much less than IOB activity x ISF says. Below 1.0 the cover is smaller,
+     * so the cover brakes start later.
+     */
+    @Volatile
+    internal var scale: Double = 1.0
+
+    /** Factor on the profile ISF for the cover calculation. 1.0 at or below target (times [scale]). */
     fun factor(bgMmol: Double, targetMmol: Double): Double = factorAbove(bgMmol - targetMmol)
 
     /** Same as [factor], but with the distance above target already known. */
-    fun factorAbove(mmolAboveTarget: Double): Double {
+    fun factorAbove(mmolAboveTarget: Double): Double = curve(mmolAboveTarget) * scale
+
+    private fun curve(mmolAboveTarget: Double): Double {
         val x = mmolAboveTarget
         if (x <= CURVE_X.first()) return CURVE_Y.first()
         if (x >= CURVE_X.last()) return CURVE_Y.last()

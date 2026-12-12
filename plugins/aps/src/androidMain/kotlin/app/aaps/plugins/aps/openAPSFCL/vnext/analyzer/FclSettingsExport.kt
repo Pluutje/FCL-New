@@ -140,6 +140,8 @@ object FclSettingsExport {
             dir.mkdirs()
             val shortId = deviceId(context).take(6)
             File(dir, "FCLvNext_Settings_$shortId.json").writeText(json, Charsets.UTF_8)
+            // The meals also as a plain CSV file, to open in a spreadsheet.
+            File(dir, "FCLvNext_Meals_$shortId.csv").writeText(MealTimingStore.csvText(context), Charsets.UTF_8)
             json
         } catch (e: Exception) {
             android.util.Log.w("FclSettingsExport", "Settings file failed, upload goes on without it", e)
@@ -214,6 +216,10 @@ object FclSettingsExport {
                 .put("ref_u_per_mmol", InsulinBudget.reference(context).let { if (it.isNaN()) JSONObject.NULL else it })
                 .put("ref_episodes", InsulinBudget.referenceEpisodes(context))
         }.getOrElse { JSONObject().put("error", it.message ?: "failed") }
+
+        // Every stored meal (early insulin against the result), the history that the cycle log no longer holds.
+        sections += "meal_timing" to runCatching { MealTimingStore.exportJson(context) }
+            .getOrElse { JSONObject().put("error", it.message ?: "failed") }
 
         // Learner and trial state.
         val stores = JSONObject()

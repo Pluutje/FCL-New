@@ -269,7 +269,7 @@ class FCLvNextStatusFormatter(
     ): String = buildString {
         val str = FclStrings.get(context)
         appendLine("════════════════════════")
-        appendLine(" 🧠 FCL V11 v-$FCL_STATUS_VERSION")
+        appendLine(" 🧠 FCL V12 v-$FCL_STATUS_VERSION")
         appendLine("════════════════════════")
         appendLine()
 

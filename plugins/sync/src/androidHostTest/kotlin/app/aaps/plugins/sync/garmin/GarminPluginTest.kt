@@ -408,7 +408,7 @@ class GarminPluginTest : TestBaseWithProfile() {
     private fun clientPlugin(): GarminPlugin {
         whenever(config.AAPSCLIENT).thenReturn(true)
         val text = generatedTextResolver("sync" to SyncStringsValues::textOf)
-        return GarminPlugin(aapsLogger, text, preferences, context, loopHub, persistenceLayer, config, notificationManager)
+        return GarminPlugin(aapsLogger, text, preferences, sp, context, loopHub, persistenceLayer, config, notificationManager)
     }
 
     private fun postedNotice(): String {

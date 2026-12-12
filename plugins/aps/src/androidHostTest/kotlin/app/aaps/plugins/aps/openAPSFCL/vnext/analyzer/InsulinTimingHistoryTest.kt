@@ -66,6 +66,33 @@ class InsulinTimingHistoryTest {
     }
 
     @Test
+    fun `insulin of the first 30 minutes and the outcome after the peak are measured`() {
+        val e = InsulinTimingHistory.analyze(mealRows(doseStep = 204)).episodes.first()
+        assertThat(e.u30).isWithin(1e-6).of(3.0)
+        assertThat(e.u120).isWithin(1e-6).of(3.0)
+        assertThat(e.bgStart).isWithin(0.2).of(5.5)
+        // The BG is back at 5.5 (target 5.4) 12 steps after the peak: it is above target + 1.5 only for a short time.
+        assertThat(e.hangMin).isAtLeast(0)
+        assertThat(e.hangMin).isAtMost(60)
+        assertThat(e.lowAfter).isWithin(0.2).of(5.5)
+    }
+
+    @Test
+    fun `a dose after the first 30 minutes is not in u30`() {
+        val e = InsulinTimingHistory.analyze(mealRows(doseStep = 216)).episodes.first()
+        assertThat(e.u30).isWithin(1e-6).of(0.0)
+        assertThat(e.u120).isWithin(1e-6).of(3.0)
+    }
+
+    @Test
+    fun `the outcome is not complete when the data stops soon after the peak`() {
+        val rows = mealRows(doseStep = 204).take(200 + 24 + 14)   // 14 steps after the BG is back at the start
+        val episodes = InsulinTimingHistory.analyze(rows).episodes
+        // The peak is at step 212. Fewer than 36 steps follow, so the hang is not known.
+        episodes.forEach { assertThat(it.hangMin).isEqualTo(-1) }
+    }
+
+    @Test
     fun `a flat day gives no meals`() {
         val rows = (0 until 576).map { row(it) }
         assertThat(InsulinTimingHistory.analyze(rows).episodes).isEmpty()

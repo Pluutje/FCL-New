@@ -35,6 +35,16 @@ class DoseCutTraceTest {
     }
 
     @Test
+    fun `an unlimited start is not an infinite cut`() {
+        val t = DoseCutTrace()
+        t.mark("START", Double.POSITIVE_INFINITY)
+        t.mark("ACCESS_LEVEL", 2.0)
+        t.mark("CAP", 1.5)
+        assertThat(t.totalCutU()).isWithin(1e-9).of(0.5)
+        assertThat(t.topLayer()).isEqualTo("CAP")
+    }
+
+    @Test
     fun `the same layer adds up`() {
         val t = DoseCutTrace()
         t.mark("START", 2.0)

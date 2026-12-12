@@ -73,13 +73,19 @@ object ExperimentStrengths {
          * At night the TAPER CLAMP ceiling moves toward the wanted dose when the BG hangs above target (0 to 25 percent,
          * off by default). Also scaled by a quality that the card learns itself. See [NightPlateau].
          */
-        NIGHT_PLATEAU("night_plateau", maxPercent = 25, stepPercent = 5),
+        NIGHT_PLATEAU("night_plateau", maxPercent = 100, stepPercent = 5),
 
         /**
          * On a big, fast rise with a high BG, no recent low and a low IOB cover, up to half of the cut of the IOB brake and
          * the step decay brake is given back (0 to 100 percent, off by default). See [BigRiseRelax].
          */
-        BIG_RISE_RELAX("big_rise_relax", maxPercent = 100)
+        BIG_RISE_RELAX("big_rise_relax", maxPercent = 100),
+
+        /**
+         * The early dose gets smaller when the IOB already covers the predicted peak (0 to 100 percent, off by default).
+         * See [EarlyNeedFollow].
+         */
+        EARLY_NEED_FOLLOW("early_need_follow", maxPercent = 100)
     }
 
     /** Old settings from before 8/11/2026. They are read once, until the user saves a new strength. */
@@ -106,8 +112,17 @@ object ExperimentStrengths {
         experiment.fixedPercent?.let { return it }
         val saved = prefs(context)
         if (!saved.contains(experiment.key)) return oldValuePercent(context, experiment)
-        return saved.getInt(experiment.key, experiment.defaultPercent).coerceIn(0, experiment.maxPercent)
+        val value = saved.getInt(experiment.key, experiment.defaultPercent)
+        // 12/12/2026: the night plateau slider got a new scale (see [NightPlateau.MAX_SHARE]). A value saved on the old scale
+        // (100 percent was the whole cut) counts twice as much on the new one, so the behavior stays the same.
+        // The flag is set when the user saves a new value.
+        if (experiment == Experiment.NIGHT_PLATEAU && !saved.getBoolean(NIGHT_PLATEAU_SCALE_V2, false)) {
+            return (value * 2).coerceIn(0, experiment.maxPercent)
+        }
+        return value.coerceIn(0, experiment.maxPercent)
     }
+
+    private const val NIGHT_PLATEAU_SCALE_V2 = "night_plateau_scale_v2"
 
     /** Strength that matches the old setting of the same experiment. 0 when there is none. */
     private fun oldValuePercent(context: Context, experiment: Experiment): Int = when (experiment) {
@@ -126,6 +141,8 @@ object ExperimentStrengths {
 
     fun setPercent(context: Context, experiment: Experiment, percent: Int) {
         if (experiment.fixedPercent != null) return
-        prefs(context).edit().putInt(experiment.key, percent.coerceIn(0, experiment.maxPercent)).apply()
+        val editor = prefs(context).edit().putInt(experiment.key, percent.coerceIn(0, experiment.maxPercent))
+        if (experiment == Experiment.NIGHT_PLATEAU) editor.putBoolean(NIGHT_PLATEAU_SCALE_V2, true)
+        editor.apply()
     }
 }

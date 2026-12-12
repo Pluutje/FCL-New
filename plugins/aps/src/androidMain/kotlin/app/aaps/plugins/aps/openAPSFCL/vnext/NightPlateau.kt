@@ -15,7 +15,7 @@ import kotlin.math.min
  *
  * HOW (all gradual, no hard steps):
  *  - The ceiling moves toward the wanted dose: ceiling + (wanted - ceiling) x strength x quality x weight.
- *    The strength is the slider (0 to 25 percent). The layers after the clamp (down-trend gate, hypo protection, the
+ *    The strength is the slider (0 to 100 percent) times [MAX_SHARE]. The layers after the clamp (down-trend gate, hypo protection, the
  *    hard stops) still act on the result.
  *  - The weight is the product of three smooth parts: how far the BG is above target, how far it is above the low
  *    limit, and that it is not falling. It is 0 at the low limit.
@@ -30,6 +30,16 @@ import kotlin.math.min
  * The weights and the quality are pure functions and tested. The state (samples, lock, quality) is kept in the app prefs.
  */
 object NightPlateau {
+
+    /**
+     * The slider goes from 0 to 100 percent (steps of 5). At 100 percent this share of what the brakes cut can be released
+     * (before the learned quality and the weights). 12/12/2026: in the night simulator a release of 50 percent gave the
+     * gain without more nights below 3.9 (4 nights, the same as without the card, lowest BG 3.4). At 100 percent there were 6 and 2.9.
+     */
+    const val MAX_SHARE = 0.5
+
+    /** The slider as a factor (0 to 1) becomes the share (0 to [MAX_SHARE]) that the release functions use. */
+    fun effectiveStrength(sliderFactor: Double): Double = sliderFactor.coerceIn(0.0, 1.0) * MAX_SHARE
 
     /** The low limit is never lower than this (mmol/L). */
     const val MIN_LIMIT = 4.0
@@ -123,6 +133,37 @@ object NightPlateau {
      */
     val PLATEAU_LAYERS: List<String> = listOf("PERSIST", "PEAK_SUPPRESSION", "TRAJECTORY_DAMPING")
 
+    /**
+     * 12/12/2026: every brake gets its own weight (0 to 1), so the brakes can be set relative to each other. The release
+     * of a brake is its cut x its weight. In the real night data (1309 cycles with BG above target + 1) the shares of the cut
+     * were: PERSIST 21 percent, FALLBACK_TURN_VETO 19, TRAJECTORY_DAMPING 10, TAPER_CLAMP 9 (own ceiling release),
+     * PEAK_SUPPRESSION 9, COMMIT_DECAY_ANCHOR_CAPS 7. HOLD_CORRECTIONS and SMALL_CORRECTION_COOLDOWN gave no gain in the
+     * simulator and are not in the list.
+     * All five brakes have weight 1 since 12/12/2026. In the night simulator FALLBACK_TURN_VETO and COMMIT_DECAY_ANCHOR_CAPS gave
+     * about the same gain per percent of the slider (+4.5 and +3.8 points in band at full release), so the same weight is fair.
+     * A weight can be changed in the prefs `fcl_night_plateau` under the key `lw_<LAYER>`.
+     */
+    val LAYER_DEFAULT_WEIGHTS: Map<String, Double> = linkedMapOf(
+        "PERSIST" to 1.0,
+        "PEAK_SUPPRESSION" to 1.0,
+        "TRAJECTORY_DAMPING" to 1.0,
+        "FALLBACK_TURN_VETO" to 1.0,
+        "COMMIT_DECAY_ANCHOR_CAPS" to 1.0
+    )
+
+    /** This brake cuts in the commit path. It is released only in a commit cycle. The others only in a normal cycle. */
+    const val COMMIT_LAYER = "COMMIT_DECAY_ANCHOR_CAPS"
+
+    /**
+     * The cut (U) that counts for the release: the sum of cut x weight over the brakes. In a commit cycle only [COMMIT_LAYER]
+     * counts, in other cycles all the others. A pure function (tested).
+     */
+    fun weightedCut(cuts: Map<String, Double>, weights: Map<String, Double>, commitCycle: Boolean): Double =
+        weights.entries.sumOf { (layer, w) ->
+            val inScope = (layer == COMMIT_LAYER) == commitCycle
+            if (inScope) (cuts[layer] ?: 0.0).coerceAtLeast(0.0) * w.coerceIn(0.0, 1.0) else 0.0
+        }
+
     /** If one of these layers cut in the cycle, the card releases nothing: they are the safety layers. */
     val SAFETY_LAYERS: List<String> = listOf(
         "HYPO_PROTECTION", "ACCESS_LEVEL", "POSTPEAK_LOCKOUT", "DOWNTREND_GATE", "RESERVE_STASH", "PRE_RESERVE_SPLIT"
@@ -137,6 +178,123 @@ object NightPlateau {
         if (safetyCutU > 0.005) return 0.0
         val share = strength.coerceIn(0.0, 1.0) * quality.coerceIn(0.0, 1.0) * weight.coerceIn(0.0, 1.0)
         return plateauCutU * share
+    }
+
+    // ── Long hang: the BG stays high for longer than the IOB and the ISF say it should ──────────────────────────────
+    //
+    // 12/12/2026 (night of 11 to 12/12): the BG hung at 9 to 11 mmol/L from 02:00 to 05:50 with 1.4 to 5.4 U on board. The
+    // algorithm wanted about 0.5 U per cycle, the brakes cut it to almost nothing (20 U cut, 4.8 U given in 3 hours 20
+    // minutes) and the card gave back about a quarter. 3 U by hand at 05:50 then lowered the BG by 2.3 mmol/L in 40 minutes.
+    // The brakes assume that the IOB will bring the BG down. When it does not, that assumption is wrong, and more may be given.
+    //
+    // HOW: the shortfall is what the insulin that acted in the last [SHORTFALL_WINDOW_MIN] minutes should have lowered the BG
+    // (absorbed insulin x ISF), minus what the BG really fell. The absorbed insulin is the IOB then, minus the IOB now, plus what was
+    // given in between. A big shortfall, a BG that was far above target for a whole hour, and a BG that is not rising fast
+    // together give the hang factor (0 to 1, all parts smooth). The factor adds to the share of the cut that is released, up to
+    // [HANG_MAX_SHARE] of the slider. The extra release per hour is limited by [BUDGET_FACTOR] times what the excess BG would need
+    // at the profile ISF. The safety layers, the hypo check and the lock after a low still switch it off.
+
+    /** The slider can release this much more of the cut, at hang factor 1 (before the quality and the weight). */
+    const val HANG_MAX_SHARE = 0.6
+
+    const val SHORTFALL_WINDOW_MIN = 90
+    const val LEVEL_WINDOW_MIN = 60
+    const val RISE_WINDOW_MIN = 45
+
+    /** Shortfall in mmol/L: factor 0 at [SHORTFALL_FROM], 1 at [SHORTFALL_FROM] + [SHORTFALL_SPAN]. */
+    const val SHORTFALL_FROM = 1.0
+    const val SHORTFALL_SPAN = 2.0
+
+    /** Lowest BG of the last hour above target in mmol/L: factor 0 at [LEVEL_FROM], 1 at [LEVEL_FROM] + [LEVEL_SPAN]. */
+    const val LEVEL_FROM = 1.5
+    const val LEVEL_SPAN = 1.5
+
+    /** BG rise in the last [RISE_WINDOW_MIN] minutes: factor 1 up to [RISE_FROM], 0 at [RISE_FROM] + [RISE_SPAN] (a meal is running). */
+    const val RISE_FROM = 0.5
+    const val RISE_SPAN = 1.0
+
+    /** The extra release in one hour is at most this times (BG - target) / ISF. */
+    const val BUDGET_FACTOR = 1.5
+    const val BUDGET_WINDOW_MIN = 60
+
+    /**
+     * Scale on the whole long-hang part. 1.0 in the app. Only the simulation changes it (12/12/2026), to compare with and without.
+     */
+    @Volatile
+    internal var hangScale: Double = 1.0
+
+    /** What the insulin that acted should have lowered the BG, minus what the BG fell (mmol/L). Positive = the BG fell less. */
+    fun shortfall(bgThen: Double, bgNow: Double, iobThen: Double, iobNow: Double, givenSinceU: Double, isf: Double): Double {
+        if (!bgThen.isFinite() || !bgNow.isFinite() || !iobThen.isFinite() || !iobNow.isFinite() || !isf.isFinite() || isf <= 0.0) return 0.0
+        val absorbed = (iobThen - iobNow + givenSinceU.coerceAtLeast(0.0)).coerceAtLeast(0.0)
+        return absorbed * isf - (bgThen - bgNow)
+    }
+
+    /** Hang factor 0 to 1. [lowestDevMmol] is the lowest BG of the last hour minus target, [rise45] the BG change in 45 minutes. */
+    fun hangFactor(shortfallMmol: Double, lowestDevMmol: Double, rise45: Double): Double {
+        if (!shortfallMmol.isFinite() || !lowestDevMmol.isFinite() || !rise45.isFinite()) return 0.0
+        val shortfall = smooth01((shortfallMmol - SHORTFALL_FROM) / SHORTFALL_SPAN)
+        val level = smooth01((lowestDevMmol - LEVEL_FROM) / LEVEL_SPAN)
+        val notRising = 1.0 - smooth01((rise45 - RISE_FROM) / RISE_SPAN)
+        return shortfall * level * notRising * hangScale.coerceIn(0.0, 1.0)
+    }
+
+    /** The extra share of the cut that is released because of the long hang. */
+    fun hangShare(sliderFactor: Double, quality: Double, weight: Double, hang: Double): Double =
+        sliderFactor.coerceIn(0.0, 1.0) * HANG_MAX_SHARE * quality.coerceIn(0.0, 1.0) * weight.coerceIn(0.0, 1.0) * hang.coerceIn(0.0, 1.0)
+
+    /** The most the long-hang part may release in one hour (U). */
+    fun hangBudgetU(bgMmol: Double, targetMmol: Double, isf: Double): Double {
+        if (!bgMmol.isFinite() || !targetMmol.isFinite() || !isf.isFinite() || isf <= 0.0) return 0.0
+        return ((bgMmol - targetMmol) / isf * BUDGET_FACTOR).coerceAtLeast(0.0)
+    }
+
+    /** The own dose of the long hang comes at most once per this many minutes. */
+    const val HANG_DOSE_MIN_GAP_MIN = 15
+
+    /**
+     * Start value of the own dose of the long hang: 35 percent of the need per 15 minutes. The night simulation (12/12/2026, insulin
+     * worlds 0.3 and 0.5) gave a little more time in band and no more lows than 20 percent or none. It only acts when the hang factor
+     * is above zero, so it stops when the BG rises or falls.
+     */
+    const val HANG_DOSE_DEFAULT = 0.35
+
+    /**
+     * The own dose of the long hang as a share of what the excess BG needs at the profile ISF. 0.0 = off.
+     * The simulation sets it with "sim:hang_dose".
+     */
+    @Volatile
+    internal var hangDoseFraction: Double = HANG_DOSE_DEFAULT
+
+    /**
+     * The own dose (U) of the long hang: [fraction] x slider x hang factor x weight x (BG - target) / ISF. The slider, the
+     * factor and the weight make it fade in and out smoothly. 0 below target or without a valid ISF.
+     */
+    fun hangDose(fraction: Double, sliderFactor: Double, hang: Double, weight: Double, bgMmol: Double, targetMmol: Double, isf: Double): Double {
+        if (!bgMmol.isFinite() || !targetMmol.isFinite() || !isf.isFinite() || isf <= 0.0 || fraction <= 0.0) return 0.0
+        val need = (bgMmol - targetMmol).coerceAtLeast(0.0) / isf
+        return fraction * sliderFactor.coerceIn(0.0, 1.0) * hang.coerceIn(0.0, 1.0) * weight.coerceIn(0.0, 1.0) * need
+    }
+
+    /** The release of one cycle: the normal part and the part of the long hang. */
+    data class Release(val baseU: Double, val hangU: Double) {
+        val totalU: Double get() = baseU + hangU
+    }
+
+    /**
+     * The extra dose of the card with the long-hang part. The normal part is as in [extraRelease]. The long-hang part is the cut x
+     * [hangShare], never more than [budgetLeftU]. Both are zero when a safety layer cut in the same cycle.
+     */
+    fun extraReleaseWithHang(
+        plateauCutU: Double, safetyCutU: Double, strength: Double, quality: Double, weight: Double,
+        hangShare: Double, budgetLeftU: Double
+    ): Release {
+        val base = extraRelease(plateauCutU, safetyCutU, strength, quality, weight)
+        if (plateauCutU <= 0.0 || safetyCutU > 0.005 || !plateauCutU.isFinite()) return Release(base, 0.0)
+        val wanted = plateauCutU * hangShare.coerceIn(0.0, 1.0)
+        val hang = min(wanted, budgetLeftU.coerceAtLeast(0.0))
+        // Together never more than the cut itself.
+        return Release(base, min(hang, (plateauCutU - base).coerceAtLeast(0.0)))
     }
 
     /** The lock after a low BG. All times are 0 when not set. */
@@ -254,6 +412,14 @@ object NightPlateau {
     data class Cycle(val weight: Double, val quality: Double, val locked: Boolean)
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** The weight of every brake: the default, or the value in the prefs under `lw_<LAYER>`. */
+    fun layerWeights(context: Context): Map<String, Double> {
+        val p = prefs(context)
+        return LAYER_DEFAULT_WEIGHTS.mapValues { (layer, default) ->
+            p.getFloat("lw_$layer", default.toFloat()).toDouble().coerceIn(0.0, 1.0)
+        }
+    }
 
     fun quality(context: Context): Double = prefs(context).getFloat(KEY_QUALITY, Q_START.toFloat()).toDouble().coerceIn(Q_MIN, Q_MAX)
 

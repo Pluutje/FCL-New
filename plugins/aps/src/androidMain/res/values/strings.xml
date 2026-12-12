@@ -212,7 +212,7 @@
     <string name="fcl_strength_slider_intro">Kies hoe sterk dit werkt.</string>
     <string name="fcl_strength_slider_note">0% = uit. Hoe hoger, hoe sterker. Begin laag.</string>
     <string name="fcl_cat_start_title">Maaltijd starten</string>
-    <string name="fcl_cat_start_intro">Eerder insuline geven aan het begin van een maaltijd.</string>
+    <string name="fcl_cat_start_intro">De vroege insuline van een maaltijd: eerder geven, of kleiner maken als er al genoeg aan boord is.</string>
     <string name="fcl_cat_hang_title">BG hangt boven target</string>
     <string name="fcl_cat_hang_intro">Je BG blijft te lang te hoog.</string>
     <string name="fcl_cat_low_title">Veiligheid na een lage BG</string>
@@ -246,6 +246,16 @@
     <string name="fcl_timing_hint_delta" comment="%1$.1f=mmol/L above target where the commit starts, %2$.1f=where it is full. Example: 0.5 and 0.8">Onder %1$.1f mmol boven target komt er geen grote dosis. Hij groeit zacht tot hij op %2$.1f mmol vol is. Een stijging vlak boven target kost daardoor nog wat tijd.</string>
     <string name="fcl_timing_hint_slow">De stijging is nog te traag voor een grote dosis.</string>
     <string name="fcl_timing_hint_accel">De stijging neemt nog niet snel genoeg toe voor een grote dosis.</string>
+    <string name="fcl_timing_rel_title">Vroege insuline en resultaat</string>
+    <string name="fcl_timing_rel_intro" comment="%1$d=meals counted, %2$d=meals stored. Example: 40 and 52">Alle bewaarde maaltijden (%2$d, hiervan tellen %1$d mee). Per grootte van de maaltijd: de helft met het grootste deel van de insuline in de eerste 30 minuten, tegenover de andere helft. Zo geeft de grootte van de maaltijd geen schijnverband.</string>
+    <string name="fcl_timing_rel_few" comment="%1$d=meals counted, %2$d=meals needed. Example: 5 and 16">Nog te weinig maaltijden voor een vergelijking (%1$d van de %2$d die nodig zijn). Elke maaltijd wordt bewaard.</string>
+    <string name="fcl_timing_rel_small">Kleine maaltijden</string>
+    <string name="fcl_timing_rel_big">Grote maaltijden</string>
+    <string name="fcl_timing_rel_group_early" comment="%1$d=percent of the insulin in the first 30 minutes, %2$d=meals. Example: 55 and 9">Vroeg (gemiddeld %1$d%% in 30 min, %2$d maaltijden)</string>
+    <string name="fcl_timing_rel_group_late" comment="%1$d=percent of the insulin in the first 30 minutes, %2$d=meals. Example: 25 and 9">Later (gemiddeld %1$d%% in 30 min, %2$d maaltijden)</string>
+    <string name="fcl_timing_rel_values" comment="%1$.1f=rise in mmol/L, %2$d=minutes the BG hangs, %3$d=percent with a low BG. Example: 3.1, 85 and 0">stijging %1$.1f mmol, hangt %2$d min, onder 3,9: %3$d%%</string>
+    <string name="fcl_timing_rel_clear">Vroeg meer insuline geeft hier een lagere piek en minder hangen, zonder meer lage waarden.</string>
+    <string name="fcl_timing_rel_none">Nog geen duidelijk verband.</string>
     <string name="fcl_timing_trend_title">Verloop per week</string>
     <string name="fcl_timing_trend_intro">Gemiddelde per week. Tussen haakjes het aantal maaltijden. Het einde van elke week staat links.</string>
     <string name="fcl_timing_week_cell" comment="%1$+d=median minutes, %2$d=meals. Example: +15 (4)">%1$+d min (%2$d)</string>
@@ -260,6 +270,10 @@
     <string name="fcl_bigrise_intro">Bij een hoge BG die snel stijgt remt het algoritme de dosis soms af omdat er al insuline aan boord is. Met deze kaart wordt een deel van die afremming teruggegeven, zodat de insuline eerder komt.</string>
     <string name="fcl_bigrise_note">Alleen bij een hoge BG die snel stijgt, zonder lage waarde in de laatste uren en met weinig insuline aan boord. Dit gaat geleidelijk. Alle andere veiligheden blijven gewoon werken.</string>
     <string name="fcl_bigrise_effect" comment="%1$d=largest part of the brake that is given back, in percent. Example: 25">Hoogstens %1$d%% van de afremming wordt teruggegeven.</string>
+    <string name="fcl_needfollow_title">Vroege dosis volgt de behoefte</string>
+    <string name="fcl_needfollow_intro">De vroege dosis van een maaltijd is een vast deel van de maximale SMB, ook als er al veel insuline aan boord is. Met deze kaart wordt de vroege dosis kleiner als de insuline aan boord de verwachte piek al dekt en de stijging zwak is. Bij een sterke stijging aan het begin van een maaltijd verandert er niets.</string>
+    <string name="fcl_needfollow_note">Dit maakt de dosis alleen kleiner, nooit groter, en nooit kleiner dan de kleinste vroege dosis. Het gaat geleidelijk. Alle andere veiligheden blijven gewoon werken.</string>
+    <string name="fcl_needfollow_effect" comment="%1$d=largest part of the extra early dose that is cut, in percent. Example: 80">Hoogstens %1$d%% van het deel boven de kleinste vroege dosis wordt weggelaten.</string>
     <string name="fcl_strength_state" comment="%1$d=strength in percent. Example: 50">Sterkte: %1$d%%</string>
     <string name="fcl_ai_apply">Pas toe</string>
     <string name="fcl_ai_experiments_tab">Proeven</string>
@@ -291,7 +305,7 @@
     <string name="fcl_nightplateau_intro">Blijft je BG in de nacht boven target hangen (bijvoorbeeld na een dextro of door het ochtendeffect), dan geeft het algoritme soms uren weinig insuline. Met deze kaart mag er dan wat meer insuline komen. Een langzaam dalende BG die te hoog blijft, wordt al automatisch aangepakt.</string>
     <string name="fcl_nightplateau_note">Alleen in de nacht. Bij een lage BG doet de kaart niets, en na een lage waarde blijft hij nog een tijd uit. De kaart leert zelf: na een echte low wordt hij voorzichtiger, na een goede nacht iets sterker. Een tijdelijke lage waarde door druk op de sensor telt niet mee.</string>
     <string name="fcl_nightplateau_slider_intro">Kies hoeveel van de insuline die het algoritme eigenlijk wil geven, hoogstens extra vrijkomt.</string>
-    <string name="fcl_nightplateau_slider_note">0% = uit. Hoogstens 25%. Begin laag.</string>
+    <string name="fcl_nightplateau_slider_note">0% = uit. Bij 100% mag hoogstens de helft van wat de remmen tegenhouden vrijkomen. Begin laag.</string>
     <string name="fcl_nightplateau_effect" comment="%1$d=largest share of the gap between ceiling and wanted dose that can be released, in percent. Example: 15">Nu komt hoogstens %1$d%% van de tegengehouden insuline vrij.</string>
     <string name="fcl_nightplateau_results" comment="%1$d=number of days, %2$d=number of cycles, %3$.2f=extra insulin in U. Example: 7, 9, 0.35">In de laatste %1$d dagen: %2$d keer extra insuline vrijgegeven, samen %3$.2f E.</string>
     <string name="fcl_strength_pin_label">Pincode</string>

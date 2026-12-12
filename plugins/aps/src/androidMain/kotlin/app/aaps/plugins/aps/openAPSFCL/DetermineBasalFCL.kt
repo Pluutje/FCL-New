@@ -575,6 +575,8 @@ class DetermineBasalFCL @Inject constructor(
                      profile.sens / 18.0)
         // Persoonlijke referentie (insuline per mmol/L stijging) voor de proef "Snelle stijging", hooguit 1x per uur.
         app.aaps.plugins.aps.openAPSFCL.vnext.InsulinBudget.onCycle(context)
+        // Maaltijden voor altijd bewaren (timing van de vroege insuline tegen het resultaat), hooguit 1x per uur.
+        app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.MealTimingStore.onCycle(context)
 
         // Geleidelijke nacht-overgang (17/07/2026) — zie kdoc bij
         // FCLvNextDayNightHelper.minutesSinceNightStart() en

@@ -18,11 +18,9 @@ import kotlin.math.min
  * EVALUATIE-MOMENT: eenmaal per nacht, in de ochtend wanneer de nachtperiode
  *       achter ons ligt.
  *
- * START EVALUATIEVENSTER:
- *   het LAATSTE van: NachtStart-tijdstip (uit Settings) OF endTs van de
- *   laatste voltooide, niet-verworpen episode die ná NachtStart viel.
- *   Zo telt een avondsnack die om 23:15 is afgehandeld niet mee als "vroeg
- *   probleem" in de nacht-evaluatie.
+ * EVALUATIEVENSTER (sinds 12/12/2026): de hele nacht, vanaf het NachtStart-tijdstip (uit Settings).
+ *   De nacht wordt als geheel beoordeeld: aandeel cycli boven target+1 en de laagste BG, zie [nightStep].
+ *   Omhoog bij een lange hoge nacht zonder lage BG (stap tot 1.0, grens NF 7), omlaag bij een lage BG.
  *
  * "DOORBROKEN"-CRITERIUM (afgeleid uit CSV-analyse 7 nachten, 18/06/2026):
  *   BG ≤ target + deltaVereist(IOB)
@@ -32,7 +30,7 @@ import kotlin.math.min
  *   Telt het aantal aaneengesloten cycli in het evaluatievenster waarbij
  *   BG > target + 1.0 mmol. ≥ 6 aaneengesloten cycli (~30 min) = probleem.
  *
- * LEERSTAP: ±0.5 NF-punt per nacht, cooldown 1 nacht.
+ * LEERSTAP: tot 1.0 NF-punt per nacht (veelvoud van 0.25), cooldown 1 nacht.
  */
 object NachtLearner {
 
@@ -84,11 +82,46 @@ object NachtLearner {
     const val DELTA_CAP  = 3.0   // mmol — bovengrens
 
     // Leer-parameters
-    const val NF_STAP       = 0.5
+    const val NF_STAP       = 1.0   // largest step per night (was 0.5, 12/12/2026)
     const val NF_MIN        = 1.0
-    const val NF_MAX        = 9.0
+    const val NF_MAX        = 9.0   // the user can set up to 9 by hand
+    /** The learner itself does not go higher than this. The night simulator showed more lows at 9 (12/12/2026). */
+    const val NF_MAX_LEARNED = 7.0
     const val HOOG_DREMPEL  = 1.0   // mmol boven target = "te hoog"
     const val HOOG_MIN_CYCLI = 6    // ≥6 aaneengesloten cycli = persistent probleem (~30 min)
+
+    // 12/12/2026: judge the WHOLE night, not only the last reading. In 31 real nights 19 were high for at least half
+    // of the night, but 60 percent of the nights ended near target, so the old rule almost never raised NF.
+    /** Share of the night cycles above target + [HOOG_DREMPEL]: no step at [SHARE_NONE] or less, full step at [SHARE_FULL] or more. */
+    const val SHARE_NONE = 0.35
+    const val SHARE_FULL = 0.65
+    /** Lowest BG of the night: no raise at [MIN_BG_NONE] or less, full raise at [MIN_BG_FULL] or more (gradual). */
+    const val MIN_BG_NONE = 3.7
+    const val MIN_BG_FULL = 4.2
+    /** A night with a lowest BG below [LOW_BG_START] lowers NF; the full step is at [LOW_BG_FULL] or lower. */
+    const val LOW_BG_START = 3.9
+    const val LOW_BG_FULL = 3.4
+
+    private fun smooth01(x: Double): Double {
+        val t = x.coerceIn(0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    private fun roundToQuarter(x: Double): Double = Math.round(x * 4.0) / 4.0
+
+    /**
+     * NF step for one night, from the whole night: share of cycles above target+1 and the lowest BG.
+     * Positive = more active at night. The result is a multiple of 0.25, 0 when the effect is too small.
+     */
+    fun nightStep(shareAbove: Double, minBg: Double): Double {
+        val low = NF_STAP * smooth01((LOW_BG_START - minBg) / (LOW_BG_START - LOW_BG_FULL))
+        // Near the low limit: no raise, and no step down yet (0.0 and not -0.0)
+        if (low > 0.0) return roundToQuarter(low).let { if (it == 0.0) 0.0 else -it }
+        val up = NF_STAP *
+            smooth01((shareAbove - SHARE_NONE) / (SHARE_FULL - SHARE_NONE)) *
+            smooth01((minBg - MIN_BG_NONE) / (MIN_BG_FULL - MIN_BG_NONE))
+        return roundToQuarter(up)
+    }
 
     /**
      * Vereiste delta-naar-target voor het "doorbroken"-criterium op basis van IOB.
@@ -103,7 +136,6 @@ object NachtLearner {
      * afgeronde nacht). De dagelijkse cooldown hieronder zorgt dat dit ook
      * bij elke uurlijkse runLearners()-aanroep maar 1x per dag echt iets doet.
      *
-     * @param laasteEpisodeEndMs endTs van de laatste voltooide episode (null = geen)
      *
      * Target wordt NIET als los profiel-getal meegegeven, maar per cyclus
      * gelezen uit FCLCycleLogEntity.target — dat is exact de target die
@@ -113,8 +145,7 @@ object NachtLearner {
     fun maybeLearnNacht(
         context: Context,
         preferences: Preferences,
-        repository: FCLCycleLogRepository,
-        laasteEpisodeEndMs: Long?
+        repository: FCLCycleLogRepository
     ) {
         val today = DateTime.now().toString("yyyy-MM-dd")
         val sp    = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -131,8 +162,9 @@ object NachtLearner {
         // Eén evaluatie per dag (cooldown)
         if (sp.getString(KEY_LAST_EVAL_DATE, "") == today) return
 
-        // Evaluatievenster-start
-        val vensterStartMs = evaluatieVensterStart(preferences, laasteEpisodeEndMs)
+        // Evaluation window: the whole night, from the night start. (Before 12/12/2026 it started after the last
+        // episode, so a late rise could leave fewer than 6 cycles and no evaluation at all.)
+        val vensterStartMs = nachtStartGisteravondMs(preferences)
 
         // Haal nacht-cycli op binnen het venster. FCLCycleLogEntity.isNight is
         // de daadwerkelijk op dát moment geldende dag/nacht-classificatie
@@ -167,15 +199,24 @@ object NachtLearner {
         }
         val persistentHoog = maxReeks >= HOOG_MIN_CYCLI
 
+        // Whole-night measures (12/12/2026)
+        val shareAbove = rows.count { it.glucoseIob.bg > it.glucoseIob.target + HOOG_DREMPEL }.toDouble() / rows.size
+        val minBg = rows.minOf { it.glucoseIob.bg }
+        val step = nightStep(shareAbove, minBg)
+
         // Aanpassing
         val huidigeNf = DFLearner.getNfLevel(context)
         val nieuweNf = when {
-            !doorbroken && persistentHoog ->
-                // BG bleef te lang hoog: NF omhoog (actiever 's nachts)
-                (huidigeNf + NF_STAP).coerceAtMost(NF_MAX)
+            step < 0.0 ->
+                // A low BG in the night: NF down (less active at night)
+                (huidigeNf + step).coerceAtLeast(NF_MIN)
+            step > 0.0 ->
+                // The night was high for a long time and no low: NF up, but not above NF_MAX_LEARNED
+                // (when the user set a higher value by hand, it stays as it is)
+                maxOf(huidigeNf, (huidigeNf + step).coerceAtMost(NF_MAX_LEARNED))
             doorbroken && !persistentHoog && delta < 0.3 ->
                 // BG bereikte target snel en bleef er stabiel: NF iets omlaag
-                (huidigeNf - NF_STAP).coerceAtLeast(NF_MIN)
+                (huidigeNf - NF_STAP / 2).coerceAtLeast(NF_MIN)
             else ->
                 huidigeNf  // onzeker → geen aanpassing
         }
@@ -211,7 +252,8 @@ object NachtLearner {
         // als de Dag-Learner, nu ook voor de NACHT-as). OFF is hierboven al
         // afgevangen (isEvaluationEnabled), dus hier alleen nog AUTO/MANUAL.
         val effectieveNf = DFLearner.effectiveNfLevel(context)
-        val reason = "delta=${"%.2f".format(delta)} " +
+        val reason = "above=${"%.0f".format(shareAbove * 100)}% minBg=${"%.1f".format(minBg)} step=${"%.2f".format(step)} " +
+            "delta=${"%.2f".format(delta)} " +
             "vereist=${"%.2f".format(vereist)} persistentHoog=$persistentHoog " +
             "NF(geleerd) ${"%.1f".format(huidigeNf)}→${"%.1f".format(nieuweNf)} " +
             "NF(effectief)=${"%.1f".format(effectieveNf)}"
@@ -245,21 +287,6 @@ object NachtLearner {
             )
             FclLearnerNotificationHelper.showPendingProposal(context)
         }
-    }
-
-    /**
-     * Startmoment evaluatievenster: het laatste van NachtStart-tijdstip
-     * en het einde van de laatste voltooide episode (indien ná NachtStart).
-     */
-    fun evaluatieVensterStart(
-        preferences: Preferences,
-        laasteEpisodeEndMs: Long?
-    ): Long {
-        val nachtStartMs = nachtStartGisteravondMs(preferences)
-        return if (laasteEpisodeEndMs != null && laasteEpisodeEndMs > nachtStartMs)
-            laasteEpisodeEndMs
-        else
-            nachtStartMs
     }
 
     private fun nachtStartGisteravondMs(preferences: Preferences): Long {

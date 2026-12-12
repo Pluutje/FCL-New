@@ -108,6 +108,12 @@ object FclSimLoop {
         var rescues = 0
         var lastRescueSlot = -1000
         val out = StringBuilder("ts_utc;bg_logged;bg_sim;dose_logged;dose_sim;iob_sim\n")
+        // FCL_SIM_NIGHT_ONLY=1 (10/12/2026): a fair test for a setting that works at night only. The algorithm runs the whole
+        // time (so its own state is kept), but by day the doses of the real log are applied, and every night starts with the
+        // real BG and the real BG history. So every run has the same start of the night, and a difference in the night is
+        // the effect of the setting. Without this, a small change at night moves the meals of the next day and the nights
+        // can no longer be compared one by one.
+        val nightOnly = useAlgorithm && System.getenv("FCL_SIM_NIGHT_ONLY") == "1"
 
         try {
             for (i in 0 until n) {
@@ -117,6 +123,12 @@ object FclSimLoop {
                 }
                 val prev = row.getOrNull(i - 1)
                 if (prev == null || i == 0) bg = r.bg // after a gap, start again from the real BG
+                if (nightOnly && r.isNight && prev?.isNight != true) {
+                    // Start of a night: the real BG and the real BG history, the same for every run
+                    bg = r.bg
+                    history.clear()
+                    for (j in max(0, i - HISTORY_POINTS + 1) until i) row[j]?.let { history.addLast(DateTime(it.tsMs) to it.bg) }
+                }
                 simBg[i] = bg
                 val ts = r.tsMs
                 DateTimeUtils.setCurrentMillisFixed(ts)
@@ -154,6 +166,12 @@ object FclSimLoop {
                     }
                 } else {
                     dose = loggedDose[i]
+                }
+                if (nightOnly && !r.isNight) {
+                    // By day: the dose of the real log, so the day is the same in every run
+                    dose = loggedDose[i]
+                    prevBolusU = r.realBolusU
+                    prevBasalU = r.realBasalU
                 }
                 simDose[i] = dose
                 simNet[i] = dose - r.profileBasalUh / 12.0
@@ -244,6 +262,72 @@ object FclSimLoop {
      */
     private fun episodeLead(row: Array<FclSimDriver.LogRow?>, d: DoubleArray, dose: DoubleArray): List<Double> {
         val n = d.size
+        return episodeStarts(d).map { st ->
+            var sum = 0.0
+            var minutes = 120.0
+            for (j in st until min(n, st + 24)) {
+                sum += dose[j]
+                if (sum >= 1.0) { minutes = (j - st) * 5.0; break }
+            }
+            minutes
+        }
+    }
+
+    /**
+     * Timing of the insulin in every rise (first 120 minutes): share given in the first 30 minutes, share given in the
+     * first 60 minutes, and the minute of the largest single dose. Rises with less than 0.5 U in total are skipped.
+     * Result: mean share30, mean share60, mean minute of the largest dose, percent of rises where the largest dose is
+     * given after minute 60, number of rises used.
+     */
+    private fun timingStats(d: DoubleArray, dose: DoubleArray): List<Double> {
+        val n = d.size
+        val shares30 = ArrayList<Double>()
+        val shares60 = ArrayList<Double>()
+        val maxMinutes = ArrayList<Double>()
+        for (st in episodeStarts(d)) {
+            val end = min(n, st + 24)
+            val total = (st until end).sumOf { dose[it] }
+            if (total < 0.5) continue
+            shares30.add((st until min(end, st + 6)).sumOf { dose[it] } / total)
+            shares60.add((st until min(end, st + 12)).sumOf { dose[it] } / total)
+            val maxIdx = (st until end).maxByOrNull { dose[it] } ?: st
+            maxMinutes.add((maxIdx - st) * 5.0)
+        }
+        if (shares30.isEmpty()) return listOf(Double.NaN, Double.NaN, Double.NaN, Double.NaN, 0.0)
+        return listOf(
+            100.0 * shares30.average(), 100.0 * shares60.average(), maxMinutes.average(),
+            100.0 * maxMinutes.count { it > 60.0 } / maxMinutes.size, shares30.size.toDouble()
+        )
+    }
+
+    /**
+     * The night in the simulated BG: percent of night cycles inside target +-1 mmol/L, percent above target +1,
+     * percent below target -1, mean BG minus target, and the longest run above target +1 in minutes.
+     */
+    private fun nightStats(row: Array<FclSimDriver.LogRow?>, simBg: DoubleArray): List<Double> {
+        var n = 0
+        var inBand = 0
+        var above = 0
+        var below = 0
+        var sumDev = 0.0
+        var run = 0
+        var longest = 0
+        for (i in row.indices) {
+            val r = row[i] ?: continue
+            if (!r.isNight || simBg[i].isNaN()) { run = 0; continue }
+            val dev = simBg[i] - r.target
+            n++
+            sumDev += dev
+            if (dev > 1.0) { above++; run++; if (run > longest) longest = run } else run = 0
+            if (dev < -1.0) below++ else if (dev <= 1.0) inBand++
+        }
+        if (n == 0) return listOf(Double.NaN, Double.NaN, Double.NaN, Double.NaN, 0.0)
+        return listOf(100.0 * inBand / n, 100.0 * above / n, 100.0 * below / n, sumDev / n, longest * 5.0)
+    }
+
+    /** Index of the start of every rise. See [episodeLead]. */
+    private fun episodeStarts(d: DoubleArray): List<Int> {
+        val n = d.size
         val sum30 = DoubleArray(n) { i ->
             if (i < 5) Double.NaN else {
                 var s = 0.0
@@ -264,15 +348,7 @@ object FclSimLoop {
                 last = i
             }
         }
-        return starts.map { st ->
-            var sum = 0.0
-            var minutes = 120.0
-            for (j in st until min(n, st + 24)) {
-                sum += dose[j]
-                if (sum >= 1.0) { minutes = (j - st) * 5.0; break }
-            }
-            minutes
-        }
+        return starts
     }
 
     private fun idxCount(simBg: DoubleArray): Int = simBg.count { !it.isNaN() }
@@ -302,7 +378,9 @@ object FclSimLoop {
         val realLead = episodeLead(row, riseBasis, loggedDose)
         fun list(v: List<Double>) = v.joinToString(";") { "%.0f".format(it) }
         return "KPI;" + values.joinToString(";") { "%.2f".format(it).replace(',', '.') } + "\n" +
-            "LEADS;" + list(lead) + "\n" + "REALLEADS;" + list(realLead) + "\n"
+            "LEADS;" + list(lead) + "\n" + "REALLEADS;" + list(realLead) + "\n" +
+            "TIMING;" + timingStats(riseBasis, simDose).joinToString(";") { "%.1f".format(it).replace(',', '.') } + "\n" +
+            "NIGHT;" + nightStats(row, simBg).joinToString(";") { "%.1f".format(it).replace(',', '.') } + "\n"
     }
 
     private fun median(v: List<Double>): Double {

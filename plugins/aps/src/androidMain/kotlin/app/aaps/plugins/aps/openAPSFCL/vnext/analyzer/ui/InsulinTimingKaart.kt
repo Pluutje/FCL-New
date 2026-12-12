@@ -24,6 +24,9 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.CommitGate
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.GvpCalculator
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.InsulinTimingHistory
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.InsulinTimingHistory.Gate
+import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.MealTimingRelation
+import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.MealTimingStore
+import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.StoredMeal
 import app.aaps.plugins.aps.openAPSFCL.vnext.database.FCLAnalyzerDatabase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -61,13 +64,19 @@ fun InsulinTimingKaart(context: Context) {
 @Composable
 private fun TimingContent(context: Context) {
     var result by remember { mutableStateOf<InsulinTimingHistory.Result?>(null) }
+    var stored by remember { mutableStateOf<List<StoredMeal>>(emptyList()) }
     LaunchedEffect(Unit) {
-        result = withContext(Dispatchers.IO) {
+        val loaded = withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
             val from = now - TIMING_LOAD_DAYS * 24L * 60 * 60 * 1000
             val rows = FCLAnalyzerDatabase.getInstance(context).cycleLogDao().getTimingRows(from, now + 60_000L)
-            InsulinTimingHistory.analyze(rows)
+            val analysis = InsulinTimingHistory.analyze(rows)
+            // Keep the complete meals for good, then read all of them (the cycle log is cleaned after 90 days).
+            MealTimingStore.addEpisodes(context, analysis.episodes)
+            analysis to MealTimingStore.load(context)
         }
+        stored = loaded.second
+        result = loaded.first
     }
     val zone = GvpCalculator.zone
     val today = remember { LocalDate.now(zone) }
@@ -88,6 +97,7 @@ private fun TimingContent(context: Context) {
                 TimingGates(summary)
                 TimingTrend(r, today)
             }
+            TimingRelation(stored)
             Text(stringResource(R.string.fcl_timing_note, InsulinTimingHistory.ASSUMED_PEAK_MIN.roundToInt()),
                  style = MaterialTheme.typography.labelSmall, color = headColor.copy(alpha = 0.8f))
         }
@@ -163,6 +173,52 @@ private fun TimingCountRow(label: String, count: Int, total: Int) {
         Text(stringResource(R.string.fcl_timing_gate_cell, count, (100.0 * count / total).roundToInt()),
              Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
              fontWeight = FontWeight.SemiBold, textAlign = TextAlign.End)
+    }
+}
+
+/**
+ * Early insulin against the result, over all stored meals. Per meal size: the meals with the most insulin in the first
+ * 30 minutes against the others, with the rise, the minutes the BG hangs after the peak and the lows.
+ */
+@Composable
+private fun TimingRelation(stored: List<StoredMeal>) {
+    if (stored.isEmpty()) return
+    val relation = remember(stored) { MealTimingRelation.compare(stored) }
+    val headColor = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 8.dp)) {
+        Text(stringResource(R.string.fcl_timing_rel_title),
+             style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+        if (relation == null) {
+            Text(stringResource(R.string.fcl_timing_rel_few, stored.size, MealTimingRelation.MIN_MEALS),
+                 style = MaterialTheme.typography.labelSmall, color = headColor)
+            return@Column
+        }
+        Text(stringResource(R.string.fcl_timing_rel_intro, relation.counted, stored.size),
+             style = MaterialTheme.typography.labelSmall, color = headColor)
+        relation.bands.forEach { band ->
+            Text(
+                stringResource(if (band.big) R.string.fcl_timing_rel_big else R.string.fcl_timing_rel_small),
+                style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+            TimingGroupRow(R.string.fcl_timing_rel_group_early, band.early)
+            TimingGroupRow(R.string.fcl_timing_rel_group_late, band.late)
+            Text(
+                stringResource(if (band.earlyClearlyBetter) R.string.fcl_timing_rel_clear else R.string.fcl_timing_rel_none),
+                style = MaterialTheme.typography.labelSmall, color = headColor
+            )
+        }
+    }
+}
+
+@Composable
+private fun TimingGroupRow(labelRes: Int, g: MealTimingRelation.Group) {
+    Column {
+        Text(stringResource(labelRes, (100.0 * g.meanShare30).roundToInt(), g.meals),
+             style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_timing_rel_values, g.meanRise.toFloat(), g.meanHangMin.roundToInt(),
+                            (100.0 * g.lowShare).roundToInt()),
+             style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

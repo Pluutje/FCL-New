@@ -8,6 +8,7 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.InsulinBudget
 import app.aaps.plugins.aps.openAPSFCL.vnext.FclActiveConfigBridge
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyBoostCap
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyExperimentLog
+import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyNeedFollow
 import app.aaps.plugins.aps.openAPSFCL.vnext.IobRelativeLog
 import app.aaps.plugins.aps.openAPSFCL.vnext.NewMealPayback
 import app.aaps.plugins.aps.openAPSFCL.vnext.RiseStats
@@ -520,12 +521,10 @@ class FCLCycleLogRepository @Inject constructor(
         // zie kdoc in NachtLearner.kt.
         val isNightNow = app.aaps.plugins.aps.openAPSFCL.vnext.FCLvNextDayNightHelper(preferences).isNightNow()
         if (!isNightNow) {
-            val laasteEpisodeEndMs = completedEpisodes.lastOrNull()?.end?.toEpochMilli()
             app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.NachtLearner.maybeLearnNacht(
                 context             = context,
                 preferences         = preferences,
-                repository          = this,
-                laasteEpisodeEndMs  = laasteEpisodeEndMs
+                repository          = this
             )
         }
     }
@@ -817,6 +816,7 @@ class FCLCycleLogRepository @Inject constructor(
         val watchdogEvents = try { TempBasalWatchdog.loadEvents(context) } catch (_: Exception) { emptyList() }
         val activityEvents = try { InsulinActivityLog.loadEvents(context) } catch (_: Exception) { emptyList() }
         val nightPlateauEvents = try { NightPlateau.loadEvents(context) } catch (_: Exception) { emptyList() }
+        val needFollowEvents = try { EarlyNeedFollow.loadEvents(context) } catch (_: Exception) { emptyList() }
         // The personal reference as it is now (it changes slowly), for the relative cover column.
         val coverReference = try { InsulinBudget.reference(context) } catch (_: Exception) { Double.NaN }
 
@@ -849,7 +849,7 @@ class FCLCycleLogRepository @Inject constructor(
                         persist?.escalationFactor ?: 1.0, persist?.reason ?: "",
                         capEvents, flatEvents, ovrBrakeEvents,
                         slowRiseEvents, coverDecayEvents, doseCutEvents, coverReference, earlyExperimentEvents, iobRelativeEvents,
-                        newMealEvents, watchdogEvents, activityEvents, nightPlateauEvents
+                        newMealEvents, watchdogEvents, activityEvents, nightPlateauEvents, needFollowEvents
                     )
                 )
                 writer.newLine()
@@ -1011,7 +1011,10 @@ private fun csvHeader(sep: String): String = listOf(
     // Night plateau experiment (4/12/2026): the weight of the card in this cycle (0 to 1, 0 = nothing), the quality that the
     // card learned (0.3 to 1.0), the dose (U) that the release of the TAPER CLAMP added, and 1 when the card was locked
     // after a low BG. See NightPlateau.
-    "night_plateau_w", "night_plateau_q", "night_plateau_released_u", "night_plateau_locked"
+    "night_plateau_w", "night_plateau_q", "night_plateau_released_u", "night_plateau_locked",
+    // Early dose follows the need experiment (10/12/2026): how much the card lowered the early target (U, 0 = nothing) and the
+    // cut share that was used (0 to 0.8). See EarlyNeedFollow.
+    "early_follow_cut_u", "early_follow_share"
 ).joinToString(sep)
 
 // ── CSV regel — delta_target afgeleid als bg - target ────────────────────
@@ -1058,8 +1061,10 @@ private fun FCLCycleLogEntity.toCsvLine(
     newMealEvents: List<NewMealPayback.Event> = emptyList(),
     watchdogEvents: List<TempBasalWatchdog.Event> = emptyList(),
     activityEvents: List<InsulinActivityLog.Event> = emptyList(),
-    nightPlateauEvents: List<NightPlateau.Event> = emptyList()
+    nightPlateauEvents: List<NightPlateau.Event> = emptyList(),
+    needFollowEvents: List<EarlyNeedFollow.Event> = emptyList()
 ): String {
+    val needFollowEvent = EarlyNeedFollow.nearest(needFollowEvents, timestampMs, EarlyNeedFollow.CSV_TOLERANCE_MS)
     val activityEvent = InsulinActivityLog.nearest(activityEvents, timestampMs, InsulinActivityLog.CSV_TOLERANCE_MS)
     val nightPlateauEvent = NightPlateau.nearest(nightPlateauEvents, timestampMs, NightPlateau.CSV_TOLERANCE_MS)
     val watchdogEvent = TempBasalWatchdog.nearest(watchdogEvents, timestampMs, TempBasalWatchdog.CSV_TOLERANCE_MS)
@@ -1218,6 +1223,8 @@ private fun FCLCycleLogEntity.toCsvLine(
         "%.4f".format(activityEvent?.activity ?: 0.0), d3(activityEvent?.iobNext60 ?: 0.0),
         // ── NIGHT PLATEAU (4/12/2026) ── see NightPlateau.
         d3(nightPlateauEvent?.weight ?: 0.0), d3(nightPlateauEvent?.quality ?: 0.0),
-        d3(nightPlateauEvent?.releasedU ?: 0.0), if (nightPlateauEvent?.locked == true) "1" else "0"
+        d3(nightPlateauEvent?.releasedU ?: 0.0), if (nightPlateauEvent?.locked == true) "1" else "0",
+        // ── EARLY DOSE FOLLOWS THE NEED (10/12/2026) ── see EarlyNeedFollow.
+        d3(needFollowEvent?.cutU ?: 0.0), d3(needFollowEvent?.share ?: 0.0)
     ).joinToString(sep)
 }

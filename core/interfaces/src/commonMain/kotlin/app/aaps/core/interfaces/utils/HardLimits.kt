@@ -63,6 +63,10 @@ interface HardLimits {
             AgeType.RESISTANT_ADULT to 30.0,
             AgeType.PREGNANT to 70.0
         )
+        // FCL fork: on purpose different from AAPS dev. ADULT, RESISTANT_ADULT and PREGNANT are 50 U/h (dev has 10, 12 and
+        // 25). The pump can do 25 U/h, and with U200 insulin that is 50 U/h of real units. FCLvNext needs it to give up to
+        // about 4.2 U per 5 minute cycle as temp basal (the rest goes as SMB). The DIA upper limit of 12 hours above is a
+        // fork choice too. After a merge with AAPS dev check that these values are still here.
         val MAX_BASAL = mapOf(
             AgeType.CHILD to 2.0,
             AgeType.TEENAGE to 5.0,

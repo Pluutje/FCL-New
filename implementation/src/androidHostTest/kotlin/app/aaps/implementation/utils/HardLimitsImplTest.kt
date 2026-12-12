@@ -125,14 +125,15 @@ class HardLimitsImplTest : TestBase() {
         whenever(preferences.get(StringKey.SafetyAge)).thenReturn("teenage")
         assertThat(hardLimits.maxBasal()).isEqualTo(5.0)
 
+        // FCL fork: 50 U/h on purpose (pump 25 U/h with U200 insulin). AAPS dev has 10, 12 and 25 here.
         whenever(preferences.get(StringKey.SafetyAge)).thenReturn("adult")
-        assertThat(hardLimits.maxBasal()).isEqualTo(10.0)
+        assertThat(hardLimits.maxBasal()).isEqualTo(50.0)
 
         whenever(preferences.get(StringKey.SafetyAge)).thenReturn("resistantadult")
-        assertThat(hardLimits.maxBasal()).isEqualTo(12.0)
+        assertThat(hardLimits.maxBasal()).isEqualTo(50.0)
 
         whenever(preferences.get(StringKey.SafetyAge)).thenReturn("pregnant")
-        assertThat(hardLimits.maxBasal()).isEqualTo(25.0)
+        assertThat(hardLimits.maxBasal()).isEqualTo(50.0)
     }
 
     @Test
@@ -141,7 +142,8 @@ class HardLimitsImplTest : TestBase() {
         assertThat(hardLimits.diaRange()).isEqualTo(5.0..9.0)
 
         whenever(preferences.get(StringKey.SafetyAge)).thenReturn("pregnant")
-        assertThat(hardLimits.diaRange()).isEqualTo(5.0..10.0)
+        // FCL fork: upper limit 12 hours (AAPS dev has 10 here)
+        assertThat(hardLimits.diaRange()).isEqualTo(5.0..12.0)
     }
 
     @Test

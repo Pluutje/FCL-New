@@ -16,8 +16,11 @@ import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.keys.interfaces.StringComposedNonPreferenceKey
 import app.aaps.core.keys.interfaces.StringNonPreferenceKey
 import app.aaps.core.keys.interfaces.UnitDoublePreferenceKey
+import app.aaps.plugins.aps.openAPSFCL.vnext.CoverIsf
+import app.aaps.plugins.aps.openAPSFCL.vnext.DoseCutTrace
 import app.aaps.plugins.aps.openAPSFCL.vnext.FCLvNext
 import app.aaps.plugins.aps.openAPSFCL.vnext.FCLvNextInput
+import app.aaps.plugins.aps.openAPSFCL.vnext.NightPlateau
 import app.aaps.plugins.aps.openAPSFCL.vnext.database.FCLCycleLogRepository
 import android.content.SharedPreferences
 import org.joda.time.DateTime
@@ -77,7 +80,12 @@ object FclSimDriver {
         val selected = rows.subList(firstRow.coerceAtLeast(0), last)
 
         val settings = settingsPath.takeIf { it.isNotBlank() && File(it).exists() }?.let { JSONObject(File(it).readText()) }
-        val fcl = buildAlgorithm(settings)
+        // Optional FCL_SIM_OVERRIDE: one change as in the sensitivity test, e.g. "store:fcl_experiment_strengths:early_need_follow=100"
+        val override = System.getenv("FCL_SIM_OVERRIDE")?.takeIf { it.contains('=') }
+            ?.let { mapOf(it.substringBeforeLast('=') to it.substringAfterLast('=')) } ?: emptyMap()
+        val fcl = buildAlgorithm(settings, override)
+        val trace = readTrace()
+        val layerAudit = LayerAudit()
         val history = ArrayDeque<Pair<DateTime, Double>>()
         val out = StringBuilder("ts_utc;bg;iob;logged_commanded;logged_final;sim_dose;sim_status\n")
         val simDoses = ArrayList<Double>()
@@ -109,6 +117,7 @@ object FclSimDriver {
                 val status: String
                 try {
                     val advice = fcl.getAdvice(input)
+                    layerAudit.record(row.tsMs, trace)
                     dose = if (advice.shouldDeliver) advice.bolusAmount + advice.basalRate * CYCLE_HOURS else 0.0
                     status = advice.statusText.replace(';', ',').replace('\n', ' ')
                 } catch (e: Throwable) {
@@ -117,6 +126,7 @@ object FclSimDriver {
                     out.append("${Instant.ofEpochMilli(row.tsMs)};${row.bg};${row.iob};${row.loggedCommanded};${row.loggedFinal};NaN;ERROR ${e.javaClass.simpleName}\n")
                     continue
                 }
+                layerAudit.finalDose(dose)
                 simDoses.add(dose)
                 loggedDoses.add(row.loggedCommanded)
                 out.append("${Instant.ofEpochMilli(row.tsMs)};${row.bg};${row.iob};${row.loggedCommanded};${row.loggedFinal};${"%.3f".format(dose)};$status\n")
@@ -128,7 +138,133 @@ object FclSimDriver {
         File(outPath).apply { parentFile?.mkdirs() }.writeText(out.toString())
         val summary = summarize(simDoses, loggedDoses, selected.size, failures, firstFailure)
         File("$outPath.summary.txt").writeText(summary)
+        File("$outPath.layers.csv").writeText(layerAudit.cycleCsv())
+        File("$outPath.layers.txt").writeText(layerAudit.report())
         return summary
+    }
+
+    /** The trace of the algorithm lives in a private top level value of FCLvNext.kt. Read only access, for the layer audit. */
+    private fun readTrace(): DoseCutTrace {
+        val field = Class.forName("app.aaps.plugins.aps.openAPSFCL.vnext.FCLvNextKt").getDeclaredField("doseCutTrace")
+        field.isAccessible = true
+        return field.get(null) as DoseCutTrace
+    }
+
+    /**
+     * Collects, per cycle, the cut of EVERY layer (the CSV of the phone only keeps the top layer).
+     * Report: how often each layer cut, how many U in total, and which layers cut in the same cycles
+     * (layers that nearly always cut together are candidates to be merged).
+     */
+    private class LayerAudit {
+        private class Cycle(val ts: Long, val hardStop: String, val cuts: Map<String, Double>, val after: Map<String, Double>) {
+            /** The dose the algorithm finally gave in this cycle. NaN until [finalDose] is called. */
+            var finalDose = Double.NaN
+        }
+
+        private val cycles = ArrayList<Cycle>()
+
+        fun record(ts: Long, trace: DoseCutTrace) {
+            cycles.add(Cycle(ts, trace.hardStopLayer, trace.cutsSnapshot(), trace.doseAfterSnapshot()))
+        }
+
+        /** Sets the final dose of the cycle that was recorded last. */
+        fun finalDose(dose: Double) {
+            cycles.lastOrNull()?.finalDose = dose
+        }
+
+        private fun active(c: Cycle) = c.cuts.filterValues { it >= MIN_ACTIVE_U }.keys
+
+        fun cycleCsv(): String {
+            val sb = StringBuilder("ts_utc;hard_stop;total_cut_u;layers(name=u)\n")
+            for (c in cycles) {
+                val list = c.cuts.filterValues { it >= MIN_ACTIVE_U }.entries.sortedByDescending { it.value }
+                    .joinToString("|") { "${it.key}=${"%.3f".format(it.value)}" }
+                sb.append("${Instant.ofEpochMilli(c.ts)};${c.hardStop};${"%.3f".format(c.cuts.values.sum())};$list\n")
+            }
+            return sb.toString()
+        }
+
+        fun report(): String {
+            val n = cycles.size
+            val count = HashMap<String, Int>()
+            val sumU = HashMap<String, Double>()
+            val together = HashMap<Pair<String, String>, Int>()
+            val hardStops = HashMap<String, Int>()
+            for (c in cycles) {
+                if (c.hardStop.isNotEmpty()) hardStops.merge(c.hardStop, 1, Int::plus)
+                val act = active(c).sorted()
+                for (l in act) {
+                    count.merge(l, 1, Int::plus)
+                    sumU.merge(l, c.cuts.getValue(l), Double::plus)
+                }
+                for (i in act.indices) for (j in i + 1 until act.size) together.merge(act[i] to act[j], 1, Int::plus)
+            }
+            val sb = StringBuilder("layer audit over $n cycles (a layer counts when it cuts at least $MIN_ACTIVE_U U)\n\n")
+            sb.append("LAYERS by total cut (cycles, share of cycles, total U, mean U when active)\n")
+            for ((l, k) in count.entries.sortedByDescending { sumU.getValue(it.key) }) {
+                sb.append("  %-34s %5d  %5.1f%%  %8.1f U  %5.2f U\n".format(l, k, 100.0 * k / n, sumU.getValue(l), sumU.getValue(l) / k))
+            }
+            // A cut is "not decisive" when the layer left a dose above 0 and the final dose was 0 anyway: a later layer
+            // (or a hard stop) did the job. A layer that brought the dose to 0 itself is decisive. A layer that is almost
+            // never decisive may have been made unnecessary by a newer layer.
+            sb.append("\nDECISIVE? cuts of a layer that mattered. Not decisive = the layer left a dose above 0 and a later layer made the final dose 0 anyway.\n")
+            val decisive = HashMap<String, Double>()
+            val zeroU = HashMap<String, Double>()
+            for (c in cycles) {
+                if (c.finalDose.isNaN()) continue
+                for ((l, u) in c.cuts) {
+                    if (u < MIN_ACTIVE_U) continue
+                    val leftDose = (c.after[l] ?: 0.0) > 1e-9
+                    if (c.finalDose > 1e-9 || !leftDose) decisive.merge(l, u, Double::plus) else zeroU.merge(l, u, Double::plus)
+                }
+            }
+            for (l in sumU.keys.sortedBy { decisiveShare(decisive[it], zeroU[it]) }) {
+                val d = decisive[l] ?: 0.0
+                val z = zeroU[l] ?: 0.0
+                sb.append("  %-34s decisive %5.1f U  not decisive %5.1f U  decisive share %3.0f%%\n".format(l, d, z, 100.0 * decisiveShare(d, z)))
+            }
+            // For layers that are often not decisive: which other layers brought the dose to 0 in those cycles.
+            sb.append("\nWHO ZEROED IT? for layers with a decisive share below 70%: the layers that brought the dose to 0 after them (cycles)\n")
+            for (l in sumU.keys.sortedBy { decisiveShare(decisive[it], zeroU[it]) }) {
+                if (decisiveShare(decisive[l], zeroU[l]) >= 0.70) continue
+                val by = HashMap<String, Int>()
+                var cyclesNotDecisive = 0
+                for (c in cycles) {
+                    if (c.finalDose.isNaN() || c.finalDose > 1e-9) continue
+                    val u = c.cuts[l] ?: continue
+                    if (u < MIN_ACTIVE_U || (c.after[l] ?: 0.0) <= 1e-9) continue
+                    cyclesNotDecisive++
+                    val zeroers = c.after.filter { it.key != l && it.value <= 1e-9 }.keys
+                    if (zeroers.isEmpty()) by.merge("(no layer marked: rounding, minimum dose or delivery)", 1, Int::plus)
+                    for (z in zeroers) by.merge(z, 1, Int::plus)
+                }
+                sb.append("  $l ($cyclesNotDecisive cycles)\n")
+                for ((z, k) in by.entries.sortedByDescending { it.value }.take(6)) sb.append("      %-60s %5d\n".format(z, k))
+            }
+            sb.append("\nHARD STOPS (no dose worked out)\n")
+            for ((l, k) in hardStops.entries.sortedByDescending { it.value }) sb.append("  %-34s %5d  %5.1f%%\n".format(l, k, 100.0 * k / n))
+            sb.append("\nLAYERS THAT CUT IN THE SAME CYCLES (both cut, share of the smaller layer). Merge candidates when the share is near 100%.\n")
+            val pairs = together.entries.filter { it.value >= MIN_PAIR_CYCLES }.map { (p, both) ->
+                val share = both.toDouble() / minOf(count.getValue(p.first), count.getValue(p.second))
+                Triple(p, both, share)
+            }.sortedByDescending { it.third }.take(MAX_PAIRS)
+            for ((p, both, share) in pairs) {
+                sb.append("  %-34s + %-34s both %4d  (%3.0f%% of the smaller)\n".format(p.first, p.second, both, 100.0 * share))
+            }
+            return sb.toString()
+        }
+
+        private fun decisiveShare(decisive: Double?, notDecisive: Double?): Double {
+            val d = decisive ?: 0.0
+            val z = notDecisive ?: 0.0
+            return if (d + z <= 0.0) 1.0 else d / (d + z)
+        }
+
+        companion object {
+            const val MIN_ACTIVE_U = 0.02
+            const val MIN_PAIR_CYCLES = 20
+            const val MAX_PAIRS = 60
+        }
     }
 
     private fun summarize(sim: List<Double>, logged: List<Double>, rows: Int, failures: Int, firstFailure: String): String {
@@ -193,8 +329,15 @@ object FclSimDriver {
             learner.map["fcl_learner_mode_night"] = "OFF"
         }
         // Changes for one run. "key=value" is a preference by its key. "store:file:key=value" is a value in a preference file.
+        // "sim:cover_scale=0.6" scales the cover curve (see CoverIsf.scale). Always reset, so no run leaks into the next.
+        CoverIsf.scale = overrides["sim:cover_scale"]?.toDoubleOrNull() ?: 1.0
+        // "sim:hang_scale=0" switches the long-hang part of the night plateau card off (see NightPlateau.hangScale).
+        NightPlateau.hangScale = overrides["sim:hang_scale"]?.toDoubleOrNull() ?: 1.0
+        // "sim:hang_dose=0.2" sets the own dose of the long hang (share of the need per 15 minutes, see NightPlateau.hangDoseFraction).
+        NightPlateau.hangDoseFraction = overrides["sim:hang_dose"]?.toDoubleOrNull() ?: NightPlateau.HANG_DOSE_DEFAULT
         for ((k, v) in overrides) {
-            val value: Any = v.toIntOrNull() ?: v.toDoubleOrNull() ?: v
+            if (k.startsWith("sim:")) continue
+            val value: Any = v.toIntOrNull() ?: v.toDoubleOrNull() ?: v.toBooleanStrictOrNull() ?: v
             if (k.startsWith("store:")) {
                 val parts = k.split(':', limit = 3)
                 stores.getOrPut(parts[1]) { LooseSharedPreferences() }.map[parts[2]] = value

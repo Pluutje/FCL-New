@@ -22,6 +22,9 @@ class DoseCutTrace {
     private var last = Double.NaN
     private val cuts = LinkedHashMap<String, Double>()
 
+    /** The dose right after the last cut of each layer. Read only, for the simulator (did this layer bring the dose to 0?). */
+    private val doseAfter = LinkedHashMap<String, Double>()
+
     /** The layer that stopped everything before any dose was worked out. Empty when there was none. */
     var hardStopLayer: String = ""
         private set
@@ -29,14 +32,18 @@ class DoseCutTrace {
     fun reset() {
         last = Double.NaN
         cuts.clear()
+        doseAfter.clear()
         hardStopLayer = ""
     }
 
     /** [dose] is the dose after [layer]. The first call only sets the starting point. */
     fun mark(layer: String, dose: Double) {
         if (dose.isNaN()) return
-        if (!last.isNaN() && dose < last) {
+        // A dose that was still "unlimited" (infinite) is only a starting point. The first layer that sets a real dose
+        // did not cut an infinite amount. Without this check the log showed "Infinity U" for such layers.
+        if (!last.isNaN() && !last.isInfinite() && dose < last) {
             cuts[layer] = (cuts[layer] ?: 0.0) + (last - dose)
+            doseAfter[layer] = dose
         }
         last = dose
     }
@@ -47,6 +54,7 @@ class DoseCutTrace {
      */
     fun forget(prefix: String, dose: Double) {
         cuts.keys.removeAll { it.startsWith(prefix) }
+        doseAfter.keys.removeAll { it.startsWith(prefix) }
         if (!dose.isNaN()) last = dose
     }
 
@@ -59,6 +67,12 @@ class DoseCutTrace {
 
     /** The sum of the cuts of the given layers in this cycle (0 when they did not cut). Read only. */
     fun cutBy(layers: Collection<String>): Double = layers.sumOf { cuts[it] ?: 0.0 }
+
+    /** A copy of the cut of every layer in this cycle. Read only. Used by the simulator to see all layers, not only the top one. */
+    fun cutsSnapshot(): Map<String, Double> = LinkedHashMap(cuts)
+
+    /** A copy of the dose right after the last cut of every layer. Read only. */
+    fun doseAfterSnapshot(): Map<String, Double> = LinkedHashMap(doseAfter)
 
     /** The layer with the biggest cut, or the hard stop, or empty. */
     fun topLayer(): String =

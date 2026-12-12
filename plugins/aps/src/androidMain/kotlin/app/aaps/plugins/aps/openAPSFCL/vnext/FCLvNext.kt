@@ -20,6 +20,7 @@ import app.aaps.core.keys.IntKey
 import app.aaps.plugins.aps.openAPSFCL.vnext.database.toEntity
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.DFLearner
 
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 data class FCLvNextInput(
@@ -168,7 +169,7 @@ private data class DecisionResult(
     val reason: String
 )
 
-private data class ExecutionResult(
+internal data class ExecutionResult(
     val bolus: Double,
     val basalRate: Double,      // U/h (temp basal command; AAPS wordt elke cycle vernieuwd)
     val deliveredTotal: Double  // bolus + (basalRate * cycleHours)
@@ -702,6 +703,28 @@ private var iobFactorOriginalThisCycle: Double = 1.0
 // 16/11/2026, experiment COVER_DECAY: the step decay brake before the experiment changed it (for the CSV).
 private var stepBrakeOriginalThisCycle: Double = 1.0
 // 11/11/2026: log only, see DoseCutTrace. Never changes a dose.
+/** Result of the post-hypo step: the new dose, and the positive-override facts the preset steps need later. */
+private class PostHypoResult(val dose: Double, val overridePositive: Boolean, val overrideBrakeSeverity: Double)
+
+/** Result of the temp override step: the new dose and the override status that later steps read. */
+private class TempOverrideResult(val dose: Double, val status: FclTempOverrideSettings.Status)
+
+/** Result of the late and peak guards: the new dose and the late decay multiplier they may have blended. */
+private class LateGuardsResult(val dose: Double, val lateDecayMul: Double)
+private class PersistStageResult(val dose: Double, val persistResult: PersistentCorrectionController.Result, val persistentOverrideActive: Boolean)
+
+/**
+ * The preset portion request of one cycle. Blocks that ask for a portion and the blocks that settle it share these values.
+ * [beforeDose] is the dose before the portion was added, [amount] the requested extra insulin (can be negative),
+ * [id] the portion id (null = no portion this cycle), [brakeCutU] the part held back by the override brake.
+ */
+private class PortionState {
+    var beforeDose = 0.0
+    var amount = 0.0
+    var id: Int? = null
+    var brakeCutU = 0.0
+}
+
 private val doseCutTrace = DoseCutTrace()
 private const val SLOW_RISE_WINDOW_MIN = 60
 private const val SLOW_RISE_START_MMOL = 0.3      // stijging over het venster waar het gewicht begint
@@ -2342,7 +2365,8 @@ private fun decide(ctx: FCLvNextContext): DecisionResult {
     )
 }
 
-private fun executeDelivery(
+// internal (not private) only so that ExecuteDeliveryTest can call it
+internal fun executeDelivery(
     dose: Double,
     hybridPercentage: Int,
     cycleMinutes: Int = 5,           // AAPS-cycle (typisch 5 min)
@@ -3982,7 +4006,10 @@ private data class EarlyDoseDecision(
     val capU: Double = Double.NaN,
     val coverWeight: Double = 0.0,
     // 15/11/2026, log only: the extra insulin in the target that comes from the T1 bonus (see EarlyExperimentLog).
-    val t1BonusU: Double = 0.0
+    val t1BonusU: Double = 0.0,
+    // 10/12/2026, log only: how much the experiment EARLY_NEED_FOLLOW lowered the target (U) and the cut share used.
+    val followCutU: Double = 0.0,
+    val followShare: Double = 0.0
 )
 
 private fun computeEarlyDoseDecision(
@@ -4008,7 +4035,9 @@ private fun computeEarlyDoseDecision(
     // dosis, maar UITSLUITEND als de stijging al meerdere cycli aanhoudt
     // (zie EarlyExperimentWeights.extraDoseBonus) — nooit op stage 1 en nooit op een
     // enkele snelle cyclus. Zie kdoc bij de toepassing verderop in deze functie.
-    sustainT1Strength: Double = 0.0
+    sustainT1Strength: Double = 0.0,
+    // 10/12/2026, experiment EARLY_NEED_FOLLOW (0 = off). See EarlyNeedFollow.
+    needFollowStrength: Double = 0.0
 ): EarlyDoseDecision {
 
     // NB: boostCommitNr geeft hier bewust earlyDose.boostCommitCount door (de
@@ -4591,11 +4620,14 @@ private fun computeEarlyDoseDecision(
     // so a real big meal is not limited. The smallest early dose (minEarlyU) is kept.
     val peakCapU = EarlyBoostCap.capU(peak.predictedPeak, ctx.input.targetBG, ctx.input.effectiveISF)
     val peakCapWeight = EarlyBoostCap.capWeight(peak.predictedPeak)
-    val targetU = if (boostActive) {
+    val targetBeforeFollow = if (boostActive) {
         EarlyBoostCap.cappedTarget(uncappedTargetU, peakCapU, peakCapWeight, minEarlyU)
     } else {
         uncappedTargetU
     }
+    // 10/12/2026, experiment EARLY_NEED_FOLLOW: lower the target when the IOB already covers the predicted peak.
+    val followShare = EarlyNeedFollow.cutShare(needFollowStrength, coverWeight, ctx.recentDelta5m)
+    val targetU = EarlyNeedFollow.followedTarget(targetBeforeFollow, minEarlyU, followShare)
 
     // Bereken resterende schuld na compensatie — de klasse schrijft dit terug
     // naar episodeHypoDebtU na de aanroep (functie kan klasselid niet muteren).
@@ -4607,6 +4639,9 @@ private fun computeEarlyDoseDecision(
 
     val capReason = if (boostActive && (targetU < uncappedTargetU - 0.005 || coverWeight > 0.05))
         " CAP ${"%.2f".format(uncappedTargetU)}→${"%.2f".format(targetU)}U(cap=${"%.2f".format(peakCapU)} cover=${"%.2f".format(coverWeight)})"
+    else ""
+    val followReason = if (targetU < targetBeforeFollow - 0.005)
+        " NEEDFOLLOW ${"%.2f".format(targetBeforeFollow)}→${"%.2f".format(targetU)}U(cover=${"%.2f".format(coverWeight)})"
     else ""
     val boostReason = if (boostActive)
         " BOOST×${"%.2f".format(effectiveBoostFactor)}(${earlyDose.boostCommitCount+1}/${effectiveMaxCommits}${if (extraCommitsFromDebt > 0) "+${extraCommitsFromDebt}debt" else ""})$capReason"
@@ -4622,7 +4657,7 @@ private fun computeEarlyDoseDecision(
         stageToFire = stageToFire,
         confidence = conf,
         targetU = targetU,
-        reason = "EARLY: stage=$stageToFire conf=${"%.2f".format(conf)} s2wait=${minWachttijdStage2}m$boostReason$debtReason$sustainReason$sustainT1Reason",
+        reason = "EARLY: stage=$stageToFire conf=${"%.2f".format(conf)} s2wait=${minWachttijdStage2}m$boostReason$followReason$debtReason$sustainReason$sustainT1Reason",
         remainingDebtU = remainingDebtU,
         boostActive = boostActive,
         effectiveBoostFactor = effectiveBoostFactor,
@@ -4630,7 +4665,9 @@ private fun computeEarlyDoseDecision(
         uncappedTargetU = uncappedTargetU,
         capU = peakCapU,
         coverWeight = coverWeight,
-        t1BonusU = t1BonusU
+        t1BonusU = t1BonusU,
+        followCutU = (targetBeforeFollow - targetU).coerceAtLeast(0.0),
+        followShare = followShare
     )
 }
 
@@ -5777,7 +5814,7 @@ class FCLvNext(
     // "vNN-jjjj-mm-dd-uumm" (aanmaaktijdstip, geen omschrijving; die van
     // eerdere versies raakten toch achter). Alleen als het écht relevant
     // is een korte omschrijving toevoegen.
-    private val FCL_CODE_VERSION = "v173-2026-12-07-0900"
+    private val FCL_CODE_VERSION = "v173-v12-2026-12-09-2300"
 
     // ── Restart-detectie (16/07/2026) ─────────────────────────────────
     // true op precies de EERSTE cyclus na het (her)starten van dit class-
@@ -6465,6 +6502,14 @@ class FCLvNext(
     private var vroegeStijgingUsedThisEpisodeThisCycle: Boolean = false
     private var vroegeStijgingRampFracThisCycle: Double = 0.0
     private var reentryActiveThisCycle: Boolean = false
+
+    // 12/12/2026, experiment NIGHT_PLATEAU, long-hang part (see NightPlateau): the IOB and the insulin given in the last
+    // 150 minutes (kept in memory, so after a restart the part is off for 90 minutes), and what the part released in the last hour.
+    private class HangIobSample(val tsMs: Long, val iob: Double, val givenU: Double)
+    private class HangRelease(val tsMs: Long, val releasedU: Double)
+    private val hangIobSamples = ArrayDeque<HangIobSample>()
+    private val hangReleases = ArrayDeque<HangRelease>()
+    private var lastHangDoseMs: Long = 0L
     private var recentSensorNoiseThisCycle: Boolean = false
     private var accelDecliningFromRisePeakThisCycle: Boolean = false
     private var curveConfirmtOmslagThisCycle: Boolean = false
@@ -7398,1747 +7443,42 @@ class FCLvNext(
         )
         return relaxed
     }
+    private class CommitGateResult(
+        val finalDose: Double,
+        val allowCommitPath: Boolean,
+        val commandedDose: Double,
+        val commandedDoseIsFromCommit: Boolean,
+        val commitAllowed: Boolean,
+        val commitFraction: Double,
+        val commitIntendedThisCycle: Double,
+        val didCommitThisCycle: Boolean,
+        val lateDecayMul: Double,
+        val mealForCommit: Boolean,
+        val reentry: Boolean
+    )
 
     /**
-     * Experiment IOB_RELAX (15/11/2026): weight (0..1) of the relative IOB cover in the IOB brakes. See [IobRelax.weight].
-     * 0 when the strength is 0, when there is no personal reference, or at night.
+     * Stage 4a of getAdvice: watching frontload and the commit gates (commit allowed, commit fraction, re-entry).
+     * Moved without changes from getAdvice (v173 split). The golden test must stay at 0 differences.
      */
-    private fun iobRelaxWeight(ctx: FCLvNextContext): Double =
-        IobRelax.weight(
-            ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.IOB_RELAX),
-            InsulinBudget.referenceEpisodes(context),
-            1.0 - ctx.input.nightTransitionFraction,
-            !InsulinBudget.reference(context).isNaN()
-        )
-
-    /** The relative cover on `iobRatio` scale, or NaN without a personal reference. */
-    private fun iobRelaxRatioRel(ctx: FCLvNextContext): Double =
-        IobRelativeLog.equivalentRatio(
-            ctx.input.currentIOB, ctx.deltaToTarget, ctx.slope, ctx.recentSlope, InsulinBudget.reference(context)
-        )
-
-    /**
-     * Experiment IOB_RELAX: the IOB factor for the dose step brake. [original] is the normal factor. The result is never
-     * lower than [original]. Stores the weight and the original factor for the CSV. Member function on purpose
-     * (getAdvice is very large, more locals there gave a VerifyError before).
-     */
-    private fun iobRelaxFactor(
+    private fun applyWatchingFrontloadAndCommitGates(
         ctx: FCLvNextContext,
-        peakIobBoost: Double,
         config: FCLvNextConfig,
-        iobPower: Double,
-        original: Double
-    ): Double {
-        iobFactorOriginalThisCycle = original
-        iobRelaxWeightThisCycle = iobRelaxWeight(ctx)
-        if (iobRelaxWeightThisCycle <= 0.0) return original
-        val ratioRel = iobRelaxRatioRel(ctx)
-        if (ratioRel.isNaN()) return original
-        val factorRel = iobDampingFactor((ratioRel / peakIobBoost).coerceAtLeast(0.0), config, iobPower)
-        return IobRelax.blendFactor(original, factorRel, iobRelaxWeightThisCycle)
-    }
-
-    /** Experiment IOB_RELAX: IOB ratio for the peak brake only. Null = no change (the normal ratio is used). */
-    private fun iobRelaxBrakeRatio(ctx: FCLvNextContext): Double? {
-        val w = iobRelaxWeight(ctx)
-        if (w <= 0.0) return null
-        val ratioRel = iobRelaxRatioRel(ctx)
-        if (ratioRel.isNaN()) return null
-        return IobRelax.blendRatio(ctx.iobRatio, ratioRel, w)
-    }
-
-    /**
-     * Experiment "cover decay" (16/11/2026): the step decay brake [original] fades out while the BG still needs insulin
-     * (far above target, still rising, low relative cover). Only weaker, never stronger. Strength 0, no personal
-     * reference, or night gives [original]. Stores the original brake for the CSV. Member function on purpose
-     * (getAdvice is very large, more locals there gave a VerifyError before).
-     */
-    private fun coverStepBrake(ctx: FCLvNextContext, original: Double): Double {
-        stepBrakeOriginalThisCycle = original
-        val strength = coverDecayStrength(ctx.consistency)
-        if (strength <= 0.0 || original >= 0.999) return original
-        val ref = InsulinBudget.reference(context)
-        if (ref.isNaN() || ref <= 0.0) return original
-        val cover = CoverDecay.iobPerNeed(ctx.input.currentIOB, ctx.deltaToTarget, ctx.slope, ctx.recentSlope) / ref
-        val needs = CoverDecay.needsWeight(
-            ctx.deltaToTarget, ctx.slope, ctx.recentSlope, cover, 1.0 - ctx.input.nightTransitionFraction
-        )
-        return CoverDecay.stepBrakeRelease(original, strength, needs)
-    }
-
-    /**
-     * Experiment "cover decay" (15/11/2026): scale (0 to 1) for the depth of the "turn" (omslag). 1 = no change.
-     * When the BG is far above target, still rises and the IOB cover is low, a rise that only slows down is not
-     * treated as a turn. See [CoverDecay.omslagScale]. Strength 0 (the default) and no personal reference give 1.0.
-     *
-     * This is a member function on purpose: getAdvice is very large, and more local variables there gave a
-     * VerifyError before.
-     */
-    private fun coverOmslagScale(ctx: FCLvNextContext): Double {
-        val strength = coverDecayStrength(ctx.consistency)
-        if (strength <= 0.0) return 1.0
-        val ref = InsulinBudget.reference(context)
-        if (ref.isNaN() || ref <= 0.0) return 1.0
-        val cover = CoverDecay.iobPerNeed(ctx.input.currentIOB, ctx.deltaToTarget, ctx.slope, ctx.recentSlope) / ref
-        val needs = CoverDecay.needsWeight(
-            ctx.deltaToTarget, ctx.slope, ctx.recentSlope, cover, 1.0 - ctx.input.nightTransitionFraction
-        )
-        coverNeedsWeightThisCycle = needs
-        coverOmslagScaleThisCycle = CoverDecay.omslagScale(strength, needs)
-        return coverOmslagScaleThisCycle
-    }
-
-    /**
-     * Stores the event of the experiment "cover decay" at the end of the cycle, with an estimate of the insulin it
-     * added or held back. [commandedDose] is the final dose of this cycle. See [CoverDecay.commitDeltaU].
-     */
-    private fun storeCoverDecayEvent(nowMs: Long, commandedDose: Double) {
-        val result = coverDecayResultThisCycle
-        if (result == null) {
-            // Only the post-peak cut may have been scaled down in this cycle.
-            CoverDecay.recordOmslag(context, nowMs, coverNeedsWeightThisCycle, coverOmslagScaleThisCycle)
-            return
-        }
-        val deltaU = CoverDecay.commitDeltaU(
-            coverDecayCommitDoseThisCycle, coverDecayOldMulThisCycle, result.blendedMul, commandedDose
-        )
-        CoverDecay.record(context, nowMs, coverDecayOldMulThisCycle, result, deltaU, coverOmslagScaleThisCycle)
-    }
-
-    @SuppressLint("SuspiciousIndentation") fun getAdvice(input: FCLvNextInput): FCLvNextAdvice {
-        // reset reserve logging per cycle
-        reserveActionThisCycle = "NONE"
-        reserveDeltaThisCycle = 0.0
-        coverDecayAppliedThisCycle = false
-        coverDecayWeightThisCycle = 0.0
-        coverDecayOldMulThisCycle = 0.0
-        coverDecayResultThisCycle = null
-        coverNeedsWeightThisCycle = 0.0
-        coverOmslagScaleThisCycle = 1.0
-        coverDecayCommitDoseThisCycle = 0.0
-        doseCutTrace.reset()
-        explosiveRiseFracThisCycle = 0.0
-        explosiveRiseMulThisCycle = 1.0
-        explosiveRiseActiveThisCycle = false
-        projectedMinNoInsulinThisCycle = -1.0
-        newMealWeightThisCycle = 0.0
-        newMealAdvanceShareThisCycle = 0.0
-        tempOverrideActiveThisCycle = false
-        tempOverrideTargetPctThisCycle = 100
-        tempOverrideEffectiveMulThisCycle = 1.0
-        tempOverrideRemainingMinThisCycle = -1
-        tempOverridePortionAmountThisCycle = 0.0
-        tempOverridePendingExtraThisCycle = 0.0
-        tempOverridePresetNameThisCycle = null
-
-        // Snapshot vóór deze cyclus' eigen commit-beslissing: de post-big-
-        // commit afterload-laag (zie hieronder) moet reageren op de VORIGE
-        // grote commit, niet op een commit die deze cyclus zelf zojuist
-        // heeft gezet — anders zou elke grote eerste bolus zichzelf
-        // onmiddellijk afremmen.
-        val lastBigCommitAtSnapshot = lastBigCommitAt
-        val lastBigCommitDoseSnapshot = lastBigCommitDose
-
-        val now = DateTime.now()
-        val logRow = FCLvNextCsvLogRow(
-            ts = now,
-            isNight = input.isNight,
-            bg = input.bgNow,
-            target = input.targetBG,
-            realDeliveredBasalU = input.realDeliveredBasalU,
-            realDeliveredBolusU = input.realDeliveredBolusU,
-            profileBasalUH = input.profileBasalUH,
-            activityActive = input.activityActive,
-            activityInsulinPct = input.activityInsulinPct,
-            activityTargetAdjust = input.activityTargetAdjust,
-            aapsMultiplier = input.aapsMultiplier
-        )
-        // codeVersion/appRestartThisCycle zijn BEWUST GEEN constructor-
-        // parameters van FCLvNextCsvLogRow (zie kdoc daar — DEX-registerlimiet-
-        // crash) en worden daarom hier, net als vrijwel alle andere velden,
-        // via een gewone toekenning gezet i.p.v. in de constructor-aanroep.
-        logRow.codeVersion = FCL_CODE_VERSION
-        logRow.appRestartThisCycle = isFirstCycleSinceInit
-        isFirstCycleSinceInit = false
-        val status = StringBuilder()
-
-
-        // ─────────────────────────────────────────────
-        // 1️⃣ Config & context (trends, IOB, delta)
-        var config = loadFCLvNextConfig(preferences, input.isNight, input.nightTransitionFraction, input.effectiveISF, input.realMaxBasalUh)
-        lastActiveConfig = config
-
-        // ─────────────────────────────────────────────
-        // 🍽️⏰ Maaltijd-tijd-anticipatie — VERWIJDERD (29/07/2026)
-        // Zie de kdoc bij mealEpisodeStartBg hierboven voor de reden. Zowel
-        // deze `isWeekendNow`-berekening (die alleen voor de nu-verwijderde
-        // opname-hook bestond) als de hook zelf verderop zijn weg.
-        // ─────────────────────────────────────────────
-
-        val ctx = buildContext(input, config)
-        var pred60 = predictBg60(ctx)
-
-        val zoneEnum = computeBgZone(ctx)
-
-        // ── AIGF component A: vorige dag/naijling (14/07/2026, 
-        // herontworpen 28/07/2026 — zie kdoc bij FclActivitySensitivity.kt) ──
-        // Eén berekening per cyclus, hier al vroeg zodat de afterload-reductie
-        // (verderop, bij afterloadScale) 'm kan gebruiken. Continu venster
-        // (24u vs. 24u-eigen-baseline) — reageert niet op één specifieke
-        // maaltijd maar op "hoe actief was de afgelopen dag" in het algemeen.
-        // Standaard UIT (aigfEnabled=false in Settings) → geen enkel effect op
-        // de dosering.
-        val aigfEnabled = isAigfActive()
-        val aigfARawResult = if (aigfEnabled) {
-            FclActivitySensitivity.computeComponentA(
-                history = FclActivitySensitivity.loadHistoryA(context),
-                currentCal24h = input.activityCal24h,
-                minPct = getAigfMinPct(),
-                maxPct = getAigfMaxPct(),
-                nowMs = now.millis
-            )
-        } else {
-            FclActivitySensitivity.AigfResult(
-                active = false, aigf = 100.0, rawRatio = 1.0, baselineMedian = 0.0, sampleCount = 0,
-                reasonNl = "AIGF staat uit in Settings"
-            )
-        }
-        // ── Vloeiende overgang, component A (14/07/2026) ─────────────
-        // lastSmoothedAigfAPct is de waarde die ECHT gebruikt wordt (afterload +
-        // status), nooit de ruwe aigfARawResult.aigf rechtstreeks. Bij geen
-        // geldige berekening deze cyclus blijft de vorige gladde waarde staan.
-        if (aigfARawResult.active) {
-            val delta = (aigfARawResult.aigf - lastSmoothedAigfAPct)
-                .coerceIn(-AIGF_MAX_STEP_PER_CYCLE_PCT, AIGF_MAX_STEP_PER_CYCLE_PCT)
-            lastSmoothedAigfAPct += delta
-        }
-        val aigfSmoothedAPct = lastSmoothedAigfAPct
-
-        // ── AIGF component B: recente uren, LIVE (16/08/2026, de gebruiker —
-        // HERONTWERP, zie uitgebreide kdoc bij lastSmoothedAigfBPct
-        // hierboven). Elke cyclus opnieuw berekend en gladgestreken, net als
-        // component A hierboven — niet langer gebonden aan het bereiken van
-        // AIGF_B_FREEZE_THRESHOLD_FRAC. computeWakeOverlapFrac() hier al
-        // live opgevraagd (was voorheen alleen berekend bij het bevriezen
-        // verderop) zodat de eerste commit van een episode al een actuele
-        // waarde ziet in plaats van de neutrale 100 die tot nu toe gold
-        // totdat de dosis-drempel werd gehaald.
-        val aigfBWakeOverlapLive = computeWakeOverlapFrac(
-            input.daystartTodayMs, now.millis, 4L * 60L * 60L * 1000L
-        )
-        val aigfBRawResult = if (aigfEnabled) {
-            FclActivitySensitivity.computeComponentB(
-                history = FclActivitySensitivity.loadHistoryB(context),
-                currentCal4h = input.activityCal4h,
-                wakeOverlapFrac = aigfBWakeOverlapLive,
-                minPct = getAigfMinPct(),
-                maxPct = getAigfMaxPct(),
-                nowMs = now.millis
-            )
-        } else {
-            FclActivitySensitivity.AigfResult(
-                active = false, aigf = 100.0, rawRatio = 1.0, baselineMedian = 0.0, sampleCount = 0,
-                reasonNl = "AIGF staat uit in Settings"
-            )
-        }
-        if (aigfBRawResult.active) {
-            val delta = (aigfBRawResult.aigf - lastSmoothedAigfBPct)
-                .coerceIn(-AIGF_B_MAX_STEP_PER_CYCLE_PCT, AIGF_B_MAX_STEP_PER_CYCLE_PCT)
-            lastSmoothedAigfBPct += delta
-        }
-        episodeAigfBPct = lastSmoothedAigfBPct
-        episodeAigfBResult = aigfBRawResult
-        episodeAigfBWakeOverlapFrac = aigfBWakeOverlapLive
-
-        if (aigfEnabled) {
-            if (aigfARawResult.active) {
-                status.append(
-                    "AIGF-A (vorige dag)=${"%.1f".format(aigfSmoothedAPct)} (ruw=${"%.1f".format(aigfARawResult.aigf)} " +
-                        "ratio=${"%.2f".format(aigfARawResult.rawRatio)} " +
-                        "baseline=${"%.0f".format(aigfARawResult.baselineMedian)}kcal/24u " +
-                        "n=${aigfARawResult.sampleCount} " +
-                        "historie=${"%.1f".format(aigfARawResult.daysOfHistory)}/${"%.0f".format(5.0)}d)\n"
-                )
-            } else {
-                status.append("AIGF-A AAN maar geen verse berekening: ${aigfARawResult.reasonNl} (huidig=${"%.1f".format(aigfSmoothedAPct)})\n")
-            }
-            if (aigfBRawResult.active) {
-                status.append(
-                    "AIGF-B (recente uren, live)=${"%.1f".format(episodeAigfBPct)} (ruw=${"%.1f".format(aigfBRawResult.aigf)} " +
-                        "ratio=${"%.2f".format(aigfBRawResult.rawRatio)} " +
-                        "baseline=${"%.0f".format(aigfBRawResult.baselineMedian)}kcal/4u " +
-                        "wakker-aandeel=${"%.0f".format(aigfBWakeOverlapLive * 100.0)}%)\n"
-                )
-            } else {
-                status.append("AIGF-B AAN maar geen verse berekening: ${aigfBRawResult.reasonNl} (huidig=${"%.1f".format(episodeAigfBPct)})\n")
-            }
-        }
-
-        logRow.guardIobLimited = false
-        logRow.guardPeakLimited = false
-        logRow.guardMaxSmbLimited = false
-        logRow.guardMinDeliverClipped = false
-        logRow.guardZoneLimited = false
-
-
-        // S/T/V/N percentages — actieve waarden uit prefs
-        logRow.sterktePct        = preferences.get(IntKey.fcl_vnext_sterkte)
-        logRow.timingPct         = preferences.get(IntKey.fcl_vnext_timing)
-        logRow.volhoudendheidPct = preferences.get(IntKey.fcl_vnext_volhoudendheid)
-        logRow.nachtFactorPct    = DFLearner.getNfLevel(context).toInt()  // nfLevel als proxy (legacy kolom, lage precisie — zie nf_level_geleerd/effectief hieronder)
-        logRow.doseDistributionStyle = config.doseDistributionStyle
-        logRow.nightResponseStyle    = "NF${config.nfLevel.toInt()}"  // nfLevel als label
-
-        // NF: geleerd vs effectief (incl. handmatige Nacht-Agressiviteit-
-        // offset) apart loggen, met volle precisie — i.t.t. nachtFactorPct
-        // hierboven (Int, en alleen de geleerde waarde). Pas toegevoegd
-        // 19/06/2026 bij het loskoppelen van schuif en geleerde waarde; dat
-        // onderscheid was tot nu toe nergens zichtbaar in de log.
-        logRow.nfLevelGeleerd    = DFLearner.getNfLevel(context)
-        logRow.nfLevelEffectief  = config.nfLevel
-        logRow.nachtAggressiviteit = DFLearner.getNachtAggressiviteit(context)
-
-        // De 6 sub-parameters die NF 's nachts daadwerkelijk afleidt
-        // (applyNightResponseStyle in FCLvNextConfig.kt) — overdag staan ze
-        // op hun ongemoeide basiswaarde (geen NF-effect), 's nachts tonen ze
-        // het NF-gemoduleerde resultaat. Tot nu toe alleen impliciet
-        // herleidbaar via de formule, nooit rechtstreeks gelogd.
-        logRow.nightStagnationDeltaMin        = config.stagnationDeltaMin
-        logRow.nightStagnationEnergyBoost     = config.stagnationEnergyBoost
-        logRow.nightPersistentAggressionMul   = config.persistentAggressionMul
-        logRow.nightCooldownMinutes           = config.smallCorrectionCooldownMinutes
-        logRow.nightCorrectionHoldDeltaMax    = config.correctionHoldDeltaMax
-        logRow.nightAbsorptionDoseFactor      = config.absorptionDoseFactor
-
-        logRow.bgZone = zoneEnum.name
-        logRow.iob = input.currentIOB
-        logRow.iobRatio = ctx.iobRatio   // lag-gecorrigeerd via effectiveIobRatio
-
-        // Log IOB-lag compensatie als die actief is (zichtbaar in decision_reason)
-        val pendingIobLog = input.pendingBolusU10min
-        if (pendingIobLog > 0.05) {
-            val rawIobRatio = if (input.maxIOB > 0.0) input.currentIOB / input.maxIOB else 0.0
-            status.append(
-                "IOB-lag: gerapporteerd=${"%.2f".format(input.currentIOB)}U " +
-                    "pending=${"%.2f".format(pendingIobLog)}U " +
-                    "effectief=${"%.2f".format(input.currentIOB + pendingIobLog)}U " +
-                    "(ratio ${"%.2f".format(rawIobRatio)}→${"%.2f".format(ctx.iobRatio)})\n"
-            )
-        }
-
-        logRow.slope = ctx.slope
-        logRow.accel = ctx.acceleration
-        logRow.recentSlope = ctx.recentSlope
-        logRow.recentDelta5m = ctx.recentDelta5m
-        logRow.consistency = ctx.consistency
-        logRow.curveFitR2 = ctx.curveFitR2
-        logRow.curveAcceleration = ctx.curveAcceleration
-
-        logRow.watchingFrontloadTriggered = false
-        logRow.watchingFrontloadTargetU = 0.0
-        logRow.watchingSlopeOk = false
-        logRow.watchingDeltaOk = false
-        logRow.watchingPeakRiseOk = false
-        logRow.watchingIobOk = false
-
-
-        status.append("S=${preferences.get(IntKey.fcl_vnext_sterkte)} T=${preferences.get(IntKey.fcl_vnext_timing)} V=${preferences.get(IntKey.fcl_vnext_volhoudendheid)} NF=${DFLearner.getNfLevel(context).toInt()}\n")
-        status.append("DIST=${config.doseDistributionStyle} NF=${config.nfLevel.toInt()}\n")
-
-
-        // ─────────────────────────────────────────────
-        // 3️⃣ Energie-model (positie + snelheid + versnelling)
-        // ─────────────────────────────────────────────
-        val energyResult = calculateEnergy(
-            ctx = ctx,
-            kDelta = config.kDelta,
-            kSlope = config.kSlope,
-            kAccel = config.kAccel,
-            config = config
-        )
-        var energy = energyResult.total
-
-        // ─────────────────────────────────────────────
-        // 🐌 SNELLE-AFREMMING DEMPING (27/07/2026)
-        // ─────────────────────────────────────────────
-        // AANLEIDING: maaltijd 27/07 18:44-20:33, cyclus 19:18. calculateEnergy()
-        // hierboven gebruikt ctx.slope — het gladde/tragere signaal — voor de
-        // "snelheid"-component. Bij 19:18 stond ctx.slope nog op 2,65 (nog
-        // hoog, door de voorgaande snelle stijging) terwijl ctx.recentSlope
-        // in DIEZELFDE cyclus al was ingestort naar 0,44: de stijging vlakte
-        // zichtbaar af, maar energy "wist" dat nog niet en bleef een
-        // substantiële dosis (0,55U geleverd) aansturen. downGate hieronder
-        // (updateDowntrendGate) vangt dit niet — die reageert pas op een
-        // NEGATIEVE recentSlope/recentΔ5m (een echte daling), niet op een
-        // sterke terugval vanaf een hogere recentSlope terwijl de trend zelf
-        // nog (net) positief is.
-        //
-        // Fix: een kleine, uitsluitend DEMPENDE (nooit versterkende) factor
-        // op energy zodra ctx.recentSlope ver onder ctx.slope is weggezakt.
-        // Geen meercyclus-bevestiging (zie kdoc bij FAST_LANE_CONFIRM_CYCLES
-        // hierboven) — de strengheid zit in de drie-voorwaardige AND in
-        // computeFastLaneDampening(). Alleen relevant bij een reeds
-        // duidelijke stijging/druk (ctx.slope hoog genoeg, ctx.deltaToTarget
-        // > 0.3) — anders is er niets om te overschatten.
-        // Hergebruikt rapidDecelConfirm/rapidDecelLocked (al gedeclareerd,
-        // al gereset op de 3 episode-grens-plekken, maar tot nu toe nooit
-        // daadwerkelijk bijgewerkt — kennelijk eerder als scaffolding
-        // aangelegd voor precies dit doel).
-        val fastLaneDampening = computeFastLaneDampening(ctx, rapidDecelConfirm)
-        rapidDecelConfirm = fastLaneDampening.confirmCount
-        rapidDecelLocked = fastLaneDampening.locked
-        if (fastLaneDampening.locked) {
-            energy *= fastLaneDampening.mul
-            status.append(fastLaneDampening.reason + "\n")
-        }
-
-        // ─────────────────────────────────────────────
-        // 🔒 ENERGY EXHAUSTION GATE (post-rise hard stop)
-        // ─────────────────────────────────────────────
-        val energyExhausted =
-            ctx.deltaToTarget >= 4.5 &&            // duidelijk boven target
-                ctx.acceleration in -0.05..0.05 &&             // versnelling vrijwel weg
-                ctx.slope >= 0.8 &&                     // slope hoog door historie
-                ctx.iobRatio >= 0.55 &&                 // al voldoende insulin aan boord
-                ctx.consistency >= config.minConsistency
-
-
-
-        if (energyExhausted) {
-            status.append("ENERGY EXHAUSTED (log-only)\n")
-            // energy blijft onaangetast
-        }
-
-        val stagnationBoost =
-            calculateStagnationBoost(ctx, config)
-
-        val energyTotal = energy + stagnationBoost
-
-        status.append(
-            "StagnationBoost=${"%.2f".format(stagnationBoost)}\n"
-        )
-
-
-        // ─────────────────────────────────────────────
-        // 4️⃣ Ruwe dosis uit energie
-        // ─────────────────────────────────────────────
-        val rawDose = energyToInsulin(
-            energy = energyTotal,
-            effectiveISF = input.effectiveISF,
-            config = config
-        )
-        status.append("RawDose=${"%.2f".format(rawDose)}U\n")
-
-        // ─────────────────────────────────────────────
-        // 5️⃣ Beslissingslaag (hard stop / force / soft allow)
-        // ─────────────────────────────────────────────
-        val decision = decide(ctx)
-
-        val decidedDose = when {
-            !decision.allowed -> 0.0
-            decision.force -> rawDose
-            else -> rawDose * decision.dampening
-        }
-
-        status.append(
-            "Decision=${decision.reason} → ${"%.2f".format(decidedDose)}U\n"
-        )
-
-        // ─────────────────────────────────────────────
-        // 6️⃣ IOB-remming (centraal, altijd toepassen)
-        // ─────────────────────────────────────────────
-        // ─────────────────────────────────────────────
-        // 6a️⃣ Peak prediction (voor IOB-remming)
-        // ─────────────────────────────────────────────
-
-
-        val mealSignal = detectMealSignal(ctx, config)
-        // Peak-estimator mag ook actief worden zonder mealSignal,
-        // maar niet bij lage betrouwbaarheid
-        if (ctx.consistency < config.minConsistency) {
-            peakEstimator.active = false
-        }
-        val peak = updatePeakEstimate(config, ctx, mealSignal, now)
-
-        // ── IOB-gecorrigeerde pred60 ──────────────────────────────────────
-        // Corrigeer de trend-only pred60 met het bekende IOB-effect.
-        // Bij een actieve maaltijd werkt carb-absorptie tégen de IOB-drop in,
-        // daarom schalen we de correctie af op basis van meal state:
-        //   CONFIRMED → 25% (carbs domineren, IOB-drop grotendeels geneutraliseerd)
-        //   UNCERTAIN → 50% (onzeker: halve correctie)
-        //   NONE      → 100% (geen carbs: volledige IOB-drop verwacht)
-        // Dit maakt pred60 realistischer voor rescue-detectie en statusweergave.
-        val iobCorrectionFrac = when (mealSignal.state) {
-            MealState.CONFIRMED -> 0.25
-            MealState.UNCERTAIN -> 0.50
-            MealState.NONE      -> 1.00
-        }
-        pred60 -= peak.futureDrop60 * iobCorrectionFrac
-        // Floor: pred60 mag niet onder bgNow zakken bij stijgende trend
-        if (ctx.recentDelta5m > 0.02 || ctx.recentSlope > 0.2) {
-            pred60 = maxOf(pred60, ctx.input.bgNow)
-        }
-
-        val predictedPeak = peak.predictedPeak
-        val peakCategory = classifyPeak(predictedPeak)
-
-        // ─────────────────────────────────────────────
-// 🍽️ MEAL EPISODE TRACKING (for CSV analysis)
-// ─────────────────────────────────────────────
-
-        val episodeTrigger =
-            mealSignal.state != MealState.NONE ||
-                peakEstimator.active
-
-// START nieuwe episode
-        if (episodeTrigger && activeMealEpisodeId == -1L) {
-
-            mealEpisodeCounter += 1
-            activeMealEpisodeId = mealEpisodeCounter
-            saveEpisodeCounter(mealEpisodeCounter)   // persistent — overleeft herstart
-            mealEpisodeStartTime = now
-            mealEpisodeStartBg = ctx.input.bgNow
-            episodeCommitCount = 0
-            episodeCommitWeightSum = 0.0
-            episodeBoostBudgetU = 0.0
-            // 16/08/2026: episodeAigfBPct/Result/WakeOverlapFrac NIET meer
-            // hier resetten — component B is nu continu, zie HERONTWERP-kdoc
-            // bij lastSmoothedAigfBPct.
-            episodeAigfBFrozen = false
-            episodePeakCommitU = 0.0
-            lastKnownLateDecayMul = 1.0
-            lastKnownCommitDoseFinalU = 0.0
-            episodeHypoDebtU = 0.0
-            postHypoBrakeActive = false
-            postHypoBrakeBg = 0.0
-            postHypoBrakeArmedAt = null
-            postHypoBrakeArmedByRecentLow = false
-            episodePeakRecentSlope = 0.0
-            rapidDecelLocked = false
-            rapidDecelConfirm = 0
-            vroegeStijgingBevestigdUsedThisEpisode = false
-            vroegeStijgingBevestigdSinds = null
-            vroegeStijgingFalseStreak = 0
-            episodeAnyRealDeliveryDone = false
-            episodeAnyRealDeliverySinceReentry = true
-            plateauSinceVroegeStijging = false
-            episodeCumulativeCommandedU = 0.0
-            episodeMaxDeltaTargetSoFar = 0.0
-            doseRatioElevatedSinceAt = null
-            // RONDE 33 (03/08/2026) — nieuwe-maaltijd trog-detectie hoort bij
-            // dezelfde episode-levenscyclus als de twee velden hierboven.
-            declineStreakMinutes = 0.0
-            declineStreakPeakBg = null
-            nieuweMaaltijdTrogBevestigd = false
-            lastNieuweMaaltijdResetAt = null
-
-            status.append("MEAL EPISODE START id=$activeMealEpisodeId\n")
-
-            // Activity-logger callback (fire-and-forget, mag nooit dosering blokkeren)
-            try {
-                onEpisodeStarted?.invoke(
-                    activeMealEpisodeId,
-                    ctx.input.bgNow,
-                    input.targetBG,
-                    ctx.iobRatio,
-                    input.currentIOB,
-                    input.isNight,
-                    input.externalBolusU
-                )
-            } catch (_: Exception) { /* stil falen */ }
-        }
-
-// EINDE episode
-        if (!episodeTrigger && activeMealEpisodeId != -1L) {
-
-            status.append("MEAL EPISODE END id=$activeMealEpisodeId\n")
-
-            activeMealEpisodeId = -1
-            mealEpisodeStartTime = null
-            mealEpisodeStartBg = null
-            // Aggressie-geheugen (zie kdoc bij MEAL_AGGRESSION_GRACE_MINUTES)
-            // hoort niet te overleven na een ECHT einde van de episode --
-            // in de praktijk is dit meestal toch al verlopen (de grace-window
-            // is korter dan de meeste episode-einde-gaten), maar expliciet
-            // opruimen hier maakt het makkelijker te auditen.
-            lastHighMealAggressionA = 0.0
-            lastHighMealAggressionAt = null
-            episodeCommitCount = 0
-            episodeCommitWeightSum = 0.0
-            episodeBoostBudgetU = 0.0
-            // 16/08/2026: episodeAigfBPct/Result/WakeOverlapFrac NIET meer
-            // hier resetten — component B is nu continu, zie HERONTWERP-kdoc
-            // bij lastSmoothedAigfBPct.
-            episodeAigfBFrozen = false
-            episodePeakCommitU = 0.0
-            lastKnownLateDecayMul = 1.0
-            lastKnownCommitDoseFinalU = 0.0
-            episodeHypoDebtU = 0.0
-            postHypoBrakeActive = false
-            postHypoBrakeBg = 0.0
-            postHypoBrakeArmedAt = null
-            postHypoBrakeArmedByRecentLow = false
-            episodePeakRecentSlope = 0.0
-            rapidDecelLocked = false
-            rapidDecelConfirm = 0
-            vroegeStijgingBevestigdUsedThisEpisode = false
-            vroegeStijgingBevestigdSinds = null
-            vroegeStijgingFalseStreak = 0
-            episodeAnyRealDeliveryDone = false
-            episodeAnyRealDeliverySinceReentry = true
-            plateauSinceVroegeStijging = false
-            episodeCumulativeCommandedU = 0.0
-            episodeMaxDeltaTargetSoFar = 0.0
-            doseRatioElevatedSinceAt = null
-            // RONDE 33 (03/08/2026) — nieuwe-maaltijd trog-detectie hoort bij
-            // dezelfde episode-levenscyclus als de twee velden hierboven.
-            declineStreakMinutes = 0.0
-            declineStreakPeakBg = null
-            nieuweMaaltijdTrogBevestigd = false
-            lastNieuweMaaltijdResetAt = null
-        }
-
-        // v142: afbouw resetten na 15 min zonder maaltijd en met weinig IOB, ook als de
-        // episode zelf nog open staat (bijvoorbeeld door peakEstimator.active). Zie kdoc bij noMealSince.
-        if (mealSignal.state == MealState.NONE) {
-            if (noMealSince == null) noMealSince = now
-        } else {
-            noMealSince = null
-        }
-        val noMealMinutes = noMealSince?.let { minutesSince(it, now) } ?: 0
-        if (noMealMinutes >= AFBOUW_RESET_NONE_MIN &&
-            ctx.input.currentIOB < AFBOUW_RESET_MAX_IOB_U &&
-            (episodeCommitCount > 0 || lastKnownLateDecayMul < 0.999 || episodeBoostBudgetU > 0.0 || episodePeakCommitU > 0.0)
-        ) {
-            status.append(
-                "AFBOUW RESET: ${noMealMinutes} min geen maaltijd, IOB ${"%.2f".format(ctx.input.currentIOB)} U " +
-                    "(teller=$episodeCommitCount, late_decay=${"%.2f".format(lastKnownLateDecayMul)})\n"
-            )
-            episodeCommitCount = 0
-            episodeCommitWeightSum = 0.0
-            episodeBoostBudgetU = 0.0
-            episodePeakCommitU = 0.0
-            lastKnownLateDecayMul = 1.0
-            lastKnownCommitDoseFinalU = 0.0
-        }
-
-        // ── Maaltijdtype update (elke cyclus tijdens episode) ─────────────
-        if (activeMealEpisodeId != -1L && mealEpisodeStartTime != null) {
-            val minSinceStart = org.joda.time.Minutes.minutesBetween(mealEpisodeStartTime, now).minutes
-        }
-
-        // ─────────────────────────────────────────────
-        // 🧯 DOWN-TREND GATE (short-term trend lockout)
-        // ─────────────────────────────────────────────
-        val downGate = updateDowntrendGate(ctx, mealSignal, peak, config)
-        status.append(downGate.reason + "\n")
-
-        val trend = classifyTrendState(ctx, config, sustainedHighSlopeMinutes, peak.predictedPeak)
-        // ↑ sustainedHighSlopeMinutes hier is nog de waarde van een cyclus terug
-        // (de update verderop in deze cyclus, bij SUSTAINED RISE TRACKING, is nog
-        // niet gebeurd) — zelfde, al gangbare patroon als prevRecentSlopeForBrake.
-        status.append(trend.reason + "\n")
-
-        // ─────────────────────────────────────────────
-        // 🔴 LONG-SLOPE SAFETY BLOCK (anti-hypo)
-        // Blokkeer dosing bij sterke structurele daling,
-        // ook als short-term ruis het maskeert.
-        //
-        // KERING-DETECTIE: het blok wordt opgeheven als BG aantoonbaar keert.
-        // Vereist TWEE opeenvolgende stijgende metingen (niet één — sensorspike
-        // geeft maar één verhoogde meting, een echte kering geeft twee of meer).
-        // ─────────────────────────────────────────────
-
-        val watchingOrConfirmed =
-            (peak.state == PeakPredictionState.WATCHING || peak.state == PeakPredictionState.CONFIRMED)
-
-        val allowDespiteLongSlope =
-            zoneEnum == BgZone.EXTREME && watchingOrConfirmed && ctx.recentSlope > 0.0
-
-        // Kering-detectie: minimaal 2 opeenvolgende stijgende BG-metingen
-        // vereist om het blok op te heffen. Dit filtert sensorspikes eruit
-        // (één afwijkende meting) maar herkent een echte BG-kering tijdig.
-        val bgHistory = ctx.input.bgHistory
-        val bgRisingCount = if (bgHistory.size >= 3) {
-            // Tel hoeveel van de laatste metingen aaneengesloten stijgend zijn
-            var count = 0
-            for (i in bgHistory.indices.reversed().drop(1)) {
-                if (i + 1 < bgHistory.size && bgHistory[i].second > bgHistory[i + 1].second) {
-                    count++
-                } else break
-            }
-            count
-        } else 0
-        val confirmedReversal = bgRisingCount >= 2
-
-        val hardNoDelivery =
-            downGate.pauseThisCycle ||
-                (
-                    !allowDespiteLongSlope &&
-                        !confirmedReversal &&          // blok opgeheven bij bevestigde kering
-                        ctx.slope <= -1.0 &&
-                        ctx.recentSlope <= 0.0 &&
-                        ctx.recentDelta5m <= 0.0 &&
-                        ctx.deltaToTarget <= 3.0 &&
-                        ctx.consistency >= 0.55
-                    )
-
-        // 9/11/2026: these two stops (SHORT-TERM DIP and LONG-SLOPE BLOCK) were a hard 0 for the whole cycle.
-        // Backtest: in 256 cycles of one week, 114 had a BG of 7.5 or higher, and with an IOB ratio below 0.30 the BG
-        // stayed at 7.3 to 8.6 for the next hour and never went below 5.7. Now a part of the dose passes when the BG
-        // is well above target, the fall is mild and the IOB is low (DowntrendPass, the same weight as the
-        // down-trend gate). The cycle goes on and the dose is multiplied by this weight near the end of the cycle.
-        // At a weight of 0.02 or lower it is still the old stop.
-        // The strength of the experiment "Doorlaat bij lichte daling" (0 = off = the old hard stop, the default).
-        val downtrendPassStrength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.DOWNTREND_PASS)
-        val softHoldPass =
-            if (hardNoDelivery) {
-                DowntrendPass.weight(ctx.deltaToTarget, ctx.recentSlope, ctx.iobRatio, downtrendPassStrength)
-            } else 1.0
-
-        if (hardNoDelivery && softHoldPass <= 0.02) {
-
-            val reason =
-                if (downGate.pauseThisCycle && !isMacroRising(ctx, peak, config)) {
-                    "SHORT-TERM DIP: recentSlope=${"%.2f".format(ctx.recentSlope)} " +
-                        "recentΔ5m=${"%.2f".format(ctx.recentDelta5m)}"
-                } else {
-                    "LONG-SLOPE BLOCK: slope=${"%.2f".format(ctx.slope)} " +
-                        "delta=${"%.2f".format(ctx.deltaToTarget)} rising=${bgRisingCount}"
-                }
-
-            status.append("$reason → handoff to AAPS\n")
-            // 11/11/2026: log only. No dose was worked out in this cycle, so the stop itself is the top layer.
-            doseCutTrace.markHardStop(
-                if (reason.startsWith("SHORT-TERM DIP")) "HARD_STOP_SHORT_TERM_DIP" else "HARD_STOP_LONG_SLOPE"
-            )
-            DoseCutLog.record(context, now.millis, doseCutTrace)
-
-            // ⬇️ LOGROW VULLEN
-            logRow.decisionReason = reason
-            logRow.finalDose = 0.0
-            logRow.commandedDose = 0.0
-            logRow.deliveredTotal = 0.0
-            logRow.bolus = 0.0
-            logRow.basalRate = 0.0
-            logRow.shouldDeliver = false
-
-            // ⬇️ LOGGEN
-
-            cycleLogRepository.insert(logRow.toEntity())
-            // ⬇️ ÉÉN return
-
-            return FCLvNextAdvice(
-                bolusAmount = 0.0,
-                basalRate = 0.0,
-                shouldDeliver = false,
-                effectiveISF = input.effectiveISF,
-                targetAdjustment = 0.0,
-
-                predictedPeak = predictedPeak,
-                peakBand = peak.peakBand,
-                peakState = peak.state.name,
-                secondDerivative = ctx.acceleration,
-
-                statusText = status.toString()
-            )
-        }
-
-
-// downGate.locked: NIET returnen, maar later dose=0 afdwingen (zie last line)
-
-
-
-        status.append(
-            "PeakEstimate=${peak.state} " +
-                "pred=${"%.2f".format(peak.predictedPeak)} " +
-                "cat=$peakCategory " +
-                "band=${peak.peakBand} " +
-                "maxSlope=${"%.2f".format(peak.maxSlope)} " +
-                "mom=${"%.2f".format(peak.momentum)}\n"
-        )
-
-        // ✅ Pre-peak commit window: helpt IOB eerder opbouwen vóór de top
-        // Sta vroege commits toe bij duidelijke herstel-signalen, ook zonder active episode
-        val prePeakCommitWindow =
-            (peak.state == PeakPredictionState.WATCHING ||
-                (peak.state == PeakPredictionState.IDLE &&
-                    ctx.recentSlope >= 1.5 &&
-                    ctx.deltaToTarget >= 1.5)) &&
-                peak.predictedPeak >= 9.5 &&  // ← Lager, 13.0 is te conservatief
-                ctx.consistency >= 0.50 &&      // ← Iets lager
-                ctx.iobRatio <= 0.60 &&          // ← Hoger, 0.50 is te strikt bij herstel
-                ctx.acceleration >= -0.05         // ← Iets negatief toestaan bij herstel
-
-        status.append("PrePeakCommitWindow=${if (prePeakCommitWindow) "YES" else "NO"}\n")
-
-        // v120 -- VLOEIENDE OVERGANG I.P.V. CATEGORIE-STAFFEL (17/09/2026, de
-        // gebruiker) -- was een trapfunctie op basis van peakCategory (NONE/MILD/
-        // MEAL/HIGH/EXTREME), met een instant sprong bij elke categorie-grens
-        // (9,8/11,8/14,5/17,5 mmol), ongeacht hoe dicht bij de grens de
-        // voorspelde piek zat. peakCategory zelf blijft bestaan (elders nog
-        // gebruikt voor andere, categorische beslissingen) -- alleen deze
-        // boost-waarde wordt nu direct continu op predictedPeak berekend.
-        // De ankers zijn een categorie verschoven: de oude waarde van een
-        // categorie wordt nu pas bereikt op de grens van de VOLGENDE categorie
-        // (bv. de oude MILD-waarde 1,10 wordt nu pas bij 11,8 bereikt, niet meer
-        // al bij 9,8) -- daardoor ligt de nieuwe functie op geen enkel punt
-        // hoger dan de oude (geverifieerd door terugrekenen op 3 weken data/2
-        // gebruikers: max verschil 0,00, min -0,15 -- dus uitsluitend
-        // voorzichtiger tijdens de overgang, nooit agressiever).
-        val peakIobBoost = interpLinear(
-            predictedPeak,
-            doubleArrayOf(8.8, 9.8, 11.8, 14.5, 17.5, 18.5),
-            doubleArrayOf(1.00, 1.00, 1.10, 1.25, 1.40, 1.55)
-        )
-
-        val boostedIobRatio =
-            (ctx.iobRatio / peakIobBoost).coerceAtLeast(0.0)
-
-        // 17/07/2026: lineair gemengd i.p.v. harde dag/nacht-knip —
-        // zie kdoc bij FCLvNextInput.nightTransitionFraction.
-        val iobPower = config.iobPowerDay + input.nightTransitionFraction * (config.iobPowerNight - config.iobPowerDay)
-        // 15/11/2026, experiment IOB_RELAX: only looser, weight 0 (default) gives the old factor. See IobRelax.
-        val iobFactor = iobRelaxFactor(
-            ctx, peakIobBoost, config, iobPower,
-            iobDampingFactor(
-                iobRatio = boostedIobRatio,
-                config = config,
-                power = iobPower
-            )
-        )
-
-        val commitIobFactorRaw = iobDampingFactor(
-            iobRatio = ctx.iobRatio,
-            config = config,
-            power = config.commitIobPower   // NIEUW, milder
-        )
-
-        // ── IOB-rem versoepeling bij langdurig hoge BG -- zie kdoc bij
-        // SUSTAINED_HIGH_RELIEF_START_MIN hierboven.
-        val isSustainedHighDespiteIob =
-            (zoneEnum == BgZone.HIGH || zoneEnum == BgZone.EXTREME) &&
-                ctx.deltaToTarget >= SUSTAINED_HIGH_MIN_DELTA_TO_TARGET &&
-                ctx.iobRatio >= SUSTAINED_HIGH_MIN_IOB_RATIO &&
-                ctx.recentDelta5m > -0.05   // niet gebruiken terwijl bg al duidelijk daalt
-
-        if (isSustainedHighDespiteIob) {
-            if (sustainedHighDespiteIobSinceAt == null) sustainedHighDespiteIobSinceAt = now
-        } else {
-            sustainedHighDespiteIobSinceAt = null
-        }
-        val sustainedHighMinutes = minutesSince(sustainedHighDespiteIobSinceAt, now)
-            .let { if (it == Int.MAX_VALUE) 0.0 else it.toDouble() }
-
-        val sustainedHighReliefFrac = SUSTAINED_HIGH_RELIEF_MAX_FRAC * smooth01(
-            (sustainedHighMinutes - SUSTAINED_HIGH_RELIEF_START_MIN) /
-                (SUSTAINED_HIGH_RELIEF_FULL_MIN - SUSTAINED_HIGH_RELIEF_START_MIN)
-        )
-        val commitIobFactor =
-            (commitIobFactorRaw + (1.0 - commitIobFactorRaw) * sustainedHighReliefFrac)
-                .coerceIn(config.iobMinFactor, 1.0)
-
-        if (sustainedHighReliefFrac > 0.0) {
-            status.append(
-                "IOB-REM VERSOEPELD: sustainedHighMin=${"%.0f".format(sustainedHighMinutes)} " +
-                    "relief=${"%.2f".format(sustainedHighReliefFrac)} " +
-                    "commitIobFactor ${"%.2f".format(commitIobFactorRaw)} -> ${"%.2f".format(commitIobFactor)}\n"
-            )
-        }
-
-        logRow.commitIobFactor = commitIobFactor
-
-
-        // v140/v141: rem op de laatste echte 5-minuten-stap t.o.v. de grootste stap in deze stijging.
-        // v141: geldt nu ook voor finalDose (basis-energiepad), niet alleen voor de commit-dosis
-        // (9/10 19:28: 0,85 U op de top via dit pad).
-        // 16/11/2026, experiment COVER_DECAY: the brake fades out while the BG still needs insulin. See CoverDecay.stepBrakeRelease.
-        val stepDecelBrake = coverStepBrake(ctx, run {
-            val pts = ctx.input.bgHistory.sortedBy { it.first.millis }.takeLast(STEP_DECEL_WINDOW_READINGS)
-            if (pts.size < 3) return@run 1.0
-            val steps = pts.zipWithNext().mapNotNull { (a, b) ->
-                val dtMin = (b.first.millis - a.first.millis) / 60000.0
-                if (dtMin < 2.0 || dtMin > 8.0) null else (b.second - a.second) * 5.0 / dtMin
-            }
-            if (steps.size < 2) return@run 1.0
-            val lastStep = steps.last()
-            val maxStep = steps.max()
-            if (maxStep < STEP_DECEL_MIN_MAX_STEP) return@run 1.0
-            val ratio = (lastStep / maxStep).coerceAtLeast(0.0)
-            val frac = smooth01((STEP_DECEL_RATIO_HIGH - ratio) / (STEP_DECEL_RATIO_HIGH - STEP_DECEL_RATIO_LOW))
-            val brake = 1.0 - STEP_DECEL_MAX_CUT * frac
-            if (brake < 0.99) {
-                status.append(
-                    "STAP-AFBOUW: ×${"%.2f".format(brake)} (laatste stap ${"%.2f".format(lastStep)} = " +
-                        "${"%.0f".format(ratio * 100)}% van max ${"%.2f".format(maxStep)} mmol/5min)\n"
-                )
-            }
-            brake
-        })
-
-        doseCutTrace.mark("START", decidedDose)
-        // 8/12/2026, experiment BIG_RISE_RELAX: gives back a part of the cut of the two brakes on a big rise. See BigRiseRelax.
-        val bigRiseBrake = bigRiseRelaxedBrake(ctx, iobFactor * stepDecelBrake, now.millis, status)
-        var finalDose =
-            (decidedDose * bigRiseBrake * config.doseStrengthMul)
-                .coerceAtLeast(0.0)
-        doseCutTrace.mark("IOB_STEP_BRAKE", finalDose)
-        // 15/11/2026, log only: what the IOB brake would be with the relative IOB cover (see IobRelativeLog).
-        logIobRelative(
-            context, ctx.iobRatio, ctx.input.currentIOB, ctx.deltaToTarget, ctx.slope, ctx.recentSlope,
-            peakIobBoost, config, iobPower, stepDecelBrake, iobRelaxWeightThisCycle, iobFactorOriginalThisCycle,
-            stepBrakeOriginalThisCycle
-        )
-
-        if (mealSignal.state == MealState.NONE && ctx.acceleration > 0.2 && ctx.iobRatio >= 0.75) {
-            status.append("RISING IOB CAP → finalDose limited\n")
-            finalDose = minOf(finalDose, 0.6 * config.maxSMB)
-            doseCutTrace.mark("RISING_IOB_CAP", finalDose)
-        }
-
-
-        // 6/12/2026 (de gebruiker): wie een positieve override start, eet. Dan vallen de lage-BG blokkades glijdend weg
-        // zodra de BG weer omhoog komt, zie OverrideGateRelax. Zonder positieve override is het gewicht 0.
-        val gateOverrideStatus = FclTempOverrideSettings.status(context, now.millis)
-        val overrideGateWeight = OverrideGateRelax.weight(
-            positiveOverride = gateOverrideStatus.active &&
-                (gateOverrideStatus.targetPct > 100 || FclTempOverrideSettings.isActiveExtraPositive(context)),
-            bgNow = ctx.input.bgNow,
-            recentDelta5m = ctx.recentDelta5m
-        )
-
-        var accessLevel = computeDoseAccessLevel(ctx, zoneEnum)
-        val mealAccessOverride =
-            mealSignal.state != MealState.NONE || prePeakCommitWindow
-        if (mealAccessOverride && accessLevel == DoseAccessLevel.BLOCKED && zoneEnum != BgZone.LOW) {
-            status.append("ACCESS OVERRIDE: meal-like in-range → MICRO_ONLY\n")
-            accessLevel = DoseAccessLevel.MICRO_ONLY
-        }
-
-        // v140 (09/10/2026): geen micro-dosis onder target kort na een lage waarde.
-        // 9/10 08:33 en 08:58: korte sensor-schommeling (4,5 -> 4,9 -> 5,3 -> 4,9) leek
-        // op het begin van een stijging en gaf 2x 0,15 U terwijl BG net laag was.
-        if (accessLevel == DoseAccessLevel.MICRO_ONLY &&
-            mealSignal.state != MealState.CONFIRMED &&
-            ctx.deltaToTarget < 0.0 &&
-            ctx.input.bgHistory.sortedBy { it.first.millis }.takeLast(MICRO_RECENT_LOW_READINGS)
-                .any { it.second <= MICRO_RECENT_LOW_MMOL }
-        ) {
-            status.append("MICRO GEBLOKKEERD: onder target en BG was de laatste 30 min <= ${MICRO_RECENT_LOW_MMOL}\n")
-            accessLevel = DoseAccessLevel.BLOCKED
-        }
-
-        // 6/12/2026: positieve override. De dosis-cap groeit glijdend mee met het gewicht (zie hieronder). Het niveau zelf
-        // is een categorie: de commit-route eist NORMAL. Vanaf NORMAL_ACCESS_FROM telt het als NORMAL.
-        if (overrideGateWeight >= OverrideGateRelax.NORMAL_ACCESS_FROM && accessLevel != DoseAccessLevel.NORMAL) {
-            status.append("ACCESS OVERRIDE: positieve override, BG komt omhoog ($accessLevel → NORMAL, gewicht ${"%.2f".format(overrideGateWeight)})\n")
-            accessLevel = DoseAccessLevel.NORMAL
-        }
-
-        status.append("DoseAccess=$accessLevel\n")
-
-
-// Universele caps als fractie van maxSMB
-        val microCap = OverrideGateRelax.accessCap(
-            maxOf(0.05, config.microCapFracOfMaxSmb * config.maxSMB), config.maxSMB, overrideGateWeight
-        )
-        val smallCap = OverrideGateRelax.accessCap(
-            maxOf(0.10, config.smallCapFracOfMaxSmb * config.maxSMB), config.maxSMB, overrideGateWeight
-        )
-        val blockedCap = OverrideGateRelax.accessCap(0.0, config.maxSMB, overrideGateWeight)
-
-        val accessCap = when (accessLevel) {
-            DoseAccessLevel.BLOCKED -> blockedCap
-            DoseAccessLevel.MICRO_ONLY -> microCap
-            DoseAccessLevel.SMALL -> smallCap
-            DoseAccessLevel.NORMAL -> Double.POSITIVE_INFINITY
-
-
-        }
-
-        when (accessLevel) {
-
-            DoseAccessLevel.BLOCKED -> {
-                if (blockedCap <= 0.0) {
-                    status.append("ACCESS BLOCKED → finalDose=0\n")
-                    finalDose = 0.0
-                    logRow.guardZoneLimited = true
-                } else if (finalDose > blockedCap) {
-                    status.append("ACCESS BLOCKED, positieve override: cap ${"%.2f".format(blockedCap)}\n")
-                    finalDose = blockedCap
-                    logRow.guardZoneLimited = true
-                }
-            }
-
-            DoseAccessLevel.MICRO_ONLY -> {
-                if (finalDose > microCap) {
-                    status.append("ACCESS MICRO cap ${"%.2f".format(microCap)}\n")
-                    finalDose = microCap
-                    logRow.guardZoneLimited = true
-                }
-            }
-
-            DoseAccessLevel.SMALL -> {
-                if (finalDose > smallCap) {
-                    status.append("ACCESS SMALL cap ${"%.2f".format(smallCap)}\n")
-                    finalDose = smallCap
-                    logRow.guardZoneLimited = true
-                }
-            }
-
-            DoseAccessLevel.NORMAL -> {
-                // geen beperking
-            }
-        }
-        doseCutTrace.mark("ACCESS_LEVEL", finalDose)
-
-
-// ─────────────────────────────────────────────
-// 📈 SUSTAINED RISE TRACKING
-// Bijhouden hoe lang slope al boven de drempel is.
-// Wordt doorgegeven aan computeEarlyDoseDecision als sustainScore-input.
-// ─────────────────────────────────────────────
-
-        val sustainSlopeMin = config.sustainedRiseSlopeMin  // drempel (bijv. 0.35)
-        val minutesSinceSustainUpdate = minutesSince(sustainedLastUpdateAt, now)
-            .coerceIn(0, 15).toDouble()  // max 15 min per stap (beschermt tegen lange pauzes)
-
-        if (ctx.slope >= sustainSlopeMin && ctx.slope > 0.0) {
-            // Slope boven drempel: tel op hoeveel tijd is verstreken
-            sustainedHighSlopeMinutes += minutesSinceSustainUpdate
-            // 15/08/2026 — zie kdoc bij VROEGE_STIJGING_ACCEL_DECLINE_FRACTION.
-            // Dezelfde levenscyclus als sustainedHighSlopeMinutes hierboven.
-            recentAccelPeakInRise = maxOf(recentAccelPeakInRise, ctx.acceleration)
-            recentSlopePeakInRise = maxOf(recentSlopePeakInRise, ctx.recentSlope)
-        } else {
-            // Slope gedaald onder drempel: reset teller
-            sustainedHighSlopeMinutes = 0.0
-            recentAccelPeakInRise = 0.0
-            recentSlopePeakInRise = 0.0
-        }
-        sustainedLastUpdateAt = now
-
-        // Veiligheidsreset: als IOB al hoog is, is de stijging vermoedelijk
-        // al gecompenseerd → sustained trigger niet meer zinvol
-        if (ctx.iobRatio >= 0.40) {
-            sustainedHighSlopeMinutes = 0.0
-            recentAccelPeakInRise = 0.0
-            recentSlopePeakInRise = 0.0
-        }
-
-// ─────────────────────────────────────────────
-// 🍽️➡️🍽️ NIEUWE-MAALTIJD TROG-DETECTIE (RONDE 33, 03/08/2026)
-// Zie de uitgebreide kdoc bij declineStreakMinutes hierboven voor de
-// volledige aanleiding en kalibratie. Houdt bij hoelang BG al aaneengesloten
-// daalt sinds de laatste "nieuwe maaltijd"-reset — dit is de trog-helft van
-// de twee-fasen-check (trog ÉN daarna een aantoonbaar steile nieuwe
-// stijging) die verderop, vlak vóór "val commitNr = episodeCommitCount + 1",
-// een volle reset mag afdwingen ook als de officiële episode-grens niet is
-// gehaald.
-        val minutesSinceDeclineUpdate = minutesSince(declineStreakLastUpdateAt, now)
-            .coerceIn(0, 15).toDouble()
-        val decliningNow =
-            ctx.recentSlope <= NIEUWE_MAALTIJD_DECLINE_SLOPE_MAX ||
-                ctx.recentDelta5m <= NIEUWE_MAALTIJD_DECLINE_DELTA5M_MAX
-        if (decliningNow) {
-            declineStreakPeakBg = maxOf(declineStreakPeakBg ?: ctx.input.bgNow, ctx.input.bgNow)
-            declineStreakMinutes += minutesSinceDeclineUpdate
-            if (declineStreakMinutes >= NIEUWE_MAALTIJD_DECLINE_MIN_MINUTES &&
-                (declineStreakPeakBg ?: 0.0) - ctx.input.bgNow >= NIEUWE_MAALTIJD_DECLINE_MIN_DROP
-            ) {
-                if (!nieuweMaaltijdTrogBevestigd) {
-                    status.append(
-                        "NIEUWE-MAALTIJD TROG BEVESTIGD: ${declineStreakMinutes.toInt()}m dalend, " +
-                            "${"%.2f".format((declineStreakPeakBg ?: 0.0) - ctx.input.bgNow)} mmol vanaf lokaal hoogtepunt\n"
-                    )
-                }
-                nieuweMaaltijdTrogBevestigd = true
-            }
-        } else if (ctx.recentSlope > 0.3) {
-            // Duidelijk weer stijgend: streak-tellers resetten (ruis-tolerantie —
-            // een enkel vlak/licht-stijgend punt breekt de streak NIET, dat zou
-            // een normale, wat grillige daling te snel laten resetten).
-            declineStreakMinutes = 0.0
-            declineStreakPeakBg = null
-        }
-        declineStreakLastUpdateAt = now
-
-// ─────────────────────────────────────────────
-// 📉 ACCELERATIE-TREND (decelereert de stijging, of houdt ze aan?)
-// Zie kdoc bij accelAtUncertainEntry/updateAccelDeclineSinceUncertain hierboven.
-// ─────────────────────────────────────────────
-
-        val accelDeclineSinceUncertain = updateAccelDeclineSinceUncertain(mealSignal.state, ctx.acceleration)
-        logRow.accelDeclineSinceUncertain = accelDeclineSinceUncertain
-
-        logRow.sustainedHighSlopeMinutes = sustainedHighSlopeMinutes
-
-// ─────────────────────────────────────────────
-// 🚀 EARLY DOSE CONTROLLER (move earlier in pipeline)
-// ─────────────────────────────────────────────
-
-        // Bereken alvast de no-insulin projectie voor de hypo-debt compensatie.
-        // De volledige hypoProtection check volgt later — dit is alleen de
-        // projectie zónder insuline, puur voor de veiligheidscheck in earlyBoost.
-        val hypoNoInsulinProjection = hypoProtection(
-            ctx = ctx,
-            plannedDoseU = 0.0,   // geen geplande dosis → pure trend-projectie
-            effectiveISF = input.effectiveISF,
-            config = config,
-            mealSignal = mealSignal,
-            overrideRelax = overrideGateWeight
-        ).projectedMinNoInsulin
-        // Elke cyclus loggen (los van de EXPLOSIVE_RISE-boost hieronder, die
-        // dit hergebruikt als veiligheidspoort) — puur diagnostisch, zie
-        // kdoc bij explosiveRiseFracThisCycle hierboven.
-        projectedMinNoInsulinThisCycle = hypoNoInsulinProjection
-
-        val early = computeEarlyDoseDecision(
-            ctx = ctx,
-            mealSignal = mealSignal,
-            peak = peak,
-            trend = trend,
-            bgZone = zoneEnum,
-            now = now,
-            config = config,
-            sustainedHighSlopeMinutes = sustainedHighSlopeMinutes,
-            accelDeclineSinceUncertain = accelDeclineSinceUncertain,
-            hypoProjectedMinNoInsulin = hypoNoInsulinProjection,
-            episodeHypoDebtU = episodeHypoDebtU,
-            sustainT1Strength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.T1_BOOST)
-        )
-        // EarlyBoostCap (2/11/2026): store the cycles in which the cap or the cover fade acted, for the CSV.
-        if (early.boostActive && (early.targetU < early.uncappedTargetU - 0.005 || early.coverWeight > 0.05)) {
-            EarlyBoostCap.addEvent(context, EarlyBoostCap.Event(now.millis, early.uncappedTargetU, early.capU, early.coverWeight))
-        }
-        // 15/11/2026, log only: the share of the T1 bonus in the early dose (see EarlyExperimentLog).
-        if (early.t1BonusU > 0.005) {
-            EarlyExperimentLog.addEvent(context, EarlyExperimentLog.Event(now.millis, early.t1BonusU, 0))
-        }
-        // Schrijf resterende schuld terug — de functie mag klasselid niet muteren
-        episodeHypoDebtU = early.remainingDebtU
-        status.append(early.reason + "\n")
-
-        // Forceer early stage bij zeer snelle stijging
-        if (ctx.recentSlope >= 8.0 && earlyDose.stage == 0) {
-            earlyDose.stage = 1  // Forceer naar stage1
-            status.append("EARLY FORCED to stage1 (recentSlope=${"%.1f".format(ctx.recentSlope)})\n")
-        }
-
-// candidate stage (zodat micro-hold early niet per ongeluk blokkeert)
-        val earlyStageCandidate = maxOf(earlyDose.stage, early.stageToFire)
-
-// ── Micro-correction hold: niet drip-feeden als BG al daalt/vlak is ──
-        if (shouldBlockMicroCorrections(
-                ctx,
-                mealSignal,
-                peakCategory,
-                earlyStageCandidate,
-                peak,
-                config
-            )
-        ) {
-            status.append(
-                "HoldCorrections: slope=${"%.2f".format(ctx.slope)} accel=${"%.2f".format(ctx.acceleration)} " +
-                    "delta=${"%.2f".format(ctx.deltaToTarget)} → finalDose=0\n"
-            )
-            finalDose = 0.0
-            doseCutTrace.mark("HOLD_CORRECTIONS", finalDose)
-        }
-
-
-        val episodeMinutesForPostPeak =
-            mealEpisodeStartTime?.let {
-                org.joda.time.Minutes.minutesBetween(it, now).minutes
-            } ?: 999
-
-        // ── SensorBlip: BG-history bijhouden en streak tellen ────────────
-        // Ringebuffer: bewaar laatste 3 ruwe BG-waarden
-        if (recentBgHistory.size >= 3) recentBgHistory.removeFirst()
-        recentBgHistory.addLast(ctx.input.bgNow)
-
-        // Zie kdoc bij recentCurveFitR2History (declaratie hierboven).
-        // recentCurveFitR2HistorySkipNext (08/09/2026, de gebruiker): de
-        // allereerste meting ná een clear() telt bewust niet mee — die is per
-        // definitie nog gebaseerd op te weinig punten om iets over sensor-ruis
-        // te zeggen, en zou anders de vroege-stijging-reset onnodig 1-2 cycli
-        // vertragen. Zie kdoc bij de declaratie hierboven.
-        if (recentCurveFitR2HistorySkipNext) {
-            recentCurveFitR2HistorySkipNext = false
-        } else {
-            if (recentCurveFitR2History.size >= 5) recentCurveFitR2History.removeFirst()
-            recentCurveFitR2History.addLast(ctx.curveFitR2)
-        }
-        val recentCurveFitR2Min = recentCurveFitR2History.minOrNull() ?: ctx.curveFitR2
-
-        // bgRising3Cycles: alle 3 recentste delta's positief (elke meting hoger dan vorige)
-        // Fallback: als de deque nog niet vol is (bijv. na sensor-gap of episode-reset),
-        // gebruik dan recentSlope als proxy — een zeer snelle stijging is nooit een blip.
-        val bgRising3Cycles = when {
-            recentBgHistory.size >= 3 ->
-                recentBgHistory[1] > recentBgHistory[0] &&
-                    recentBgHistory[2] > recentBgHistory[1]
-            recentBgHistory.size == 2 ->
-                // Deque net opgebouwd na gap: twee stijgende metingen én snelle stijging
-                recentBgHistory[1] > recentBgHistory[0] && ctx.recentSlope >= 3.0
-            else ->
-                // Slechts één meting: vertrouw op recentSlope (>= 5 = zeker geen blip)
-                ctx.recentSlope >= 5.0
-        }
-
-        // Extra blip-guard: bij een zeer snelle stijging (> 0.8 mmol in 5 min) is het
-        // biologisch onmogelijk dat dit een sensorblip is — schepijs/snelle koolhydraten
-        // geven wel degelijk deze stijgsnelheid. Blip-detectie uitschakelen.
-        val explosiveRise = ctx.recentDelta5m >= 0.80
-
-        // blipBaseCondition voorberekening (zelfde logica als in evaluatePostPeak)
-        val blipBaseNow = ctx.slope <= -0.30 &&
-            ((ctx.recentSlope >= 1.50) || (ctx.recentDelta5m >= 0.20))
-        if (blipBaseNow && !bgRising3Cycles && !explosiveRise) sensorBlipStreakCount++
-        else sensorBlipStreakCount = 0
-        saveSensorBlipStreakCount(context, sensorBlipStreakCount)
-
-        // v142: "hoog zonder te dalen" -- zie kdoc bij highPlateauSince.
-        run {
-            val bgNowPlateau = ctx.input.bgNow
-            val refReading = ctx.input.bgHistory.sortedBy { it.first.millis }.lastOrNull {
-                now.millis - it.first.millis >= HIGH_PLATEAU_LOOKBACK_MIN * 60_000L - 150_000L
-            }
-            val notFalling = refReading == null || bgNowPlateau >= refReading.second - HIGH_PLATEAU_FALL_TOLERANCE_MMOL
-            if (ctx.deltaToTarget >= HIGH_PLATEAU_MIN_DELTA_MMOL && notFalling) {
-                if (highPlateauSince == null) highPlateauSince = now
-            } else {
-                highPlateauSince = null
-            }
-            val plateauMin = highPlateauSince?.let { minutesSince(it, now) } ?: 0
-            val timeFrac = smooth01((plateauMin - HIGH_PLATEAU_TIME_START_MIN) / HIGH_PLATEAU_TIME_RAMP_MIN)
-            val heightFrac = smooth01((ctx.deltaToTarget - HIGH_PLATEAU_MIN_DELTA_MMOL) / HIGH_PLATEAU_HEIGHT_RAMP_MMOL)
-            highPlateauFracThisCycle = timeFrac * heightFrac
-
-            // v150: langzame stijging bij lage IOB, zie kdoc bij slowRiseWeightThisCycle.
-            val slowRiseRef = ctx.input.bgHistory.sortedBy { it.first.millis }.lastOrNull {
-                now.millis - it.first.millis >= SLOW_RISE_WINDOW_MIN * 60_000L - 150_000L
-            }
-            slowRiseWeightThisCycle = if (slowRiseRef == null) 0.0 else {
-                val riseOverWindow = bgNowPlateau - slowRiseRef.second
-                val riseFrac = smooth01((riseOverWindow - SLOW_RISE_START_MMOL) / SLOW_RISE_RAMP_MMOL)
-                val heightFracSlow = smooth01((ctx.deltaToTarget - SLOW_RISE_HEIGHT_START) / SLOW_RISE_HEIGHT_RAMP)
-                val lowIobFrac = 1.0 - smooth01((ctx.iobRatio - SLOW_RISE_IOB_START) / SLOW_RISE_IOB_RAMP)
-                // Niet meer stijgend (laatste 5 min): gewicht loopt geleidelijk naar 0.
-                val stillRisingFrac = smooth01((ctx.recentDelta5m + 0.05) / 0.10)
-                riseFrac * heightFracSlow * lowIobFrac * stillRisingFrac
-            }
-            if (slowRiseWeightThisCycle > 0.05) {
-                status.append("LANGZAME STIJGING: gewicht=${"%.2f".format(slowRiseWeightThisCycle)}\n")
-            }
-            if (highPlateauFracThisCycle > 0.05) {
-                status.append(
-                    "HOOG PLATEAU: ${plateauMin} min boven target+${"%.0f".format(HIGH_PLATEAU_MIN_DELTA_MMOL)} zonder dalen, " +
-                        "gewicht=${"%.2f".format(highPlateauFracThisCycle)}\n"
-                )
-            }
-
-            // Plateau-houden: hoogste IOB van de laatste HOLD_PEAK_WINDOW_MIN minuten bijhouden en
-            // het gewicht berekenen. Zie kdoc bij plateauHoldBoostThisCycle.
-            val holdIobNow = ctx.input.currentIOB
-            if (plateauHoldPeakAt == null ||
-                minutesSince(plateauHoldPeakAt, now) > HOLD_PEAK_WINDOW_MIN ||
-                holdIobNow >= plateauHoldPeakIob
-            ) {
-                plateauHoldPeakIob = holdIobNow
-                plateauHoldPeakAt = now
-            }
-            val holdNeedMmol = ctx.deltaToTarget
-            val holdCover = if (holdNeedMmol > 0.3 && ctx.input.effectiveISF > 0.0)
-                holdIobNow * ctx.input.effectiveISF * CoverIsf.factor(ctx.input.bgNow, ctx.input.targetBG) / holdNeedMmol
-            else Double.MAX_VALUE
-            val holdNeedFactor = smooth01((holdNeedMmol - HOLD_NEED_START_MMOL) / HOLD_NEED_RAMP_MMOL)
-            val holdCoverFactor = 1.0 - smooth01((holdCover - HOLD_COVER_START) / HOLD_COVER_RAMP)
-            val holdRiseFactor = smooth01((ctx.recentDelta5m - HOLD_RISE_START_DELTA5M) / HOLD_RISE_RAMP_DELTA5M)
-            plateauHoldBoostThisCycle = if (ctx.recentDelta5m <= -0.05) 0.0
-            else highPlateauFracThisCycle * holdNeedFactor * holdCoverFactor * (0.5 + 0.5 * holdRiseFactor)
-            if (plateauHoldBoostThisCycle > 0.05) {
-                status.append(
-                    "PLATEAU-HOUDEN: gewicht=${"%.2f".format(plateauHoldBoostThisCycle)} " +
-                        "(plateau=${"%.2f".format(highPlateauFracThisCycle)} need=${"%.1f".format(holdNeedFactor)} " +
-                        "dekking=${"%.1f".format(holdCover)}x piek-IOB=${"%.2f".format(plateauHoldPeakIob)})\n"
-                )
-            }
-        }
-
-        tempOverrideRelaxesPeakBrake = FclTempOverrideSettings.status(context, now.millis).let { st ->
-            st.active && (st.targetPct > 100 || FclTempOverrideSettings.isActiveExtraPositive(context))
-        }
-        val postPeak = evaluatePostPeak(
-            ctx, mealSignal, peak, now, config,
-            episodeMinutesForPostPeak,
-            sensorBlipStreak = sensorBlipStreakCount,
-            bgRising3Cycles  = bgRising3Cycles || explosiveRise,
-            prevRecentSlope  = prevRecentSlopeForBrake,
-            prevBrakeActive  = peakBrakeWasActiveLastCycle,
-            prevRawDecel     = prevRawDecelForBrake,
-            prevRecentDelta5m = prevRecentDelta5mForBrake,
-            iobRatioForBrake  = iobRelaxBrakeRatio(ctx)
-        )
-        status.append(postPeak.reason + "\n")
-        // bijwerken voor de volgende cyclus (computePeakBrake deceleratie-signaal +
-        // hysterese-status, 17/07/2026 + persistentie-status, 01/08/2026 +
-        // delta5mDecelerating, 17/09/2026)
-        prevRecentSlopeForBrake = ctx.recentSlope
-        peakBrakeWasActiveLastCycle = postPeak.peakBrake.reason != "NONE"
-        prevRawDecelForBrake = postPeak.peakBrake.rawDecelSignal
-        prevRecentDelta5mForBrake = ctx.recentDelta5m
-
-        // ✅ NIEUW: early reset zodra afremmen/omkeer start
-        val earlyResetThisCycle = maybeResetEarlyOnDecel(ctx, peak, now, status)
-
-        val suppressForPeak = postPeak.suppress
-
-        // Sensor-blip guard (3-laags discriminator)
-        if (postPeak.sensorBlip) {
-            status.append(
-                "SENSOR-BLIP GUARD: slope=${"%.2f".format(ctx.slope)} " +
-                    "recentSlope=${"%.2f".format(ctx.recentSlope)} " +
-                    "streak=$sensorBlipStreakCount/2 → finalDose=0\n"
-            )
-            finalDose = 0.0
-            doseCutTrace.mark("SENSOR_BLIP", finalDose)
-        } else if (blipBaseNow) {
-            // Blip-conditie aanwezig maar opgeheven door discriminator
-            status.append(
-                "SENSOR-BLIP LIFTED: streak=$sensorBlipStreakCount " +
-                    "bgRising3=$bgRising3Cycles → dosering toegestaan\n"
-            )
-        }
-
-
-// ─────────────────────────────────────────────
-// 🍽️ MICRO RAMP (earlier IOB, no commit)
-// ─────────────────────────────────────────────
-        val microRamp = computeMicroRamp(ctx, config, peak)
-        status.append(microRamp.reason + "\n")
-
-        if (
-            microRamp.active &&
-            !suppressForPeak &&
-            !postPeak.lockout &&
-            // 19/09/2026, de gebruiker: peakBrake.hardBrake is (opnieuw) een
-            // daadwerkelijke oorzaak van postPeak.lockout (zie evaluatePostPeak()),
-            // dus !postPeak.lockout dekt dit inmiddels al af. Expliciet hier
-            // herhaald als extra, redundante vrijwaring: deze DOSIS-VERHOGENDE
-            // micro-ramp mag NOOIT aanslaan in de hardBrake-regio, ook niet als
-            // een toekomstige wijziging aan lockout dat verband ooit weer losmaakt.
-            !postPeak.peakBrake.hardBrake
-        ) {
-            // Respecteer ACCESS-cap (MICRO_ONLY/SMALL/NORMAL)
-            val microCapped = minOf(microRamp.microU, accessCap)
-
-            if (microCapped > 0.0 && finalDose < microCapped) {
-                status.append(
-                    "MICRO APPLY (${microRamp.tier}): ${"%.2f".format(finalDose)}→${"%.2f".format(microCapped)}U\n"
-                )
-                finalDose = microCapped
-            }
-        }
-        doseCutTrace.mark("MICRO_RAMP", finalDose)
-
-
-        // ─────────────────────────────────────────────
-        // 🟡 PRE-MEAL RISE MICRO-FLOOR (laatste vangnet)
-        // ─────────────────────────────────────────────
-        val preMealFloor = preMealRiseFloorU(
-            ctx = ctx,
-            mealSignal = mealSignal,
-            bgZone = zoneEnum,
-            suppressForPeak = suppressForPeak,
-            stagnationActive = (stagnationBoost > 0.0),
-            accessLevel = accessLevel,
-            maxBolus = config.maxSMB,
-            config = config
-        )
-
-        if (preMealFloor > 0.0 && finalDose < preMealFloor) {
-            status.append(
-                "PRE-MEAL FLOOR: ${"%.2f".format(finalDose)}→${"%.2f".format(preMealFloor)}U\n"
-            )
-            finalDose = preMealFloor
-        }
-        doseCutTrace.mark("PRE_MEAL_FLOOR", finalDose)
-
-// ── Trajectory damping: continu remmen o.b.v. BG / IOB / slope / accel ──
-        // 07/11/2026 (de gebruiker, 20:27: BG 16,3, slope 5, dosis 0): de oude harde absorption-regel
-        // is gradueel gemaakt. Gewicht 0..1, dosis x (1 - gewicht). Een steile stijging ver boven
-        // target laat de blokkade geleidelijk los.
-        val absorptionBlockW = AbsorptionBlockWeight.calculate(
-            inAbsorptionWindow = isInAbsorptionWindow(now, config),
-            acceleration = ctx.acceleration,
-            iobRatio = ctx.iobRatio,
-            consistency = ctx.consistency,
-            slope = ctx.slope,
-            deltaToTarget = ctx.deltaToTarget
-        )
-        if (shouldHardBlockTrajectory(
-                ctx,
-                mealSignal,
-                earlyStageCandidate,
-                peak,
-                now,
-                config
-            )
-        ) {
-            status.append("Trajectory HARD BLOCK → finalDose=0\n")
-            finalDose = 0.0
-            doseCutTrace.mark("TRAJECTORY_HARD_BLOCK", finalDose)
-            logRow.trajectoryHardBlock = true
-        } else {
-            val fastLaneDip = (ctx.recentDelta5m <= -0.06 || ctx.recentSlope <= -0.20)
-            val trajFactor =
-                if (earlyStageCandidate > 0 && !fastLaneDip && !suppressForPeak && !postPeak.sensorBlip) {
-                    status.append("Trajectory BYPASS (earlyStage=$earlyStageCandidate)\n")
-                    1.0
-                } else {
-                    trajectoryDampingFactor(ctx, mealSignal, zoneEnum, config, peak, suppressForPeak)
-                }
-
-
-            val before = finalDose
-            finalDose *= trajFactor * (1.0 - absorptionBlockW)
-            logRow.trajectoryFactor = trajFactor * (1.0 - absorptionBlockW)
-            logRow.trajectoryHardBlock = absorptionBlockW >= 0.999
-            if (absorptionBlockW > 0.001) {
-                status.append("ABSORPTIE-BLOK gewicht=${"%.2f".format(absorptionBlockW)}\n")
-            }
-            status.append(
-                "TrajectoryFactor=${"%.2f".format(trajFactor)} " +
-                    "${"%.2f".format(before)}→${"%.2f".format(finalDose)}U\n"
-            )
-        }
-        doseCutTrace.mark("TRAJECTORY_DAMPING", finalDose)
-
-
-        if (early.active && early.targetU > accessCap) {
-            status.append("EARLY capped by ACCESS (${accessLevel})\n")
-        }
-        // ===============================================================================
-
-
-        var earlyFiredThisCycle = false  // wordt true als early floor deze cyclus vuurt
-        var boostBudgetAddedThisCycle = 0.0  // v141: wat deze cyclus aan episodeBoostBudgetU is toegevoegd
-// Apply early floor AFTER dampers (maar vóór cap/commit)
-// ✅ NIET toepassen als we al aan het afremmen zijn (accel < 0)
-        // Snapshot vóór deze cyclus' eigen frontload-update: de geboost
-        // maxSMB-cap hieronder moet reageren op wat er AL was gegeven door
-        // eerdere fires (elk mechanisme, laatste RECENT_FRONTLOAD_WINDOW_MIN
-        // minuten), niet op de fire die nu net wordt berekend (kip-ei).
-        // 28/07/2026 (herzien): was episodeBoostBudgetU (alleen
-        // EarlyBoost-fires) — nu recentFrontloadBudget() (elk mechanisme,
-        // kort-lopend), zie kdoc bij recentFrontloadDoseU hierboven.
-        val recentFrontloadSnapshot = recentFrontloadBudget(now)
-        if (
-            early.active &&
-            early.targetU > 0.0 &&
-            ctx.acceleration >= 0.0 &&
-            !suppressForPeak &&
-            !postPeak.sensorBlip &&
-            !earlyResetThisCycle
-        ) {
-
-            val accessCappedEarly = minOf(early.targetU, accessCap)
-            var cappedEarly = accessCappedEarly
-
-            // Late re-entry: vloer afbouwen als de stijging al afvlakt (zie LATE_REENTRY_*).
-            val lateReentryMinutes = mealEpisodeStartTime?.let {
-                org.joda.time.Minutes.minutesBetween(it, now).minutes
-            } ?: 0
-            if ((reentryActiveThisCycle || isReentrySignal(ctx, now, config)) &&
-                lateReentryMinutes >= LATE_REENTRY_MIN_MEAL_MIN
-            ) {
-                val lateWeight = smoothRamp(
-                    ctx.recentDelta5m, LATE_REENTRY_DELTA5M_FROM, LATE_REENTRY_DELTA5M_TO
-                )
-                if (lateWeight < 0.99) {
-                    val beforeLate = cappedEarly
-                    cappedEarly *= lateWeight
-                    status.append(
-                        "LATE RE-ENTRY: vloer ${"%.2f".format(beforeLate)}→${"%.2f".format(cappedEarly)}U " +
-                            "(Δ5m=${"%.2f".format(ctx.recentDelta5m)} gewicht=${"%.0f".format(lateWeight * 100)}%)\n"
-                    )
-                }
-            }
-
-            if (accessCappedEarly < early.targetU) {
-                status.append(
-                    "EARLY capped by ACCESS ($accessLevel): " +
-                        "${"%.2f".format(early.targetU)}→${"%.2f".format(accessCappedEarly)}U\n"
-                )
-            }
-
-            val before = finalDose
-            finalDose = maxOf(finalDose, cappedEarly)
-            doseCutTrace.mark("EARLY_FLOOR", finalDose)
-
-            earlyDose.stage = maxOf(earlyDose.stage, early.stageToFire)
-            earlyDose.lastFireAt = now
-            earlyDose.lastConfidence = early.confidence
-            // Tel boosted commits mee zodat earlyBoostMaxCommits gerespecteerd wordt
-            if (config.earlyBoostFactor > 1.0 + 1e-9 &&
-                early.confidence >= config.earlyBoostMinConfidence) {
-                earlyDose.boostCommitCount++
-            }
-            // Budget bijhouden voor de late-commit-decay (07/07/2026, de gebruiker — herzien).
-            //
-            // WAS: alleen het EarlyBoost-toeschrijfbare deel (boostExtraU) telde mee.
-            // Zodra EarlyBoost zelf stopte met bijdragen (bijv. earlyBoostMaxCommits
-            // bereikt), stopte deze teller met groeien — óók als er via de
-            // basis-energieformule of highBgContinuation gewoon insuline bleef
-            // toegediend. Gevolg, teruggevonden in de praktijkdata: bij episodes met
-            // 5-6 commits na elkaar bleef effectiveDecay/lateDecayMul steken op
-            // ongeveer hetzelfde niveau — vrijwel geen afname tussen de eerste en
-            // de laatste commit, ook al bleef er in totaal veel insuline bijkomen.
-            //
-            // NU: telt de VOLLEDIGE, daadwerkelijk toegediende dosis deze cyclus
-            // (finalDose), ongeacht welk mechanisme 'm veroorzaakte — zodat de
-            // afbouw altijd een compleet beeld heeft van "hoeveel is er al gegeven".
-            if (finalDose > 0.01) {
-                episodeBoostBudgetU += finalDose
-                boostBudgetAddedThisCycle = finalDose
-                status.append(
-                    "BOOST BUDGET +${"%.2f".format(finalDose)}U " +
-                        "→ totaal=${"%.2f".format(episodeBoostBudgetU)}U\n"
-                )
-            }
-
-            // Early floor telt als 'commit 1' voor de decay-teller:
-            // latere commit-path bolussen zijn dan commitNr ≥ 2 → decay actief
-            if (finalDose > before) {
-                episodeCommitCount++
-                episodeCommitWeightSum += CommitDecayRelease.commitWeight(finalDose, config.maxSMB)
-                earlyFiredThisCycle = true
-                // Onthoud tijdstip en grootte voor post-boost TBR-continuatie
-                lastEarlyBoostAt = now
-                lastEarlyBoostDoseU = finalDose
-            }
-
-            status.append(
-                "EARLY FLOOR: ${"%.2f".format(before)}→${"%.2f".format(finalDose)}U\n"
-            )
-        } else if (early.active && early.targetU > 0.0 && earlyResetThisCycle) {
-            status.append("EARLY FLOOR skipped (early reset this cycle)\n")
-        } else if (early.active && early.targetU > 0.0 && (suppressForPeak || postPeak.sensorBlip)) {
-            status.append("EARLY FLOOR skipped (postPeak suppress/sensorBlip)\n")
-        }
-
-
-        // ─────────────────────────────────────────────
-        // 🟥 HEIGHT ESCALATION (single, smooth factor)
-        // ─────────────────────────────────────────────
-        // heightEscalationFactor is verwijderd (26/06/2026): de piekdruk-
-        // en momentum-logica is geabsorbeerd in effectiveBoostFactor binnen
-        // computeEarlyDoseDecision() — zie commentaar aldaar. Eén mechanisme
-        // per scenario is beter te onderhouden dan twee ongecoördineerde.
-
-
-        // ─────────────────────────────────────────────
-        // 🟦 PERSISTENT CORRECTION LOOP (dag + nacht)
-        // ─────────────────────────────────────────────
-        // 17/07/2026: lineair gemengd i.p.v. harde dag/nacht-knip —
-        // zie kdoc bij FCLvNextInput.nightTransitionFraction. Dag=1.7, nacht=1.5.
-        val baseMinDelta =
-            1.7 + ctx.input.nightTransitionFraction * (1.5 - 1.7)
-
-        val baseConfirmCycles = 2
-        val pMul = config.persistentAggressionMul
-        val effectiveMinDelta = (baseMinDelta / pMul).coerceIn(0.8, baseMinDelta)
-        val effectiveConfirmCycles = (baseConfirmCycles / pMul).roundToInt().coerceAtLeast(1)
-
-        val persistResult = persistCtrl.tickAndMaybeFire(
-            tsMillis = now.millis,
-            bgMmol = ctx.input.bgNow,
-            targetMmol = ctx.input.targetBG,
-            deltaToTarget = ctx.deltaToTarget,
-            slope = ctx.slope,
-            accel = ctx.acceleration,
-            consistency = ctx.consistency,
-            iob = ctx.input.currentIOB,
-            iobRatio = ctx.iobRatio,
-
-            maxBolusU = config.maxSMB,
-
-            // 29/09/2026 (de gebruiker) — voor de plateau-na-piek-poort in
-            // PersistentCorrectionController, zie kdoc daar bij plateauConfirm.
-            recentSlope = ctx.recentSlope,
-            recentDelta5m = ctx.recentDelta5m,
-
-            minDeltaToTarget = effectiveMinDelta,
-            stableSlopeAbs = config.persistentSlopeAbs,
-            stableAccelAbs = config.persistentAccelAbs,
-            minConsistency = 0.45,
-            confirmCycles = effectiveConfirmCycles,
-
-            minDoseU = 0.05,
-            iobRatioHardStop = 0.45,
-
-            // v142: grotere dosis en kortere cooldown naarmate de BG langer hoog blijft zonder te dalen.
-            plateauBoost = highPlateauFracThisCycle
-        )
-
-        // ── V-learner input + CSV-diagnostiek: log ELKE cyclus (21/09/2026,
-        // de gebruiker) ────────────────────────────────────────────────────
-        // WAS: alleen als active==true. Aanleiding: een 2+ uur durend
-        // Bg-plateau (7:54-10:04) bleef vrijwel onbehandeld, en vanuit de
-        // hoofd-CSV was niet te zien of/hoe vaak de persistent controller
-        // daar bevestigde — de "building (x/y)"-cycli (nog niet lang genoeg
-        // aaneengesloten) werden helemaal niet gelogd, dus het opbouwen en
-        // terugzakken van persistentCounter was onzichtbaar. Nu altijd
-        // loggen (ook active=false) zodat een volgend vergelijkbaar plateau
-        // direct te herleiden is via de nieuwe persist_* kolommen in de
-        // hoofd-CSV (zie kdoc bij FCLPersistEventEntity en csvHeader() in
-        // FCLCycleLogRepository.kt). De V-learner zelf blijft ongewijzigd:
-        // die groepeert op active==true en negeert de rest vanzelf.
-        cycleLogRepository.logPersistEvent(
-            app.aaps.plugins.aps.openAPSFCL.vnext.persist.FCLPersistEventEntity(
-                timestampMs       = now.millis,
-                bgMmol            = ctx.input.bgNow,
-                targetMmol        = ctx.input.targetBG,
-                deltaToTarget     = ctx.deltaToTarget,
-                slope             = ctx.slope,
-                iobRatio          = ctx.iobRatio,
-                accel             = ctx.acceleration,
-                consistency       = ctx.consistency,
-                fired             = persistResult.fired,
-                doseU             = persistResult.doseU,
-                cooldownLeft      = persistResult.cooldownLeft,
-                persistentCounter = persistResult.persistentCounter,
-                escalationFactor  = persistResult.escalationFactor,
-                active            = persistResult.active,
-                reason            = persistResult.reason,
-                effectiveMinDelta = effectiveMinDelta,
-                stableSlopeAbs    = config.persistentSlopeAbs,
-                vExtraAtFire      = app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.DFLearner
-                    .getVExtra(context)
-            )
-        )
-
-
-        if (persistResult.active ) {
-            status.append("PERSIST: ${persistResult.reason}\n")
-
-            if (persistResult.fired) {
-                finalDose = persistResult.doseU
-                status.append(
-                    "PERSIST APPLY: finalDose=${"%.2f".format(finalDose)}U\n"
-                )
-            } else {
-                finalDose = 0.0
-                status.append("PERSIST HOLD: finalDose=0\n")
-            }
-            doseCutTrace.mark("PERSIST", finalDose)
-        }
-
-
-        // 🔒 markeer dat persistent de leiding heeft
-        val persistentOverrideActive = persistResult.active
-
-        if (persistentOverrideActive) {
-            status.append(
-                "PERSIST MODE: HARD (cooldown=${persistResult.cooldownLeft})\n"
-            )
-        }
-
-
-
-
-        // ─────────────────────────────────────────────
-        // ⚡ EARLY CONFIRM IMPULSE (bridges early → commit)
-        // ─────────────────────────────────────────────
-        val earlyConfirm =
-            !earlyConfirmDone &&
-                earlyDose.stage >= 2 &&                 // we hadden al een early boost
-                (trend.state == TrendState.RISING_CONFIRMED) &&     // <-- nieuw: harde gate
-                ctx.slope >= 1.0 &&                     // duidelijke stijging
-                ctx.acceleration >= 0.20 &&             // versnelling bevestigd
-                ctx.deltaToTarget >= 2.0 &&             // echt boven target
-                ctx.iobRatio <= 0.45 &&                 // nog ruimte
-                ctx.consistency >= config.minConsistency &&
-                peak.state != PeakPredictionState.CONFIRMED
-
-        if (earlyConfirm) {
-            val impulse =
-                (0.6 * config.maxSMB)
-                    .coerceAtLeast(0.3)
-                    .coerceAtMost(config.maxSMB)
-
-            val before = finalDose
-            finalDose = maxOf(finalDose, impulse)
-            doseCutTrace.mark("EARLY_CONFIRM", finalDose)
-
-            earlyConfirmDone = true
-
-            status.append(
-                "EARLY-CONFIRM IMPULSE: slope=${"%.2f".format(ctx.slope)} " +
-                    "accel=${"%.2f".format(ctx.acceleration)} → " +
-                    "${"%.2f".format(before)}→${"%.2f".format(finalDose)}U\n"
-            )
-        }
-
-
-        // ─────────────────────────────────────────────
-        // 8️⃣ Absolute max SMB cap
-        // ─────────────────────────────────────────────
-        // EarlyBoost cap: als earlyBoost actief was en gevuurd heeft in deze cyclus,
-        // mag finalDose oplopen tot maxSMB × earlyBoostFactor.
-        // Zonder deze uitzondering heeft earlyBoostFactor nul effect — de ongebooste
-        // target zit al dicht bij maxSMB en de cap pakt de verhoging er direct af.
-        // Veiligheidsgrens: nooit meer dan maxSMB × 1.8, en alleen als iobRatio < 0.35.
-        //
-        // Budget-afbouw (17/06-incident): zonder correctie kreeg een TWEEDE
-        // fire binnen dezelfde episode (13:50 en 14:15, 25 min uit elkaar)
-        // opnieuw de volle 1.8× ruimte, ook al was de eerste fire net
-        // gegeven. Bij een korte, niet-aanhoudende stijging (snoep/drop)
-        // stapelde dit tot een te grote totale dosis. De eerste fire in een
-        // episode behoudt de volle 1.8× (recentFrontloadSnapshot=0);
-        // naarmate er de laatste RECENT_FRONTLOAD_WINDOW_MIN minuten al een
-        // grote dosis is gegeven (via eerdere fires, elk mechanisme), boogt
-        // de extra ruimte geleidelijk af richting de normale maxSMB. Bij
-        // budget >= 0.5×maxSMB is de escape dicht.
-        //
-        // LET OP — bewuste afweging, geen garantie: vergelijkbare episodes
-        // met meerdere grote, legitieme boost-fires komen wel degelijk voor
-        // (bv. 11/06 14:00, vrijwel identieke curve/uitkomst als het 17/06-
-        // incident, zonder gemeld probleem). Deze taper raakt zulke
-        // episodes ook — dat is een geaccepteerd risico, geen blinde vlek.
-        // Divisor 0.5× (i.p.v. een agressievere 0.3×) is bewust gekozen om
-        // de impact op de eerste 1-2 vervolgfires te beperken; de eerste
-        // fire in elke episode blijft altijd volledig ongewijzigd.
-        // 28/07/2026 (herzien): gebruikt nu recentFrontloadSnapshot
-        // (kort-lopend, elk mechanisme) i.p.v. episodeBoostBudgetUSnapshot
-        // (cumulatief, alleen EarlyBoost) — zie kdoc bij recentFrontloadDoseU.
-        val boostBudgetTaper =
-            (1.0 - recentFrontloadSnapshot / (config.maxSMB.coerceAtLeast(0.01) * 0.5)).coerceIn(0.0, 1.0)
-        val effectiveMaxSmb = if (
-            early.boostActive &&
-            earlyFiredThisCycle &&
-            config.earlyBoostFactor > 1.01 &&
-            ctx.iobRatio < 0.35
-        ) {
-            val boostedCap = minOf(config.maxSMB * config.earlyBoostFactor, config.maxSMB * 1.8)
-            // Lerp tussen normale cap (taper=0) en volle boosted cap (taper=1)
-            config.maxSMB + (boostedCap - config.maxSMB) * boostBudgetTaper
-        } else {
-            config.maxSMB
-        }
-
-        if (finalDose > effectiveMaxSmb) {
-            val boosted = effectiveMaxSmb > config.maxSMB
-            status.append(
-                "Cap maxSMB ${"%.2f".format(finalDose)} → ${"%.2f".format(effectiveMaxSmb)}U" +
-                    (if (boosted) " (earlyBoost verhoogd, budgetTaper=${"%.2f".format(boostBudgetTaper)})" else "") + "\n"
-            )
-            finalDose = effectiveMaxSmb
-            logRow.guardMaxSmbLimited = !boosted  // alleen markeren als normale cap
-            doseCutTrace.mark("MAX_SMB_CAP", finalDose)
-        }
-
+        mealSignal: MealSignal,
+        peak: PeakEstimate,
+        trend: TrendDecision,
+        now: DateTime,
+        status: StringBuilder,
+        logRow: FCLvNextCsvLogRow,
+        zoneEnum: BgZone,
+        postPeak: PostPeakSummary,
+        predictedPeak: Double,
+        suppressForPeak: Boolean,
+        hypoNoInsulinProjection: Double,
+        commitIobFactor: Double,
+        finalDoseIn: Double
+    ): CommitGateResult {
+        var finalDose = finalDoseIn
         // ─────────────────────────────────────────────
         // 🍽️ WATCHING FRONTLOAD (mealHandlingStyle)
         // ─────────────────────────────────────────────
@@ -9673,6 +8013,401 @@ class FCLvNext(
             status.append("FAST-CARB override: mealForCommit=TRUE\n")
         }
 
+        return CommitGateResult(
+            finalDose = finalDose,
+            allowCommitPath = allowCommitPath,
+            commandedDose = commandedDose,
+            commandedDoseIsFromCommit = commandedDoseIsFromCommit,
+            commitAllowed = commitAllowed,
+            commitFraction = commitFraction,
+            commitIntendedThisCycle = commitIntendedThisCycle,
+            didCommitThisCycle = didCommitThisCycle,
+            lateDecayMul = lateDecayMul,
+            mealForCommit = mealForCommit,
+            reentry = reentry
+        )
+    }
+
+    /**
+     * Last part of getAdvice: fills the CSV log row and stores it. No dose is changed here.
+     * Moved without changes from getAdvice (v173 split). The golden test must stay at 0 differences.
+     */
+    private fun writeCycleLog(
+        input: FCLvNextInput,
+        ctx: FCLvNextContext,
+        config: FCLvNextConfig,
+        mealSignal: MealSignal,
+        peak: PeakEstimate,
+        now: DateTime,
+        status: StringBuilder,
+        logRow: FCLvNextCsvLogRow,
+        decision: DecisionResult,
+        early: EarlyDoseDecision,
+        postPeak: PostPeakSummary,
+        downGate: DowntrendGate,
+        accessLevel: DoseAccessLevel,
+        rescueSignal: RescueSignal,
+        aigfEnabled: Boolean,
+        aigfARawResult: FclActivitySensitivity.AigfResult,
+        aigfBRawResult: FclActivitySensitivity.AigfResult,
+        aigfSmoothedAPct: Double,
+        energy: Double,
+        energyTotal: Double,
+        rawDose: Double,
+        stagnationBoost: Double,
+        iobFactor: Double,
+        peakIobBoost: Double,
+        boostedIobRatio: Double,
+        predictedPeak: Double,
+        finalDose: Double,
+        commandedDose: Double,
+        commitFraction: Double,
+        lateDecayMul: Double,
+        minutesSinceCommit: Int,
+        suppressForPeak: Boolean,
+        reentry: Boolean,
+        earlyResetThisCycle: Boolean,
+        effectiveBolus: Double,
+        effectiveBasalRate: Double,
+        effectiveDeliveredNow: Double,
+        shouldDeliver: Boolean
+    ) {
+        logRow.effectiveISF = input.effectiveISF
+        logRow.gain = config.gain
+        logRow.energyBase = energy
+        logRow.energyTotal = energyTotal
+
+
+
+        logRow.stagnationActive = stagnationBoost > 0.0
+        logRow.stagnationBoost = stagnationBoost
+
+
+        logRow.rawDose = rawDose
+        logRow.iobFactor = iobFactor
+        logRow.normalDose = finalDose
+
+        logRow.earlyStage = earlyDose.stage
+        logRow.earlyConfidence = earlyDose.lastConfidence
+        logRow.earlyTargetU = early.targetU
+        // earlyBoost velden — waren altijd default (1.0/false/0) omdat ze niet werden gezet
+        logRow.earlyBoostActive  = early.boostActive
+        logRow.earlyBoostFactor  = early.effectiveBoostFactor
+        logRow.earlyBoostCount   = early.boostCommitNr
+
+        // Basisvelden die ook ontbraken
+        logRow.isNight  = input.isNight
+        logRow.bg       = ctx.input.bgNow
+        logRow.target   = ctx.input.targetBG
+
+        logRow.mealState = mealSignal.state.name
+        logRow.commitFraction = commitFraction
+
+        logRow.minutesSinceCommit = minutesSinceCommit
+
+        logRow.peakState = peak.state.name
+        logRow.predictedPeak = predictedPeak
+        logRow.peakIobBoost = peakIobBoost
+        logRow.effectiveIobRatio = boostedIobRatio
+
+        logRow.peakMaxSlope = peak.maxSlope
+        logRow.peakMomentum = peak.momentum
+        logRow.peakRiseSinceStart = peak.riseSinceStart
+        logRow.peakEpisodeActive = peakEstimator.active
+
+        logRow.lateDecayMul = lateDecayMul
+        // BUGFIX (11/07/2026): stond hier als episodeCommitCount (zonder
+        // +1), terwijl de beslissing zelf (cappedFinalDose, decayFloor) intern
+        // commitNr = episodeCommitCount + 1 gebruikt. Het gelogde getal liep
+        // dus structureel 1 achter op wat er echt gebeurde — verwarrend bij
+        // het terugkijken in de CSV (bijv. "commit_nr=4" terwijl er intern al
+        // met commit 5 werd gerekend). Puur een logging-correctie, geen
+        // gedragswijziging: de dosering zelf was hier nooit fout, alleen het
+        // getal dat ervan werd getoond.
+        logRow.episodeCommitNr = episodeCommitCount + 1
+        logRow.bgStijgtNogFors = lastBgStijgtNogFors
+        logRow.commitNrUsed = lastCommitNrUsed
+        logRow.suppressForPeak = suppressForPeak
+        logRow.absorptionActive = isInAbsorptionWindow(now, config)
+        logRow.peakIobBrakeActive = postPeak.peakBrake.reason != "NONE"
+        logRow.reentrySignal = reentry
+        logRow.decisionReason = decision.reason
+
+        // ── V5: suppress/lockout redenen ──
+        logRow.suppressReason = postPeak.suppressReason
+        logRow.lockoutReason = postPeak.lockoutReason
+        logRow.commitBlockReason = postPeak.commitBlockReason
+
+        // ── V5: marges tot drempels ──
+        val dynamicIobThresholdForLog = (0.30 + 0.07 * ctx.deltaToTarget).coerceIn(0.30, 0.70)
+        logRow.iobMarginToBrake = ctx.iobRatio - 0.62
+        logRow.iobMarginToLockout = ctx.iobRatio - dynamicIobThresholdForLog
+        logRow.predMarginToWatching = predictedPeak - 9.0
+        logRow.predMarginToTarget = predictedPeak - 10.0
+        logRow.slopeMarginToBrake = ctx.slope - 0.50
+
+        // ── V5: peak internals ──
+        logRow.predictedPeakBallistic = peak.predictedPeakBallistic
+        logRow.futureDrop60 = peak.futureDrop60
+        logRow.peakFloorActive = peak.peakFloorActive
+        logRow.peakFloorValue = peak.peakFloorValue
+        logRow.hEff = peak.hEff
+        logRow.iobScaleUsed = peak.iobScaleUsed
+        logRow.vUsed = peak.vUsed
+
+        // ── V5: doseerruimte ──
+        logRow.iobHeadroom = (input.maxIOB - input.currentIOB).coerceAtLeast(0.0)
+        logRow.doseSuppressedU = if (suppressForPeak && finalDose > commandedDose)
+            finalDose - commandedDose else 0.0
+        logRow.peakApproachActive = logRow.peakApproachFactor < 1.0 - 1e-9
+        logRow.earlyResetThisCycle = earlyResetThisCycle
+        logRow.downtrendLocked = downGate.locked
+        logRow.sensorBlipActive = postPeak.sensorBlip
+
+        logRow.doseAccess = accessLevel.name
+
+
+        logRow.pred60 = rescueSignal.pred60
+        logRow.rescueState = rescueSignal.state.name
+        logRow.rescueConfidence = rescueSignal.confidence
+        logRow.rescueReason = rescueSignal.reason
+
+
+        logRow.finalDose = finalDose
+        logRow.commandedDose = commandedDose
+        storeCoverDecayEvent(now.millis, commandedDose)
+        DoseCutLog.record(context, now.millis, doseCutTrace)
+        // 15/11/2026: one short sentence about why the dose is smaller than it could be. Text only.
+        DoseCutExplain.sentence(doseCutTrace.topLayer(), doseCutTrace.topCutU())?.let { status.append("WAAROM MINDER: $it\n") }
+        // 12/10/2026 — herstel-buffer (REBOUND_*): onthoud de uiteindelijke dosis van deze cyclus.
+        if (commandedDose > 0.0) {
+            ctx.input.bgHistory.maxOfOrNull { it.first.millis }?.let { reboundDoseLog.addLast(it to commandedDose) }
+        }
+        // 15/08/2026 — zie kdoc bij DOSE_RATIO_THRESHOLD/episodeCumulativeCommandedU
+        // hierboven. Bewust hier, ná alle guards (hypo-rechttrekking, topGuard,
+        // postpeak lockout, post-hypo-brake) die commandedDose nog konden
+        // wijzigen — dit IS de daadwerkelijk afgeleverde hoeveelheid deze cyclus.
+        episodeCumulativeCommandedU += commandedDose
+        episodeMaxDeltaTargetSoFar = maxOf(episodeMaxDeltaTargetSoFar, ctx.deltaToTarget)
+        logRow.deliveredTotal = effectiveDeliveredNow
+        logRow.externalBolusU = input.externalBolusU
+        // Update prevFclDose voor externe bolus detectie volgende cyclus
+        prevFclDoseForExternalDetect = effectiveDeliveredNow
+        logRow.bolus = effectiveBolus
+        logRow.basalRate = effectiveBasalRate
+
+        logRow.reserveU = reservedInsulinU
+        logRow.reserveAction = reserveActionThisCycle
+        logRow.reserveDeltaU = reserveDeltaThisCycle
+        logRow.reserveAgeMin =
+            if (reserveAddedAt != null)
+                org.joda.time.Minutes.minutesBetween(reserveAddedAt, now).minutes
+            else -1
+
+        logRow.shouldDeliver = shouldDeliver
+
+        // Diagnose-uitbreiding (16/07/2026) — zie FCL_CODE_VERSION/
+        // isFirstCycleSinceInit hierboven, en de kdoc bij AIGF/
+        // episodePeakCommitU elders in dit bestand. aigfPct is bewust de
+        // TOEGEPASTE (gladgestreken) waarde, niet aigfARawResult.aigf — dat is
+        // ook wat dosering/status daadwerkelijk gebruiken.
+        // 28/07/2026 (herzien): logRow/CSV heeft nog maar één AIGF-kolom
+        // (geen DB-migratie voor dit onderzoek) — die toont component A
+        // (continu, elke cyclus vers). Component B's bevroren waarde en de
+        // wakker-weging staan bij elk commit al volledig uitgeschreven in de
+        // status-tekst hierboven (→ decision_reason-kolom), dat was voor de
+        // analyse van dit incident al genoeg.
+        logRow.aigfPct = aigfSmoothedAPct
+        logRow.aigfActive = aigfEnabled
+        logRow.aigfReason = if (aigfARawResult.active) "" else aigfARawResult.reasonNl
+        // 16/08/2026: component B nu ook apart loggen — zie kdoc bij
+        // lastSmoothedAigfBPct/FCLvNextCsvLogRow.aigfBPct.
+        logRow.aigfBPct = episodeAigfBPct
+        logRow.aigfBActive = aigfEnabled
+        logRow.aigfBReason = if (aigfBRawResult.active) "" else aigfBRawResult.reasonNl
+        logRow.episodePeakCommitU = episodePeakCommitU
+
+        cycleLogRepository.insert(logRow.toEntity())
+    }
+
+    private class BaseDoseResult(
+        val decidedDose: Double,
+        val decision: DecisionResult,
+        val energy: Double,
+        val energyTotal: Double,
+        val rawDose: Double,
+        val stagnationBoost: Double
+    )
+
+    /**
+     * Stage 1 of getAdvice: energy model, raw dose and the decision layer.
+     * Moved without changes from getAdvice (v173 split). The golden test must stay at 0 differences.
+     */
+    private fun computeBaseDose(
+        input: FCLvNextInput,
+        ctx: FCLvNextContext,
+        config: FCLvNextConfig,
+        status: StringBuilder
+    ): BaseDoseResult {
+        // ─────────────────────────────────────────────
+        // 3️⃣ Energie-model (positie + snelheid + versnelling)
+        // ─────────────────────────────────────────────
+        val energyResult = calculateEnergy(
+            ctx = ctx,
+            kDelta = config.kDelta,
+            kSlope = config.kSlope,
+            kAccel = config.kAccel,
+            config = config
+        )
+        var energy = energyResult.total
+
+        // ─────────────────────────────────────────────
+        // 🐌 SNELLE-AFREMMING DEMPING (27/07/2026)
+        // ─────────────────────────────────────────────
+        // AANLEIDING: maaltijd 27/07 18:44-20:33, cyclus 19:18. calculateEnergy()
+        // hierboven gebruikt ctx.slope — het gladde/tragere signaal — voor de
+        // "snelheid"-component. Bij 19:18 stond ctx.slope nog op 2,65 (nog
+        // hoog, door de voorgaande snelle stijging) terwijl ctx.recentSlope
+        // in DIEZELFDE cyclus al was ingestort naar 0,44: de stijging vlakte
+        // zichtbaar af, maar energy "wist" dat nog niet en bleef een
+        // substantiële dosis (0,55U geleverd) aansturen. downGate hieronder
+        // (updateDowntrendGate) vangt dit niet — die reageert pas op een
+        // NEGATIEVE recentSlope/recentΔ5m (een echte daling), niet op een
+        // sterke terugval vanaf een hogere recentSlope terwijl de trend zelf
+        // nog (net) positief is.
+        //
+        // Fix: een kleine, uitsluitend DEMPENDE (nooit versterkende) factor
+        // op energy zodra ctx.recentSlope ver onder ctx.slope is weggezakt.
+        // Geen meercyclus-bevestiging (zie kdoc bij FAST_LANE_CONFIRM_CYCLES
+        // hierboven) — de strengheid zit in de drie-voorwaardige AND in
+        // computeFastLaneDampening(). Alleen relevant bij een reeds
+        // duidelijke stijging/druk (ctx.slope hoog genoeg, ctx.deltaToTarget
+        // > 0.3) — anders is er niets om te overschatten.
+        // Hergebruikt rapidDecelConfirm/rapidDecelLocked (al gedeclareerd,
+        // al gereset op de 3 episode-grens-plekken, maar tot nu toe nooit
+        // daadwerkelijk bijgewerkt — kennelijk eerder als scaffolding
+        // aangelegd voor precies dit doel).
+        val fastLaneDampening = computeFastLaneDampening(ctx, rapidDecelConfirm)
+        rapidDecelConfirm = fastLaneDampening.confirmCount
+        rapidDecelLocked = fastLaneDampening.locked
+        if (fastLaneDampening.locked) {
+            energy *= fastLaneDampening.mul
+            status.append(fastLaneDampening.reason + "\n")
+        }
+
+        // ─────────────────────────────────────────────
+        // 🔒 ENERGY EXHAUSTION GATE (post-rise hard stop)
+        // ─────────────────────────────────────────────
+        val energyExhausted =
+            ctx.deltaToTarget >= 4.5 &&            // duidelijk boven target
+                ctx.acceleration in -0.05..0.05 &&             // versnelling vrijwel weg
+                ctx.slope >= 0.8 &&                     // slope hoog door historie
+                ctx.iobRatio >= 0.55 &&                 // al voldoende insulin aan boord
+                ctx.consistency >= config.minConsistency
+
+
+
+        if (energyExhausted) {
+            status.append("ENERGY EXHAUSTED (log-only)\n")
+            // energy blijft onaangetast
+        }
+
+        val stagnationBoost =
+            calculateStagnationBoost(ctx, config)
+
+        val energyTotal = energy + stagnationBoost
+
+        status.append(
+            "StagnationBoost=${"%.2f".format(stagnationBoost)}\n"
+        )
+
+
+        // ─────────────────────────────────────────────
+        // 4️⃣ Ruwe dosis uit energie
+        // ─────────────────────────────────────────────
+        val rawDose = energyToInsulin(
+            energy = energyTotal,
+            effectiveISF = input.effectiveISF,
+            config = config
+        )
+        status.append("RawDose=${"%.2f".format(rawDose)}U\n")
+
+        // ─────────────────────────────────────────────
+        // 5️⃣ Beslissingslaag (hard stop / force / soft allow)
+        // ─────────────────────────────────────────────
+        val decision = decide(ctx)
+
+        val decidedDose = when {
+            !decision.allowed -> 0.0
+            decision.force -> rawDose
+            else -> rawDose * decision.dampening
+        }
+
+        status.append(
+            "Decision=${decision.reason} → ${"%.2f".format(decidedDose)}U\n"
+        )
+
+        return BaseDoseResult(
+            decidedDose = decidedDose,
+            decision = decision,
+            energy = energy,
+            energyTotal = energyTotal,
+            rawDose = rawDose,
+            stagnationBoost = stagnationBoost
+        )
+    }
+
+    private class MealCommitResult(
+        val commandedDose: Double,
+        val commandedDoseIsFromCommit: Boolean,
+        val commitIntendedThisCycle: Double,
+        val didCommitThisCycle: Boolean,
+        val lateDecayMul: Double
+    )
+
+    /**
+     * Stage 4 of getAdvice: the meal commit engine (commit gates, commit dose, taper, caps).
+     * Moved without changes from getAdvice (v173 split). The golden test must stay at 0 differences.
+     */
+    private fun applyMealCommit(
+        input: FCLvNextInput,
+        ctx: FCLvNextContext,
+        config: FCLvNextConfig,
+        mealSignal: MealSignal,
+        peak: PeakEstimate,
+        trend: TrendDecision,
+        now: DateTime,
+        status: StringBuilder,
+        logRow: FCLvNextCsvLogRow,
+        downGate: DowntrendGate,
+        accessLevel: DoseAccessLevel,
+        aigfEnabled: Boolean,
+        allowCommitPath: Boolean,
+        mealForCommit: Boolean,
+        reentry: Boolean,
+        commitAllowed: Boolean,
+        commitFraction: Double,
+        commitIobFactor: Double,
+        earlyFiredThisCycle: Boolean,
+        finalDose: Double,
+        hypoNoInsulinProjection: Double,
+        postPeak: PostPeakSummary,
+        prePeakCommitWindow: Boolean,
+        predictedPeak: Double,
+        recentCurveFitR2Min: Double,
+        stepDecelBrake: Double,
+        peakCategory: PeakCategory,
+        commandedDoseIn: Double,
+        commandedDoseIsFromCommitIn: Boolean,
+        commitIntendedThisCycleIn: Double,
+        didCommitThisCycleIn: Boolean,
+        lateDecayMulIn: Double
+    ): MealCommitResult {
+        var commandedDose = commandedDoseIn
+        var commandedDoseIsFromCommit = commandedDoseIsFromCommitIn
+        var commitIntendedThisCycle = commitIntendedThisCycleIn
+        var didCommitThisCycle = didCommitThisCycleIn
+        var lateDecayMul = lateDecayMulIn
 
         if (downGate.locked) {
             status.append("DOWNTREND: commit skipped (LOCKED)\n")
@@ -11286,452 +10021,2314 @@ class FCLvNext(
             }
         }
 
-        // ── Snelle-omslag-veto op het fallback-pad (08/09/2026, de gebruiker) ──
-        // AANLEIDING: 7-8/9 22:19-22:29 en 00:59-01:04 — kleine doses (0,13-0,16U)
-        // bleven doorlopen terwijl de ruwe BG al niet meer gestegen was, omdat dit
-        // NIET via de commit-motor liep (committedDose haalde effectiveMinCommitDose
-        // niet) en NIET via de persistente-correctie-functie (persistentOverrideActive).
-        // In dat "restpad" viel commandedDose terug op de ongefilterde finalDose uit
-        // het energiemodel, die geen enkele omslag-check kent — zelfs niet de
-        // langzamere recentSlope/recentDelta5m-check die elders al bestaat (die
-        // loopt met vertraging achter de ruwe meting aan, zie ook de WFF-fix
-        // hierboven bij watchingRecentReversal).
-        //
-        // Backtest over 1-8/9 (1999 cycli, alle code-versies): dit pad kwam 22 keer
-        // voor waarbij de laatste ruwe BG-meting niet gestegen was terwijl de
-        // bestaande, langzamere omslag-check nog niet aansloeg. In alle 22 gevallen
-        // bleek de BG er na ook daadwerkelijk gedaald/vlak te blijven (0 gevallen
-        // waarin de stijging achteraf alsnog doorzette) — dus 1 niet-gestegen meting
-        // is in dit smalle restpad al een betrouwbaar signaal (i.t.t. elders in de
-        // code, waar dat te gevoelig voor ruis zou zijn: hier heeft de commit-motor
-        // zelf al besloten dat het geen "echte" dosis meer is).
-        //
-        // Bewust GEEN afhankelijkheid van delta-target of IOB toegevoegd: de
-        // bedragen zijn hoe dan ook klein (0,13-0,44U per voorval in de backtest)
-        // en de data liet geen betrouwbaar verband zien tussen delta-target op het
-        // moment zelf en het risico op een hypo later in dezelfde episode (2 van de
-        // 3 hypo-gevallen in de backtest hadden juist een hoge, geen lage
-        // delta-target — vermoedelijk domineert de opgebouwde IOB van de hele
-        // episode, niet dit laatste restje).
-        //
-        // persistentOverrideActive expliciet uitgezonderd: die functie is bedoeld
-        // om juist door te gaan bij een vlakke, te hoge BG — dat mag deze veto niet
-        // raken.
-        if (!commandedDoseIsFromCommit &&
-            !persistentOverrideActive &&
-            mealSignal.state != MealState.NONE
-        ) {
-            commandedDose = fallbackTurnVeto(ctx, commandedDose, status)
-        }
-
-        // ─────────────────────────────────────────────
-        // 🎚️ TEMP OVERRIDE (11/09/2026) — zie kdoc bij FclTempOverrideSettings.kt
-        // Vaste, ENIGE plek waar de gebruikers-ingestelde tijdelijke op-/
-        // afschaling wordt toegepast: precies HIER, na het fallback-omslag-
-        // veto-blok en vóór alle veiligheidscontroles hieronder (reserve-pool,
-        // hypoProtection x2, topGuard, post-hypo-brake, IOB-plafond,
-        // piek-benadering-taper) — die blijven dus onverkort op de
-        // al-geschaalde waarde werken. Eén multiplicatie op commandedDose ->
-        // gegarandeerd proportioneel (bv. 50% geeft ~50% van wat anders
-        // gegeven zou zijn), geen los knopje her en der in de pijplijn.
-        // status() zet zelf de opgeslagen active-vlag terug op false zodra de
-        // volledige duur verstreken is (auto-expire) -- geen aparte
-        // "vergeten uit te zetten"-toestand mogelijk.
-        val tempOverrideStatus = FclTempOverrideSettings.status(context, now.millis)
-
-        // ── Override-regels bij afvlakkende stijging (16/10/2026) — zie OVR_* constanten ──
-        // Meting per maaltijd: hoogste recentDelta5m, afgeleverde portie, en het moment waarop de
-        // stijging begon af te vlakken (dan wordt de IOB onthouden voor het plafond verderop).
-        val ovrEpisodeKeyNow = mealEpisodeStartTime?.millis ?: 0L
-        if (ovrEpisodeKeyNow != ovrEpisodeKey) {
-            // De portie wordt meestal al afgeleverd VOOR de maaltijd-episode begint (key 0 -> nieuw):
-            // die telling moet dan blijven staan. Pas bij een ander episode (of tussen maaltijden
-            // zonder override, zie hieronder) begint hij opnieuw.
-            if (ovrEpisodeKey != 0L) ovrPortionDeliveredU = 0.0
-            ovrEpisodeKey = ovrEpisodeKeyNow
-            ovrPeakDelta5m = 0.0
-            ovrCeilArmedAt = null
-            ovrCeilIobU = 0.0
-        }
-        if (ovrEpisodeKeyNow == 0L && !tempOverrideStatus.active) ovrPortionDeliveredU = 0.0
-        ovrPeakDelta5m = maxOf(ovrPeakDelta5m, ctx.recentDelta5m)
-        val ovrMealMinutes = mealEpisodeStartTime
-            ?.let { org.joda.time.Minutes.minutesBetween(it, now).minutes } ?: 0
-        val ovrLateMeasurable = ovrEpisodeKeyNow != 0L &&
-            ovrMealMinutes >= OVR_LATE_MIN_MEAL_MIN &&
-            ovrPeakDelta5m >= OVR_LATE_MIN_PEAK_DELTA
-        val ovrRiseRatio = if (ovrLateMeasurable) ctx.recentDelta5m / ovrPeakDelta5m else 1.0
-        if (ovrLateMeasurable) {
-            if (ovrCeilArmedAt == null && ovrRiseRatio < OVR_CEIL_ARM_RATIO) {
-                ovrCeilArmedAt = now
-                ovrCeilIobU = ctx.input.currentIOB
-                status.append(
-                    "OVERRIDE PLAFOND GEZET: stijging ${"%.0f".format(ovrRiseRatio * 100)}% van de hoogste, " +
-                        "IOB ${"%.2f".format(ovrCeilIobU)}U → plafond " +
-                        "${"%.2f".format(ovrCeilIobU + maxOf(ovrCeilIobU * OVR_CEIL_ALLOWANCE_FRAC, OVR_CEIL_MIN_ALLOWANCE_U))}U\n"
-                )
-            } else if (ovrCeilArmedAt != null && ovrRiseRatio >= OVR_CEIL_DISARM_RATIO) {
-                ovrCeilArmedAt = null
-                status.append("OVERRIDE PLAFOND VERVALLEN: stijging weer ${"%.0f".format(ovrRiseRatio * 100)}% van de hoogste\n")
-            }
-        }
-
-        if (tempOverrideStatus.active && commandedDose > 0.0) {
-            val beforeTempOverride = commandedDose
-            // Factor boven 100% loopt af naar 100% (of naar 70% als er al een portie is gegeven) zodra
-            // de stijging afvlakt. Factor van 100% of lager blijft precies zoals ingesteld.
-            var ovrMul = tempOverrideStatus.effectiveMul
-            if (ovrMul > 1.0 && ovrLateMeasurable) {
-                val keep = smoothRamp(ovrRiseRatio, OVR_FADE_RATIO_FROM, OVR_FADE_RATIO_TO)
-                val low = if (ovrPortionDeliveredU >= OVR_FADE_MIN_PORTION_U) OVR_FADE_FLOOR_AFTER_PORTION else 1.0
-                if (keep < 0.999) {
-                    ovrMul = lerp(low, ovrMul, keep)
-                    status.append(
-                        "OVERRIDE FACTOR AFBOUW: stijging ${"%.0f".format(ovrRiseRatio * 100)}% van de hoogste → " +
-                            "${"%.0f".format(tempOverrideStatus.effectiveMul * 100)}%→${"%.0f".format(ovrMul * 100)}%\n"
-                    )
-                }
-            }
-            commandedDose *= ovrMul
-            doseCutTrace.mark("TEMP_OVERRIDE", commandedDose)
-            status.append(
-                "TEMP OVERRIDE: ${"%.2f".format(beforeTempOverride)}→${"%.2f".format(commandedDose)}U " +
-                    "(doel ${tempOverrideStatus.targetPct}%, effectief ${"%.0f".format(ovrMul * 100)}%, " +
-                    "nog ${tempOverrideStatus.remainingMinutes} min)\n"
-            )
-        }
-        // ── TEMP TARGET → DOSIS (07/10/2026, de gebruiker) ──────────────────────
-        // Hoog temp target = kleinere dosis, laag temp target = grotere dosis (alleen als de
-        // schakelaar "Dosering & gedrag" aan staat). Zie FclTempTargetDoseSettings. Dezelfde plek als
-        // de override-multiplier: vóór alle veiligheidsstappen, en NIET op de override-porties
-        // (die worden pas verderop opgeteld).
-        if (commandedDose > 0.0 && FclTempTargetDoseSettings.isEnabled(context)) {
-            val ttFactor = FclTempTargetDoseSettings.factor(
-                FclTempTargetDoseSettings.currentProfileTargetMmol(),
-                FclTempTargetDoseSettings.currentTempTargetMmol()
-            )
-            if (kotlin.math.abs(ttFactor - 1.0) > 0.005) {
-                val beforeTt = commandedDose
-                commandedDose *= ttFactor
-                doseCutTrace.mark("TEMP_TARGET_DOSE", commandedDose)
-                status.append(
-                    "TEMP TARGET DOSIS: ${"%.2f".format(beforeTt)}→${"%.2f".format(commandedDose)}U " +
-                        "(profiel ${"%.1f".format(FclTempTargetDoseSettings.currentProfileTargetMmol())}, " +
-                        "temp target ${"%.1f".format(FclTempTargetDoseSettings.currentTempTargetMmol() ?: 0.0)}, " +
-                        "factor ${"%.2f".format(ttFactor)})\n"
-                )
-            }
-        }
-        tempOverrideActiveThisCycle = tempOverrideStatus.active
-        tempOverrideTargetPctThisCycle = tempOverrideStatus.targetPct
-        tempOverrideEffectiveMulThisCycle = tempOverrideStatus.effectiveMul
-        tempOverrideRemainingMinThisCycle = tempOverrideStatus.remainingMinutes
-
-// ─────────────────────────────────────────────
-// 🟧 RESERVE POOL LOGIC
-// 1) Reset / TTL
-// 2) Controlled release
-// 3) Capture (stash)
-// ─────────────────────────────────────────────
-// 0) TTL + commit reset (houdbaarheid)
-        handleReserveResetAndTtl(
+        return MealCommitResult(
+            commandedDose = commandedDose,
+            commandedDoseIsFromCommit = commandedDoseIsFromCommit,
+            commitIntendedThisCycle = commitIntendedThisCycle,
             didCommitThisCycle = didCommitThisCycle,
-            now = now,
-            status = status
+            lateDecayMul = lateDecayMul
+        )
+    }
+
+    private class EarlyCorrectionsResult(
+        val accessLevel: DoseAccessLevel,
+        val boostBudgetAddedThisCycle: Double,
+        val early: EarlyDoseDecision,
+        val earlyFiredThisCycle: Boolean,
+        val earlyResetThisCycle: Boolean,
+        val finalDose: Double,
+        val hypoNoInsulinProjection: Double,
+        val overrideGateWeight: Double,
+        val postPeak: PostPeakSummary,
+        val recentCurveFitR2Min: Double,
+        val recentFrontloadSnapshot: Double,
+        val suppressForPeak: Boolean
+    )
+
+    /**
+     * Stage 2 of getAdvice: the early-dose and correction layers (brakes, hypo check, early floor).
+     * Moved without changes from getAdvice (v173 split). The golden test must stay at 0 differences.
+     */
+    private fun applyEarlyCorrections(
+        input: FCLvNextInput,
+        ctx: FCLvNextContext,
+        config: FCLvNextConfig,
+        mealSignal: MealSignal,
+        peak: PeakEstimate,
+        trend: TrendDecision,
+        zoneEnum: BgZone,
+        now: DateTime,
+        status: StringBuilder,
+        logRow: FCLvNextCsvLogRow,
+        bgHistory: List<Pair<DateTime, Double>>,
+        decidedDose: Double,
+        iobFactor: Double,
+        iobPower: Double,
+        stepDecelBrake: Double,
+        stagnationBoost: Double,
+        peakIobBoost: Double,
+        peakCategory: PeakCategory,
+        prePeakCommitWindow: Boolean
+    ): EarlyCorrectionsResult {
+        doseCutTrace.mark("START", decidedDose)
+        // 8/12/2026, experiment BIG_RISE_RELAX: gives back a part of the cut of the two brakes on a big rise. See BigRiseRelax.
+        val bigRiseBrake = bigRiseRelaxedBrake(ctx, iobFactor * stepDecelBrake, now.millis, status)
+        var finalDose =
+            (decidedDose * bigRiseBrake * config.doseStrengthMul)
+                .coerceAtLeast(0.0)
+        doseCutTrace.mark("IOB_STEP_BRAKE", finalDose)
+        // 15/11/2026, log only: what the IOB brake would be with the relative IOB cover (see IobRelativeLog).
+        logIobRelative(
+            context, ctx.iobRatio, ctx.input.currentIOB, ctx.deltaToTarget, ctx.slope, ctx.recentSlope,
+            peakIobBoost, config, iobPower, stepDecelBrake, iobRelaxWeightThisCycle, iobFactorOriginalThisCycle,
+            stepBrakeOriginalThisCycle
         )
 
+        if (mealSignal.state == MealState.NONE && ctx.acceleration > 0.2 && ctx.iobRatio >= 0.75) {
+            status.append("RISING IOB CAP → finalDose limited\n")
+            finalDose = minOf(finalDose, 0.6 * config.maxSMB)
+            doseCutTrace.mark("RISING_IOB_CAP", finalDose)
+        }
 
 
-        val hypoProj = hypoProtection(
+        // 6/12/2026 (de gebruiker): wie een positieve override start, eet. Dan vallen de lage-BG blokkades glijdend weg
+        // zodra de BG weer omhoog komt, zie OverrideGateRelax. Zonder positieve override is het gewicht 0.
+        val gateOverrideStatus = FclTempOverrideSettings.status(context, now.millis)
+        val overrideGateWeight = OverrideGateRelax.weight(
+            positiveOverride = gateOverrideStatus.active &&
+                (gateOverrideStatus.targetPct > 100 || FclTempOverrideSettings.isActiveExtraPositive(context)),
+            bgNow = ctx.input.bgNow,
+            recentDelta5m = ctx.recentDelta5m
+        )
+
+        var accessLevel = computeDoseAccessLevel(ctx, zoneEnum)
+        val mealAccessOverride =
+            mealSignal.state != MealState.NONE || prePeakCommitWindow
+        if (mealAccessOverride && accessLevel == DoseAccessLevel.BLOCKED && zoneEnum != BgZone.LOW) {
+            status.append("ACCESS OVERRIDE: meal-like in-range → MICRO_ONLY\n")
+            accessLevel = DoseAccessLevel.MICRO_ONLY
+        }
+
+        // v140 (09/10/2026): geen micro-dosis onder target kort na een lage waarde.
+        // 9/10 08:33 en 08:58: korte sensor-schommeling (4,5 -> 4,9 -> 5,3 -> 4,9) leek
+        // op het begin van een stijging en gaf 2x 0,15 U terwijl BG net laag was.
+        if (accessLevel == DoseAccessLevel.MICRO_ONLY &&
+            mealSignal.state != MealState.CONFIRMED &&
+            ctx.deltaToTarget < 0.0 &&
+            ctx.input.bgHistory.sortedBy { it.first.millis }.takeLast(MICRO_RECENT_LOW_READINGS)
+                .any { it.second <= MICRO_RECENT_LOW_MMOL }
+        ) {
+            status.append("MICRO GEBLOKKEERD: onder target en BG was de laatste 30 min <= ${MICRO_RECENT_LOW_MMOL}\n")
+            accessLevel = DoseAccessLevel.BLOCKED
+        }
+
+        // 6/12/2026: positieve override. De dosis-cap groeit glijdend mee met het gewicht (zie hieronder). Het niveau zelf
+        // is een categorie: de commit-route eist NORMAL. Vanaf NORMAL_ACCESS_FROM telt het als NORMAL.
+        if (overrideGateWeight >= OverrideGateRelax.NORMAL_ACCESS_FROM && accessLevel != DoseAccessLevel.NORMAL) {
+            status.append("ACCESS OVERRIDE: positieve override, BG komt omhoog ($accessLevel → NORMAL, gewicht ${"%.2f".format(overrideGateWeight)})\n")
+            accessLevel = DoseAccessLevel.NORMAL
+        }
+
+        status.append("DoseAccess=$accessLevel\n")
+
+
+// Universele caps als fractie van maxSMB
+        val microCap = OverrideGateRelax.accessCap(
+            maxOf(0.05, config.microCapFracOfMaxSmb * config.maxSMB), config.maxSMB, overrideGateWeight
+        )
+        val smallCap = OverrideGateRelax.accessCap(
+            maxOf(0.10, config.smallCapFracOfMaxSmb * config.maxSMB), config.maxSMB, overrideGateWeight
+        )
+        val blockedCap = OverrideGateRelax.accessCap(0.0, config.maxSMB, overrideGateWeight)
+
+        val accessCap = when (accessLevel) {
+            DoseAccessLevel.BLOCKED -> blockedCap
+            DoseAccessLevel.MICRO_ONLY -> microCap
+            DoseAccessLevel.SMALL -> smallCap
+            DoseAccessLevel.NORMAL -> Double.POSITIVE_INFINITY
+
+
+        }
+
+        when (accessLevel) {
+
+            DoseAccessLevel.BLOCKED -> {
+                if (blockedCap <= 0.0) {
+                    status.append("ACCESS BLOCKED → finalDose=0\n")
+                    finalDose = 0.0
+                    logRow.guardZoneLimited = true
+                } else if (finalDose > blockedCap) {
+                    status.append("ACCESS BLOCKED, positieve override: cap ${"%.2f".format(blockedCap)}\n")
+                    finalDose = blockedCap
+                    logRow.guardZoneLimited = true
+                }
+            }
+
+            DoseAccessLevel.MICRO_ONLY -> {
+                if (finalDose > microCap) {
+                    status.append("ACCESS MICRO cap ${"%.2f".format(microCap)}\n")
+                    finalDose = microCap
+                    logRow.guardZoneLimited = true
+                }
+            }
+
+            DoseAccessLevel.SMALL -> {
+                if (finalDose > smallCap) {
+                    status.append("ACCESS SMALL cap ${"%.2f".format(smallCap)}\n")
+                    finalDose = smallCap
+                    logRow.guardZoneLimited = true
+                }
+            }
+
+            DoseAccessLevel.NORMAL -> {
+                // geen beperking
+            }
+        }
+        doseCutTrace.mark("ACCESS_LEVEL", finalDose)
+
+
+// ─────────────────────────────────────────────
+// 📈 SUSTAINED RISE TRACKING
+// Bijhouden hoe lang slope al boven de drempel is.
+// Wordt doorgegeven aan computeEarlyDoseDecision als sustainScore-input.
+// ─────────────────────────────────────────────
+
+        val sustainSlopeMin = config.sustainedRiseSlopeMin  // drempel (bijv. 0.35)
+        val minutesSinceSustainUpdate = minutesSince(sustainedLastUpdateAt, now)
+            .coerceIn(0, 15).toDouble()  // max 15 min per stap (beschermt tegen lange pauzes)
+
+        if (ctx.slope >= sustainSlopeMin && ctx.slope > 0.0) {
+            // Slope boven drempel: tel op hoeveel tijd is verstreken
+            sustainedHighSlopeMinutes += minutesSinceSustainUpdate
+            // 15/08/2026 — zie kdoc bij VROEGE_STIJGING_ACCEL_DECLINE_FRACTION.
+            // Dezelfde levenscyclus als sustainedHighSlopeMinutes hierboven.
+            recentAccelPeakInRise = maxOf(recentAccelPeakInRise, ctx.acceleration)
+            recentSlopePeakInRise = maxOf(recentSlopePeakInRise, ctx.recentSlope)
+        } else {
+            // Slope gedaald onder drempel: reset teller
+            sustainedHighSlopeMinutes = 0.0
+            recentAccelPeakInRise = 0.0
+            recentSlopePeakInRise = 0.0
+        }
+        sustainedLastUpdateAt = now
+
+        // Veiligheidsreset: als IOB al hoog is, is de stijging vermoedelijk
+        // al gecompenseerd → sustained trigger niet meer zinvol
+        if (ctx.iobRatio >= 0.40) {
+            sustainedHighSlopeMinutes = 0.0
+            recentAccelPeakInRise = 0.0
+            recentSlopePeakInRise = 0.0
+        }
+
+// ─────────────────────────────────────────────
+// 🍽️➡️🍽️ NIEUWE-MAALTIJD TROG-DETECTIE (RONDE 33, 03/08/2026)
+// Zie de uitgebreide kdoc bij declineStreakMinutes hierboven voor de
+// volledige aanleiding en kalibratie. Houdt bij hoelang BG al aaneengesloten
+// daalt sinds de laatste "nieuwe maaltijd"-reset — dit is de trog-helft van
+// de twee-fasen-check (trog ÉN daarna een aantoonbaar steile nieuwe
+// stijging) die verderop, vlak vóór "val commitNr = episodeCommitCount + 1",
+// een volle reset mag afdwingen ook als de officiële episode-grens niet is
+// gehaald.
+        val minutesSinceDeclineUpdate = minutesSince(declineStreakLastUpdateAt, now)
+            .coerceIn(0, 15).toDouble()
+        val decliningNow =
+            ctx.recentSlope <= NIEUWE_MAALTIJD_DECLINE_SLOPE_MAX ||
+                ctx.recentDelta5m <= NIEUWE_MAALTIJD_DECLINE_DELTA5M_MAX
+        if (decliningNow) {
+            declineStreakPeakBg = maxOf(declineStreakPeakBg ?: ctx.input.bgNow, ctx.input.bgNow)
+            declineStreakMinutes += minutesSinceDeclineUpdate
+            if (declineStreakMinutes >= NIEUWE_MAALTIJD_DECLINE_MIN_MINUTES &&
+                (declineStreakPeakBg ?: 0.0) - ctx.input.bgNow >= NIEUWE_MAALTIJD_DECLINE_MIN_DROP
+            ) {
+                if (!nieuweMaaltijdTrogBevestigd) {
+                    status.append(
+                        "NIEUWE-MAALTIJD TROG BEVESTIGD: ${declineStreakMinutes.toInt()}m dalend, " +
+                            "${"%.2f".format((declineStreakPeakBg ?: 0.0) - ctx.input.bgNow)} mmol vanaf lokaal hoogtepunt\n"
+                    )
+                }
+                nieuweMaaltijdTrogBevestigd = true
+            }
+        } else if (ctx.recentSlope > 0.3) {
+            // Duidelijk weer stijgend: streak-tellers resetten (ruis-tolerantie —
+            // een enkel vlak/licht-stijgend punt breekt de streak NIET, dat zou
+            // een normale, wat grillige daling te snel laten resetten).
+            declineStreakMinutes = 0.0
+            declineStreakPeakBg = null
+        }
+        declineStreakLastUpdateAt = now
+
+// ─────────────────────────────────────────────
+// 📉 ACCELERATIE-TREND (decelereert de stijging, of houdt ze aan?)
+// Zie kdoc bij accelAtUncertainEntry/updateAccelDeclineSinceUncertain hierboven.
+// ─────────────────────────────────────────────
+
+        val accelDeclineSinceUncertain = updateAccelDeclineSinceUncertain(mealSignal.state, ctx.acceleration)
+        logRow.accelDeclineSinceUncertain = accelDeclineSinceUncertain
+
+        logRow.sustainedHighSlopeMinutes = sustainedHighSlopeMinutes
+
+// ─────────────────────────────────────────────
+// 🚀 EARLY DOSE CONTROLLER (move earlier in pipeline)
+// ─────────────────────────────────────────────
+
+        // Bereken alvast de no-insulin projectie voor de hypo-debt compensatie.
+        // De volledige hypoProtection check volgt later — dit is alleen de
+        // projectie zónder insuline, puur voor de veiligheidscheck in earlyBoost.
+        val hypoNoInsulinProjection = hypoProtection(
             ctx = ctx,
-            plannedDoseU = commandedDose,
+            plannedDoseU = 0.0,   // geen geplande dosis → pure trend-projectie
             effectiveISF = input.effectiveISF,
             config = config,
             mealSignal = mealSignal,
             overrideRelax = overrideGateWeight
+        ).projectedMinNoInsulin
+        // Elke cyclus loggen (los van de EXPLOSIVE_RISE-boost hieronder, die
+        // dit hergebruikt als veiligheidspoort) — puur diagnostisch, zie
+        // kdoc bij explosiveRiseFracThisCycle hierboven.
+        projectedMinNoInsulinThisCycle = hypoNoInsulinProjection
+
+        val early = computeEarlyDoseDecision(
+            ctx = ctx,
+            mealSignal = mealSignal,
+            peak = peak,
+            trend = trend,
+            bgZone = zoneEnum,
+            now = now,
+            config = config,
+            sustainedHighSlopeMinutes = sustainedHighSlopeMinutes,
+            accelDeclineSinceUncertain = accelDeclineSinceUncertain,
+            hypoProjectedMinNoInsulin = hypoNoInsulinProjection,
+            episodeHypoDebtU = episodeHypoDebtU,
+            sustainT1Strength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.T1_BOOST),
+            needFollowStrength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.EARLY_NEED_FOLLOW)
         )
-        logRow.hypoActive = hypoProj.active
-        logRow.hypoProjectedBg = hypoProj.projectedMin
-        logRow.hypoDebtU = episodeHypoDebtU  // schuld na eventuele opbouw deze cyclus
+        // EarlyBoostCap (2/11/2026): store the cycles in which the cap or the cover fade acted, for the CSV.
+        if (early.boostActive && (early.targetU < early.uncappedTargetU - 0.005 || early.coverWeight > 0.05)) {
+            EarlyBoostCap.addEvent(context, EarlyBoostCap.Event(now.millis, early.uncappedTargetU, early.capU, early.coverWeight))
+        }
+        // 10/12/2026, log only: the cycles in which EARLY_NEED_FOLLOW lowered the early target (see EarlyNeedFollow).
+        if (early.followCutU > EarlyNeedFollow.MIN_STORE_U) {
+            EarlyNeedFollow.addEvent(context, EarlyNeedFollow.Event(now.millis, early.followCutU, early.followShare))
+        }
+        // 15/11/2026, log only: the share of the T1 bonus in the early dose (see EarlyExperimentLog).
+        if (early.t1BonusU > 0.005) {
+            EarlyExperimentLog.addEvent(context, EarlyExperimentLog.Event(now.millis, early.t1BonusU, 0))
+        }
+        // Schrijf resterende schuld terug — de functie mag klasselid niet muteren
+        episodeHypoDebtU = early.remainingDebtU
+        status.append(early.reason + "\n")
 
-        val reserveReleaseBlocked = hypoProj.active
+        // Forceer early stage bij zeer snelle stijging
+        if (ctx.recentSlope >= 8.0 && earlyDose.stage == 0) {
+            earlyDose.stage = 1  // Forceer naar stage1
+            status.append("EARLY FORCED to stage1 (recentSlope=${"%.1f".format(ctx.recentSlope)})\n")
+        }
 
-        if (hypoProj.active) {
-            // RIGHT-SIZING (17/07/2026): i.p.v. commandedDose altijd naar 0
-            // te klappen zodra één horizon de drempel raakt, alleen het stuk
-            // weerhouden dat echt onveilig is (zie maxSafeDoseU bij hypoProtection()).
-            // Incident 16:47 (snack): een 4,39U-doel werd volledig geveto'd terwijl
-            // een substantieel kleiner deel al veilig was geweest.
-            val doseBefore = commandedDose
-            val safeDose = hypoProj.maxSafeDoseU.coerceIn(0.0, doseBefore)
+// candidate stage (zodat micro-hold early niet per ongeluk blokkeert)
+        val earlyStageCandidate = maxOf(earlyDose.stage, early.stageToFire)
 
-            // Bouw hypo-debt op over het WEERHOUDEN deel (was: de volle
-            // commandedDose — nu alleen wat na right-sizing nog ontbreekt).
-            // Alleen tellen tijdens een actieve episode (startBg bekend) zodat
-            // nacht-hypo's of correctie-blokkades niet worden meegeteld.
-            if (activeMealEpisodeId != -1L && doseBefore > safeDose) {
-                val debtIncrement = (doseBefore - safeDose).coerceIn(0.0, config.maxSMB)
-                episodeHypoDebtU = (episodeHypoDebtU + debtIncrement)
-                    .coerceAtMost(config.maxSMB * 2.0)  // absolute cap: nooit > 2× maxSMB
-                status.append(
-                    "HYPO DEBT: +${"%.2f".format(debtIncrement)}U " +
-                        "totaal=${"%.2f".format(episodeHypoDebtU)}U\n"
-                )
-            }
-
-            commandedDose = safeDose
-            status.append(
-                "${hypoProj.reason} → commandedDose " +
-                    "${"%.2f".format(doseBefore)}→${"%.2f".format(commandedDose)}U (right-sized)\n"
+// ── Micro-correction hold: niet drip-feeden als BG al daalt/vlak is ──
+        if (shouldBlockMicroCorrections(
+                ctx,
+                mealSignal,
+                peakCategory,
+                earlyStageCandidate,
+                peak,
+                config
             )
-            doseCutTrace.mark("HYPO_PROTECTION", commandedDose)
+        ) {
+            status.append(
+                "HoldCorrections: slope=${"%.2f".format(ctx.slope)} accel=${"%.2f".format(ctx.acceleration)} " +
+                    "delta=${"%.2f".format(ctx.deltaToTarget)} → finalDose=0\n"
+            )
+            finalDose = 0.0
+            doseCutTrace.mark("HOLD_CORRECTIONS", finalDose)
         }
 
 
-// 1) Release rule: als reserve bestaat en trend draait weer omhoog → geef gecontroleerd vrij
-        if (reservedInsulinU > 0.0) {
+        val episodeMinutesForPostPeak =
+            mealEpisodeStartTime?.let {
+                org.joda.time.Minutes.minutesBetween(it, now).minutes
+            } ?: 999
 
-            val risingAgain =
-                ctx.recentDelta5m >= 0.06 || ctx.recentSlope >= 0.20
+        // ── SensorBlip: BG-history bijhouden en streak tellen ────────────
+        // Ringebuffer: bewaar laatste 3 ruwe BG-waarden
+        if (recentBgHistory.size >= 3) recentBgHistory.removeFirst()
+        recentBgHistory.addLast(ctx.input.bgNow)
 
-            val safeToRelease =
-                !reserveReleaseBlocked &&
-                    ctx.acceleration >= 0.0 &&
-                    ctx.input.bgNow >= 4.8 &&
-                    ctx.consistency >= config.minConsistency
+        // Zie kdoc bij recentCurveFitR2History (declaratie hierboven).
+        // recentCurveFitR2HistorySkipNext (08/09/2026, de gebruiker): de
+        // allereerste meting ná een clear() telt bewust niet mee — die is per
+        // definitie nog gebaseerd op te weinig punten om iets over sensor-ruis
+        // te zeggen, en zou anders de vroege-stijging-reset onnodig 1-2 cycli
+        // vertragen. Zie kdoc bij de declaratie hierboven.
+        if (recentCurveFitR2HistorySkipNext) {
+            recentCurveFitR2HistorySkipNext = false
+        } else {
+            if (recentCurveFitR2History.size >= 5) recentCurveFitR2History.removeFirst()
+            recentCurveFitR2History.addLast(ctx.curveFitR2)
+        }
+        val recentCurveFitR2Min = recentCurveFitR2History.minOrNull() ?: ctx.curveFitR2
+
+        // bgRising3Cycles: alle 3 recentste delta's positief (elke meting hoger dan vorige)
+        // Fallback: als de deque nog niet vol is (bijv. na sensor-gap of episode-reset),
+        // gebruik dan recentSlope als proxy — een zeer snelle stijging is nooit een blip.
+        val bgRising3Cycles = when {
+            recentBgHistory.size >= 3 ->
+                recentBgHistory[1] > recentBgHistory[0] &&
+                    recentBgHistory[2] > recentBgHistory[1]
+            recentBgHistory.size == 2 ->
+                // Deque net opgebouwd na gap: twee stijgende metingen én snelle stijging
+                recentBgHistory[1] > recentBgHistory[0] && ctx.recentSlope >= 3.0
+            else ->
+                // Slechts één meting: vertrouw op recentSlope (>= 5 = zeker geen blip)
+                ctx.recentSlope >= 5.0
+        }
+
+        // Extra blip-guard: bij een zeer snelle stijging (> 0.8 mmol in 5 min) is het
+        // biologisch onmogelijk dat dit een sensorblip is — schepijs/snelle koolhydraten
+        // geven wel degelijk deze stijgsnelheid. Blip-detectie uitschakelen.
+        val explosiveRise = ctx.recentDelta5m >= 0.80
+
+        // blipBaseCondition voorberekening (zelfde logica als in evaluatePostPeak)
+        val blipBaseNow = ctx.slope <= -0.30 &&
+            ((ctx.recentSlope >= 1.50) || (ctx.recentDelta5m >= 0.20))
+        if (blipBaseNow && !bgRising3Cycles && !explosiveRise) sensorBlipStreakCount++
+        else sensorBlipStreakCount = 0
+        saveSensorBlipStreakCount(context, sensorBlipStreakCount)
+
+        // v142: "hoog zonder te dalen" -- zie kdoc bij highPlateauSince.
+        run {
+            val bgNowPlateau = ctx.input.bgNow
+            val refReading = ctx.input.bgHistory.sortedBy { it.first.millis }.lastOrNull {
+                now.millis - it.first.millis >= HIGH_PLATEAU_LOOKBACK_MIN * 60_000L - 150_000L
+            }
+            val notFalling = refReading == null || bgNowPlateau >= refReading.second - HIGH_PLATEAU_FALL_TOLERANCE_MMOL
+            if (ctx.deltaToTarget >= HIGH_PLATEAU_MIN_DELTA_MMOL && notFalling) {
+                if (highPlateauSince == null) highPlateauSince = now
+            } else {
+                highPlateauSince = null
+            }
+            val plateauMin = highPlateauSince?.let { minutesSince(it, now) } ?: 0
+            val timeFrac = smooth01((plateauMin - HIGH_PLATEAU_TIME_START_MIN) / HIGH_PLATEAU_TIME_RAMP_MIN)
+            val heightFrac = smooth01((ctx.deltaToTarget - HIGH_PLATEAU_MIN_DELTA_MMOL) / HIGH_PLATEAU_HEIGHT_RAMP_MMOL)
+            highPlateauFracThisCycle = timeFrac * heightFrac
+
+            // v150: langzame stijging bij lage IOB, zie kdoc bij slowRiseWeightThisCycle.
+            val slowRiseRef = ctx.input.bgHistory.sortedBy { it.first.millis }.lastOrNull {
+                now.millis - it.first.millis >= SLOW_RISE_WINDOW_MIN * 60_000L - 150_000L
+            }
+            slowRiseWeightThisCycle = if (slowRiseRef == null) 0.0 else {
+                val riseOverWindow = bgNowPlateau - slowRiseRef.second
+                val riseFrac = smooth01((riseOverWindow - SLOW_RISE_START_MMOL) / SLOW_RISE_RAMP_MMOL)
+                val heightFracSlow = smooth01((ctx.deltaToTarget - SLOW_RISE_HEIGHT_START) / SLOW_RISE_HEIGHT_RAMP)
+                val lowIobFrac = 1.0 - smooth01((ctx.iobRatio - SLOW_RISE_IOB_START) / SLOW_RISE_IOB_RAMP)
+                // Niet meer stijgend (laatste 5 min): gewicht loopt geleidelijk naar 0.
+                val stillRisingFrac = smooth01((ctx.recentDelta5m + 0.05) / 0.10)
+                riseFrac * heightFracSlow * lowIobFrac * stillRisingFrac
+            }
+            if (slowRiseWeightThisCycle > 0.05) {
+                status.append("LANGZAME STIJGING: gewicht=${"%.2f".format(slowRiseWeightThisCycle)}\n")
+            }
+            if (highPlateauFracThisCycle > 0.05) {
+                status.append(
+                    "HOOG PLATEAU: ${plateauMin} min boven target+${"%.0f".format(HIGH_PLATEAU_MIN_DELTA_MMOL)} zonder dalen, " +
+                        "gewicht=${"%.2f".format(highPlateauFracThisCycle)}\n"
+                )
+            }
+
+            // Plateau-houden: hoogste IOB van de laatste HOLD_PEAK_WINDOW_MIN minuten bijhouden en
+            // het gewicht berekenen. Zie kdoc bij plateauHoldBoostThisCycle.
+            val holdIobNow = ctx.input.currentIOB
+            if (plateauHoldPeakAt == null ||
+                minutesSince(plateauHoldPeakAt, now) > HOLD_PEAK_WINDOW_MIN ||
+                holdIobNow >= plateauHoldPeakIob
+            ) {
+                plateauHoldPeakIob = holdIobNow
+                plateauHoldPeakAt = now
+            }
+            val holdNeedMmol = ctx.deltaToTarget
+            val holdCover = if (holdNeedMmol > 0.3 && ctx.input.effectiveISF > 0.0)
+                holdIobNow * ctx.input.effectiveISF * CoverIsf.factor(ctx.input.bgNow, ctx.input.targetBG) / holdNeedMmol
+            else Double.MAX_VALUE
+            val holdNeedFactor = smooth01((holdNeedMmol - HOLD_NEED_START_MMOL) / HOLD_NEED_RAMP_MMOL)
+            val holdCoverFactor = 1.0 - smooth01((holdCover - HOLD_COVER_START) / HOLD_COVER_RAMP)
+            val holdRiseFactor = smooth01((ctx.recentDelta5m - HOLD_RISE_START_DELTA5M) / HOLD_RISE_RAMP_DELTA5M)
+            plateauHoldBoostThisCycle = if (ctx.recentDelta5m <= -0.05) 0.0
+            else highPlateauFracThisCycle * holdNeedFactor * holdCoverFactor * (0.5 + 0.5 * holdRiseFactor)
+            if (plateauHoldBoostThisCycle > 0.05) {
+                status.append(
+                    "PLATEAU-HOUDEN: gewicht=${"%.2f".format(plateauHoldBoostThisCycle)} " +
+                        "(plateau=${"%.2f".format(highPlateauFracThisCycle)} need=${"%.1f".format(holdNeedFactor)} " +
+                        "dekking=${"%.1f".format(holdCover)}x piek-IOB=${"%.2f".format(plateauHoldPeakIob)})\n"
+                )
+            }
+        }
+
+        tempOverrideRelaxesPeakBrake = FclTempOverrideSettings.status(context, now.millis).let { st ->
+            st.active && (st.targetPct > 100 || FclTempOverrideSettings.isActiveExtraPositive(context))
+        }
+        val postPeak = evaluatePostPeak(
+            ctx, mealSignal, peak, now, config,
+            episodeMinutesForPostPeak,
+            sensorBlipStreak = sensorBlipStreakCount,
+            bgRising3Cycles  = bgRising3Cycles || explosiveRise,
+            prevRecentSlope  = prevRecentSlopeForBrake,
+            prevBrakeActive  = peakBrakeWasActiveLastCycle,
+            prevRawDecel     = prevRawDecelForBrake,
+            prevRecentDelta5m = prevRecentDelta5mForBrake,
+            iobRatioForBrake  = iobRelaxBrakeRatio(ctx)
+        )
+        status.append(postPeak.reason + "\n")
+        // bijwerken voor de volgende cyclus (computePeakBrake deceleratie-signaal +
+        // hysterese-status, 17/07/2026 + persistentie-status, 01/08/2026 +
+        // delta5mDecelerating, 17/09/2026)
+        prevRecentSlopeForBrake = ctx.recentSlope
+        peakBrakeWasActiveLastCycle = postPeak.peakBrake.reason != "NONE"
+        prevRawDecelForBrake = postPeak.peakBrake.rawDecelSignal
+        prevRecentDelta5mForBrake = ctx.recentDelta5m
+
+        // ✅ NIEUW: early reset zodra afremmen/omkeer start
+        val earlyResetThisCycle = maybeResetEarlyOnDecel(ctx, peak, now, status)
+
+        val suppressForPeak = postPeak.suppress
+
+        // Sensor-blip guard (3-laags discriminator)
+        if (postPeak.sensorBlip) {
+            status.append(
+                "SENSOR-BLIP GUARD: slope=${"%.2f".format(ctx.slope)} " +
+                    "recentSlope=${"%.2f".format(ctx.recentSlope)} " +
+                    "streak=$sensorBlipStreakCount/2 → finalDose=0\n"
+            )
+            finalDose = 0.0
+            doseCutTrace.mark("SENSOR_BLIP", finalDose)
+        } else if (blipBaseNow) {
+            // Blip-conditie aanwezig maar opgeheven door discriminator
+            status.append(
+                "SENSOR-BLIP LIFTED: streak=$sensorBlipStreakCount " +
+                    "bgRising3=$bgRising3Cycles → dosering toegestaan\n"
+            )
+        }
 
 
-            if (risingAgain && safeToRelease) {
+// ─────────────────────────────────────────────
+// 🍽️ MICRO RAMP (earlier IOB, no commit)
+// ─────────────────────────────────────────────
+        val microRamp = computeMicroRamp(ctx, config, peak)
+        status.append(microRamp.reason + "\n")
 
-                // per cycle: max "extra" reserve die we willen toestaan
-                val perCycleCap = (config.maxSMB * RESERVE_RELEASE_CAP_FRAC).coerceAtLeast(0.05)
+        if (
+            microRamp.active &&
+            !suppressForPeak &&
+            !postPeak.lockout &&
+            // 19/09/2026, de gebruiker: peakBrake.hardBrake is (opnieuw) een
+            // daadwerkelijke oorzaak van postPeak.lockout (zie evaluatePostPeak()),
+            // dus !postPeak.lockout dekt dit inmiddels al af. Expliciet hier
+            // herhaald als extra, redundante vrijwaring: deze DOSIS-VERHOGENDE
+            // micro-ramp mag NOOIT aanslaan in de hardBrake-regio, ook niet als
+            // een toekomstige wijziging aan lockout dat verband ooit weer losmaakt.
+            !postPeak.peakBrake.hardBrake
+        ) {
+            // Respecteer ACCESS-cap (MICRO_ONLY/SMALL/NORMAL)
+            val microCapped = minOf(microRamp.microU, accessCap)
 
-                // ✅ NIET stapelen bovenop een nieuwe commandedDose:
-                // release alleen als er headroom is t.o.v. perCycleCap
-                val headroom = (perCycleCap - commandedDose).coerceAtLeast(0.0)
+            if (microCapped > 0.0 && finalDose < microCapped) {
+                status.append(
+                    "MICRO APPLY (${microRamp.tier}): ${"%.2f".format(finalDose)}→${"%.2f".format(microCapped)}U\n"
+                )
+                finalDose = microCapped
+            }
+        }
+        doseCutTrace.mark("MICRO_RAMP", finalDose)
 
-                val releaseU = minOf(reservedInsulinU, headroom)
 
-                if (releaseU > 0.0) {
-                    val before = commandedDose
-                    commandedDose += releaseU
+        // ─────────────────────────────────────────────
+        // 🟡 PRE-MEAL RISE MICRO-FLOOR (laatste vangnet)
+        // ─────────────────────────────────────────────
+        val preMealFloor = preMealRiseFloorU(
+            ctx = ctx,
+            mealSignal = mealSignal,
+            bgZone = zoneEnum,
+            suppressForPeak = suppressForPeak,
+            stagnationActive = (stagnationBoost > 0.0),
+            accessLevel = accessLevel,
+            maxBolus = config.maxSMB,
+            config = config
+        )
 
-                    reservedInsulinU -= releaseU
-                    reserveActionThisCycle = "RELEASE"
-                    reserveDeltaThisCycle -= releaseU
+        if (preMealFloor > 0.0 && finalDose < preMealFloor) {
+            status.append(
+                "PRE-MEAL FLOOR: ${"%.2f".format(finalDose)}→${"%.2f".format(preMealFloor)}U\n"
+            )
+            finalDose = preMealFloor
+        }
+        doseCutTrace.mark("PRE_MEAL_FLOOR", finalDose)
 
-                    if (reservedInsulinU <= 1e-9) {
-                        reservedInsulinU = 0.0
-                        reserveAddedAt = null
-                        reserveCause = null
-                    }
-
-                    status.append(
-                        "RESERVE RELEASE: +${"%.2f".format(releaseU)}U " +
-                            "cmd ${"%.2f".format(before)}→${"%.2f".format(commandedDose)}U " +
-                            "remain=${"%.2f".format(reservedInsulinU)}U " +
-                            "cause=${reserveCause}\n"
-                    )
+// ── Trajectory damping: continu remmen o.b.v. BG / IOB / slope / accel ──
+        // 07/11/2026 (de gebruiker, 20:27: BG 16,3, slope 5, dosis 0): de oude harde absorption-regel
+        // is gradueel gemaakt. Gewicht 0..1, dosis x (1 - gewicht). Een steile stijging ver boven
+        // target laat de blokkade geleidelijk los.
+        val absorptionBlockW = AbsorptionBlockWeight.calculate(
+            inAbsorptionWindow = isInAbsorptionWindow(now, config),
+            acceleration = ctx.acceleration,
+            iobRatio = ctx.iobRatio,
+            consistency = ctx.consistency,
+            slope = ctx.slope,
+            deltaToTarget = ctx.deltaToTarget
+        )
+        if (shouldHardBlockTrajectory(
+                ctx,
+                mealSignal,
+                earlyStageCandidate,
+                peak,
+                now,
+                config
+            )
+        ) {
+            status.append("Trajectory HARD BLOCK → finalDose=0\n")
+            finalDose = 0.0
+            doseCutTrace.mark("TRAJECTORY_HARD_BLOCK", finalDose)
+            logRow.trajectoryHardBlock = true
+        } else {
+            val fastLaneDip = (ctx.recentDelta5m <= -0.06 || ctx.recentSlope <= -0.20)
+            val trajFactor =
+                if (earlyStageCandidate > 0 && !fastLaneDip && !suppressForPeak && !postPeak.sensorBlip) {
+                    status.append("Trajectory BYPASS (earlyStage=$earlyStageCandidate)\n")
+                    1.0
                 } else {
-                    status.append(
-                        "RESERVE RELEASE SKIP: no headroom " +
-                            "(cmd=${"%.2f".format(commandedDose)} cap=${"%.2f".format(perCycleCap)} " +
-                            "remain=${"%.2f".format(reservedInsulinU)}U cause=${reserveCause})\n"
-                    )
+                    trajectoryDampingFactor(ctx, mealSignal, zoneEnum, config, peak, suppressForPeak)
                 }
 
-            } else {
+
+            val before = finalDose
+            finalDose *= trajFactor * (1.0 - absorptionBlockW)
+            logRow.trajectoryFactor = trajFactor * (1.0 - absorptionBlockW)
+            logRow.trajectoryHardBlock = absorptionBlockW >= 0.999
+            if (absorptionBlockW > 0.001) {
+                status.append("ABSORPTIE-BLOK gewicht=${"%.2f".format(absorptionBlockW)}\n")
+            }
+            status.append(
+                "TrajectoryFactor=${"%.2f".format(trajFactor)} " +
+                    "${"%.2f".format(before)}→${"%.2f".format(finalDose)}U\n"
+            )
+        }
+        doseCutTrace.mark("TRAJECTORY_DAMPING", finalDose)
+
+
+        if (early.active && early.targetU > accessCap) {
+            status.append("EARLY capped by ACCESS (${accessLevel})\n")
+        }
+        // ===============================================================================
+
+
+        var earlyFiredThisCycle = false  // wordt true als early floor deze cyclus vuurt
+        var boostBudgetAddedThisCycle = 0.0  // v141: wat deze cyclus aan episodeBoostBudgetU is toegevoegd
+// Apply early floor AFTER dampers (maar vóór cap/commit)
+// ✅ NIET toepassen als we al aan het afremmen zijn (accel < 0)
+        // Snapshot vóór deze cyclus' eigen frontload-update: de geboost
+        // maxSMB-cap hieronder moet reageren op wat er AL was gegeven door
+        // eerdere fires (elk mechanisme, laatste RECENT_FRONTLOAD_WINDOW_MIN
+        // minuten), niet op de fire die nu net wordt berekend (kip-ei).
+        // 28/07/2026 (herzien): was episodeBoostBudgetU (alleen
+        // EarlyBoost-fires) — nu recentFrontloadBudget() (elk mechanisme,
+        // kort-lopend), zie kdoc bij recentFrontloadDoseU hierboven.
+        val recentFrontloadSnapshot = recentFrontloadBudget(now)
+        if (
+            early.active &&
+            early.targetU > 0.0 &&
+            ctx.acceleration >= 0.0 &&
+            !suppressForPeak &&
+            !postPeak.sensorBlip &&
+            !earlyResetThisCycle
+        ) {
+
+            val accessCappedEarly = minOf(early.targetU, accessCap)
+            var cappedEarly = accessCappedEarly
+
+            // Late re-entry: vloer afbouwen als de stijging al afvlakt (zie LATE_REENTRY_*).
+            val lateReentryMinutes = mealEpisodeStartTime?.let {
+                org.joda.time.Minutes.minutesBetween(it, now).minutes
+            } ?: 0
+            if ((reentryActiveThisCycle || isReentrySignal(ctx, now, config)) &&
+                lateReentryMinutes >= LATE_REENTRY_MIN_MEAL_MIN
+            ) {
+                val lateWeight = smoothRamp(
+                    ctx.recentDelta5m, LATE_REENTRY_DELTA5M_FROM, LATE_REENTRY_DELTA5M_TO
+                )
+                if (lateWeight < 0.99) {
+                    val beforeLate = cappedEarly
+                    cappedEarly *= lateWeight
+                    status.append(
+                        "LATE RE-ENTRY: vloer ${"%.2f".format(beforeLate)}→${"%.2f".format(cappedEarly)}U " +
+                            "(Δ5m=${"%.2f".format(ctx.recentDelta5m)} gewicht=${"%.0f".format(lateWeight * 100)}%)\n"
+                    )
+                }
+            }
+
+            if (accessCappedEarly < early.targetU) {
                 status.append(
-                    "RESERVE HOLD: remain=${"%.2f".format(reservedInsulinU)}U " +
-                        "(recentΔ5m=${"%.2f".format(ctx.recentDelta5m)} " +
-                        "recentSlope=${"%.2f".format(ctx.recentSlope)} " +
-                        "accel=${"%.2f".format(ctx.acceleration)} " +
-                        "cause=${reserveCause})\n"
+                    "EARLY capped by ACCESS ($accessLevel): " +
+                        "${"%.2f".format(early.targetU)}→${"%.2f".format(accessCappedEarly)}U\n"
                 )
             }
 
+            val before = finalDose
+            finalDose = maxOf(finalDose, cappedEarly)
+            doseCutTrace.mark("EARLY_FLOOR", finalDose)
+
+            earlyDose.stage = maxOf(earlyDose.stage, early.stageToFire)
+            earlyDose.lastFireAt = now
+            earlyDose.lastConfidence = early.confidence
+            // Tel boosted commits mee zodat earlyBoostMaxCommits gerespecteerd wordt
+            if (config.earlyBoostFactor > 1.0 + 1e-9 &&
+                early.confidence >= config.earlyBoostMinConfidence) {
+                earlyDose.boostCommitCount++
+            }
+            // Budget bijhouden voor de late-commit-decay (07/07/2026, de gebruiker — herzien).
+            //
+            // WAS: alleen het EarlyBoost-toeschrijfbare deel (boostExtraU) telde mee.
+            // Zodra EarlyBoost zelf stopte met bijdragen (bijv. earlyBoostMaxCommits
+            // bereikt), stopte deze teller met groeien — óók als er via de
+            // basis-energieformule of highBgContinuation gewoon insuline bleef
+            // toegediend. Gevolg, teruggevonden in de praktijkdata: bij episodes met
+            // 5-6 commits na elkaar bleef effectiveDecay/lateDecayMul steken op
+            // ongeveer hetzelfde niveau — vrijwel geen afname tussen de eerste en
+            // de laatste commit, ook al bleef er in totaal veel insuline bijkomen.
+            //
+            // NU: telt de VOLLEDIGE, daadwerkelijk toegediende dosis deze cyclus
+            // (finalDose), ongeacht welk mechanisme 'm veroorzaakte — zodat de
+            // afbouw altijd een compleet beeld heeft van "hoeveel is er al gegeven".
+            if (finalDose > 0.01) {
+                episodeBoostBudgetU += finalDose
+                boostBudgetAddedThisCycle = finalDose
+                status.append(
+                    "BOOST BUDGET +${"%.2f".format(finalDose)}U " +
+                        "→ totaal=${"%.2f".format(episodeBoostBudgetU)}U\n"
+                )
+            }
+
+            // Early floor telt als 'commit 1' voor de decay-teller:
+            // latere commit-path bolussen zijn dan commitNr ≥ 2 → decay actief
+            if (finalDose > before) {
+                episodeCommitCount++
+                episodeCommitWeightSum += CommitDecayRelease.commitWeight(finalDose, config.maxSMB)
+                earlyFiredThisCycle = true
+                // Onthoud tijdstip en grootte voor post-boost TBR-continuatie
+                lastEarlyBoostAt = now
+                lastEarlyBoostDoseU = finalDose
+            }
+
+            status.append(
+                "EARLY FLOOR: ${"%.2f".format(before)}→${"%.2f".format(finalDose)}U\n"
+            )
+        } else if (early.active && early.targetU > 0.0 && earlyResetThisCycle) {
+            status.append("EARLY FLOOR skipped (early reset this cycle)\n")
+        } else if (early.active && early.targetU > 0.0 && (suppressForPeak || postPeak.sensorBlip)) {
+            status.append("EARLY FLOOR skipped (postPeak suppress/sensorBlip)\n")
         }
 
 
-// 2) Capture rule: als we nu willen doseren, maar top/dip-condities → stash in reserve
+        return EarlyCorrectionsResult(
+            accessLevel = accessLevel,
+            boostBudgetAddedThisCycle = boostBudgetAddedThisCycle,
+            early = early,
+            earlyFiredThisCycle = earlyFiredThisCycle,
+            earlyResetThisCycle = earlyResetThisCycle,
+            finalDose = finalDose,
+            hypoNoInsulinProjection = hypoNoInsulinProjection,
+            overrideGateWeight = overrideGateWeight,
+            postPeak = postPeak,
+            recentCurveFitR2Min = recentCurveFitR2Min,
+            recentFrontloadSnapshot = recentFrontloadSnapshot,
+            suppressForPeak = suppressForPeak
+        )
+    }
+
+
+    /**
+     * Stage 3 (persist and early confirm): the persistent correction loop, the early confirm impulse and the absolute max SMB cap.
+     * Moved out of `getAdvice` without any change in behavior (the golden test must show 0 differences).
+     */
+    private fun applyPersistAndMaxSmbCap(
+        ctx: FCLvNextContext,
+        now: DateTime,
+        config: FCLvNextConfig,
+        early: EarlyDoseDecision,
+        peak: PeakEstimate,
+        trend: TrendDecision,
+        logRow: FCLvNextCsvLogRow,
+        status: StringBuilder,
+        finalDoseIn: Double,
+        earlyFiredThisCycle: Boolean,
+        recentFrontloadSnapshot: Double
+    ): PersistStageResult {
+        var finalDose = finalDoseIn
+        // ─────────────────────────────────────────────
+        // 🟦 PERSISTENT CORRECTION LOOP (dag + nacht)
+        // ─────────────────────────────────────────────
+        // 17/07/2026: lineair gemengd i.p.v. harde dag/nacht-knip —
+        // zie kdoc bij FCLvNextInput.nightTransitionFraction. Dag=1.7, nacht=1.5.
+        val baseMinDelta =
+            1.7 + ctx.input.nightTransitionFraction * (1.5 - 1.7)
+
+        val baseConfirmCycles = 2
+        val pMul = config.persistentAggressionMul
+        val effectiveMinDelta = (baseMinDelta / pMul).coerceIn(0.8, baseMinDelta)
+        val effectiveConfirmCycles = (baseConfirmCycles / pMul).roundToInt().coerceAtLeast(1)
+
+        val persistResult = persistCtrl.tickAndMaybeFire(
+            tsMillis = now.millis,
+            bgMmol = ctx.input.bgNow,
+            targetMmol = ctx.input.targetBG,
+            deltaToTarget = ctx.deltaToTarget,
+            slope = ctx.slope,
+            accel = ctx.acceleration,
+            consistency = ctx.consistency,
+            iob = ctx.input.currentIOB,
+            iobRatio = ctx.iobRatio,
+
+            maxBolusU = config.maxSMB,
+
+            // 29/09/2026 (de gebruiker) — voor de plateau-na-piek-poort in
+            // PersistentCorrectionController, zie kdoc daar bij plateauConfirm.
+            recentSlope = ctx.recentSlope,
+            recentDelta5m = ctx.recentDelta5m,
+
+            minDeltaToTarget = effectiveMinDelta,
+            stableSlopeAbs = config.persistentSlopeAbs,
+            stableAccelAbs = config.persistentAccelAbs,
+            minConsistency = 0.45,
+            confirmCycles = effectiveConfirmCycles,
+
+            minDoseU = 0.05,
+            iobRatioHardStop = 0.45,
+
+            // v142: grotere dosis en kortere cooldown naarmate de BG langer hoog blijft zonder te dalen.
+            plateauBoost = highPlateauFracThisCycle
+        )
+
+        // ── V-learner input + CSV-diagnostiek: log ELKE cyclus (21/09/2026,
+        // de gebruiker) ────────────────────────────────────────────────────
+        // WAS: alleen als active==true. Aanleiding: een 2+ uur durend
+        // Bg-plateau (7:54-10:04) bleef vrijwel onbehandeld, en vanuit de
+        // hoofd-CSV was niet te zien of/hoe vaak de persistent controller
+        // daar bevestigde — de "building (x/y)"-cycli (nog niet lang genoeg
+        // aaneengesloten) werden helemaal niet gelogd, dus het opbouwen en
+        // terugzakken van persistentCounter was onzichtbaar. Nu altijd
+        // loggen (ook active=false) zodat een volgend vergelijkbaar plateau
+        // direct te herleiden is via de nieuwe persist_* kolommen in de
+        // hoofd-CSV (zie kdoc bij FCLPersistEventEntity en csvHeader() in
+        // FCLCycleLogRepository.kt). De V-learner zelf blijft ongewijzigd:
+        // die groepeert op active==true en negeert de rest vanzelf.
+        cycleLogRepository.logPersistEvent(
+            app.aaps.plugins.aps.openAPSFCL.vnext.persist.FCLPersistEventEntity(
+                timestampMs       = now.millis,
+                bgMmol            = ctx.input.bgNow,
+                targetMmol        = ctx.input.targetBG,
+                deltaToTarget     = ctx.deltaToTarget,
+                slope             = ctx.slope,
+                iobRatio          = ctx.iobRatio,
+                accel             = ctx.acceleration,
+                consistency       = ctx.consistency,
+                fired             = persistResult.fired,
+                doseU             = persistResult.doseU,
+                cooldownLeft      = persistResult.cooldownLeft,
+                persistentCounter = persistResult.persistentCounter,
+                escalationFactor  = persistResult.escalationFactor,
+                active            = persistResult.active,
+                reason            = persistResult.reason,
+                effectiveMinDelta = effectiveMinDelta,
+                stableSlopeAbs    = config.persistentSlopeAbs,
+                vExtraAtFire      = app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.DFLearner
+                    .getVExtra(context)
+            )
+        )
+
+
+        if (persistResult.active ) {
+            status.append("PERSIST: ${persistResult.reason}\n")
+
+            if (persistResult.fired) {
+                finalDose = persistResult.doseU
+                status.append(
+                    "PERSIST APPLY: finalDose=${"%.2f".format(finalDose)}U\n"
+                )
+            } else {
+                finalDose = 0.0
+                status.append("PERSIST HOLD: finalDose=0\n")
+            }
+            doseCutTrace.mark("PERSIST", finalDose)
+        }
+
+
+        // 🔒 markeer dat persistent de leiding heeft
+        val persistentOverrideActive = persistResult.active
+
+        if (persistentOverrideActive) {
+            status.append(
+                "PERSIST MODE: HARD (cooldown=${persistResult.cooldownLeft})\n"
+            )
+        }
+
+
+
+
+        // ─────────────────────────────────────────────
+        // ⚡ EARLY CONFIRM IMPULSE (bridges early → commit)
+        // ─────────────────────────────────────────────
+        val earlyConfirm =
+            !earlyConfirmDone &&
+                earlyDose.stage >= 2 &&                 // we hadden al een early boost
+                (trend.state == TrendState.RISING_CONFIRMED) &&     // <-- nieuw: harde gate
+                ctx.slope >= 1.0 &&                     // duidelijke stijging
+                ctx.acceleration >= 0.20 &&             // versnelling bevestigd
+                ctx.deltaToTarget >= 2.0 &&             // echt boven target
+                ctx.iobRatio <= 0.45 &&                 // nog ruimte
+                ctx.consistency >= config.minConsistency &&
+                peak.state != PeakPredictionState.CONFIRMED
+
+        if (earlyConfirm) {
+            val impulse =
+                (0.6 * config.maxSMB)
+                    .coerceAtLeast(0.3)
+                    .coerceAtMost(config.maxSMB)
+
+            val before = finalDose
+            finalDose = maxOf(finalDose, impulse)
+            doseCutTrace.mark("EARLY_CONFIRM", finalDose)
+
+            earlyConfirmDone = true
+
+            status.append(
+                "EARLY-CONFIRM IMPULSE: slope=${"%.2f".format(ctx.slope)} " +
+                    "accel=${"%.2f".format(ctx.acceleration)} → " +
+                    "${"%.2f".format(before)}→${"%.2f".format(finalDose)}U\n"
+            )
+        }
+
+
+        // ─────────────────────────────────────────────
+        // 8️⃣ Absolute max SMB cap
+        // ─────────────────────────────────────────────
+        // EarlyBoost cap: als earlyBoost actief was en gevuurd heeft in deze cyclus,
+        // mag finalDose oplopen tot maxSMB × earlyBoostFactor.
+        // Zonder deze uitzondering heeft earlyBoostFactor nul effect — de ongebooste
+        // target zit al dicht bij maxSMB en de cap pakt de verhoging er direct af.
+        // Veiligheidsgrens: nooit meer dan maxSMB × 1.8, en alleen als iobRatio < 0.35.
+        //
+        // Budget-afbouw (17/06-incident): zonder correctie kreeg een TWEEDE
+        // fire binnen dezelfde episode (13:50 en 14:15, 25 min uit elkaar)
+        // opnieuw de volle 1.8× ruimte, ook al was de eerste fire net
+        // gegeven. Bij een korte, niet-aanhoudende stijging (snoep/drop)
+        // stapelde dit tot een te grote totale dosis. De eerste fire in een
+        // episode behoudt de volle 1.8× (recentFrontloadSnapshot=0);
+        // naarmate er de laatste RECENT_FRONTLOAD_WINDOW_MIN minuten al een
+        // grote dosis is gegeven (via eerdere fires, elk mechanisme), boogt
+        // de extra ruimte geleidelijk af richting de normale maxSMB. Bij
+        // budget >= 0.5×maxSMB is de escape dicht.
+        //
+        // LET OP — bewuste afweging, geen garantie: vergelijkbare episodes
+        // met meerdere grote, legitieme boost-fires komen wel degelijk voor
+        // (bv. 11/06 14:00, vrijwel identieke curve/uitkomst als het 17/06-
+        // incident, zonder gemeld probleem). Deze taper raakt zulke
+        // episodes ook — dat is een geaccepteerd risico, geen blinde vlek.
+        // Divisor 0.5× (i.p.v. een agressievere 0.3×) is bewust gekozen om
+        // de impact op de eerste 1-2 vervolgfires te beperken; de eerste
+        // fire in elke episode blijft altijd volledig ongewijzigd.
+        // 28/07/2026 (herzien): gebruikt nu recentFrontloadSnapshot
+        // (kort-lopend, elk mechanisme) i.p.v. episodeBoostBudgetUSnapshot
+        // (cumulatief, alleen EarlyBoost) — zie kdoc bij recentFrontloadDoseU.
+        val boostBudgetTaper =
+            (1.0 - recentFrontloadSnapshot / (config.maxSMB.coerceAtLeast(0.01) * 0.5)).coerceIn(0.0, 1.0)
+        val effectiveMaxSmb = if (
+            early.boostActive &&
+            earlyFiredThisCycle &&
+            config.earlyBoostFactor > 1.01 &&
+            ctx.iobRatio < 0.35
+        ) {
+            val boostedCap = minOf(config.maxSMB * config.earlyBoostFactor, config.maxSMB * 1.8)
+            // Lerp tussen normale cap (taper=0) en volle boosted cap (taper=1)
+            config.maxSMB + (boostedCap - config.maxSMB) * boostBudgetTaper
+        } else {
+            config.maxSMB
+        }
+
+        if (finalDose > effectiveMaxSmb) {
+            val boosted = effectiveMaxSmb > config.maxSMB
+            status.append(
+                "Cap maxSMB ${"%.2f".format(finalDose)} → ${"%.2f".format(effectiveMaxSmb)}U" +
+                    (if (boosted) " (earlyBoost verhoogd, budgetTaper=${"%.2f".format(boostBudgetTaper)})" else "") + "\n"
+            )
+            finalDose = effectiveMaxSmb
+            logRow.guardMaxSmbLimited = !boosted  // alleen markeren als normale cap
+            doseCutTrace.mark("MAX_SMB_CAP", finalDose)
+        }
+
+        return PersistStageResult(finalDose, persistResult, persistentOverrideActive)
+    }
+
+    /** The long-hang factor of the night plateau card (0 to 1) and the shortfall (mmol/L) behind it. */
+    private class NightHang(val factor: Double, val shortfallMmol: Double)
+
+    /**
+     * Keeps the IOB and the given insulin of this cycle, and calculates the long-hang factor of the night plateau card:
+     * has the BG stayed high for longer than the IOB and the ISF say it should? See NightPlateau. The factor is 0 until the memory
+     * holds the IOB of 90 minutes ago.
+     */
+    private fun nightHang(input: FCLvNextInput, nowMs: Long): NightHang {
+        val cycleHours = 5.0 / 60.0
+        val given = input.realDeliveredBolusU +
+            (input.realDeliveredBasalU - input.profileBasalUH * cycleHours).coerceAtLeast(0.0)
+        hangIobSamples.addLast(HangIobSample(nowMs, input.currentIOB, given))
+        while (hangIobSamples.isNotEmpty() && nowMs - hangIobSamples.first().tsMs > 150L * 60_000L) hangIobSamples.removeFirst()
+
+        val thenMs = nowMs - NightPlateau.SHORTFALL_WINDOW_MIN * 60_000L
+        val tolerance = 8L * 60_000L
+        val iobThen = hangIobSamples.minByOrNull { abs(it.tsMs - thenMs) }?.takeIf { abs(it.tsMs - thenMs) <= tolerance }
+            ?: return NightHang(0.0, 0.0)
+        val bgThen = input.bgHistory.minByOrNull { abs(it.first.millis - thenMs) }
+            ?.takeIf { abs(it.first.millis - thenMs) <= tolerance }?.second ?: return NightHang(0.0, 0.0)
+        val givenSince = hangIobSamples.filter { it.tsMs > iobThen.tsMs }.sumOf { it.givenU }
+        val shortfall = NightPlateau.shortfall(bgThen, input.bgNow, iobThen.iob, input.currentIOB, givenSince, input.effectiveISF)
+
+        val levelFrom = nowMs - NightPlateau.LEVEL_WINDOW_MIN * 60_000L
+        val lastHour = input.bgHistory.filter { it.first.millis >= levelFrom }.map { it.second } + input.bgNow
+        val lowestDev = lastHour.min() - input.targetBG
+        val riseMs = nowMs - NightPlateau.RISE_WINDOW_MIN * 60_000L
+        val bgRiseStart = input.bgHistory.minByOrNull { abs(it.first.millis - riseMs) }
+            ?.takeIf { abs(it.first.millis - riseMs) <= tolerance }?.second ?: return NightHang(0.0, shortfall)
+        val factor = NightPlateau.hangFactor(shortfall, lowestDev, input.bgNow - bgRiseStart)
+        return NightHang(factor, shortfall)
+    }
+
+    /**
+     * Meal episode tracking: starts and ends an episode, resets the episode state and the decay memory.
+     * Moved out of `getAdvice` without any change in behavior (the golden test must show 0 differences).
+     */
+    private fun trackMealEpisode(
+        input: FCLvNextInput,
+        ctx: FCLvNextContext,
+        mealSignal: MealSignal,
+        now: DateTime,
+        status: StringBuilder
+    ) {
+        val episodeTrigger =
+            mealSignal.state != MealState.NONE ||
+                peakEstimator.active
+
+// START nieuwe episode
+        if (episodeTrigger && activeMealEpisodeId == -1L) {
+
+            mealEpisodeCounter += 1
+            activeMealEpisodeId = mealEpisodeCounter
+            saveEpisodeCounter(mealEpisodeCounter)   // persistent — overleeft herstart
+            mealEpisodeStartTime = now
+            mealEpisodeStartBg = ctx.input.bgNow
+            episodeCommitCount = 0
+            episodeCommitWeightSum = 0.0
+            episodeBoostBudgetU = 0.0
+            // 16/08/2026: episodeAigfBPct/Result/WakeOverlapFrac NIET meer
+            // hier resetten — component B is nu continu, zie HERONTWERP-kdoc
+            // bij lastSmoothedAigfBPct.
+            episodeAigfBFrozen = false
+            episodePeakCommitU = 0.0
+            lastKnownLateDecayMul = 1.0
+            lastKnownCommitDoseFinalU = 0.0
+            episodeHypoDebtU = 0.0
+            postHypoBrakeActive = false
+            postHypoBrakeBg = 0.0
+            postHypoBrakeArmedAt = null
+            postHypoBrakeArmedByRecentLow = false
+            episodePeakRecentSlope = 0.0
+            rapidDecelLocked = false
+            rapidDecelConfirm = 0
+            vroegeStijgingBevestigdUsedThisEpisode = false
+            vroegeStijgingBevestigdSinds = null
+            vroegeStijgingFalseStreak = 0
+            episodeAnyRealDeliveryDone = false
+            episodeAnyRealDeliverySinceReentry = true
+            plateauSinceVroegeStijging = false
+            episodeCumulativeCommandedU = 0.0
+            episodeMaxDeltaTargetSoFar = 0.0
+            doseRatioElevatedSinceAt = null
+            // RONDE 33 (03/08/2026) — nieuwe-maaltijd trog-detectie hoort bij
+            // dezelfde episode-levenscyclus als de twee velden hierboven.
+            declineStreakMinutes = 0.0
+            declineStreakPeakBg = null
+            nieuweMaaltijdTrogBevestigd = false
+            lastNieuweMaaltijdResetAt = null
+
+            status.append("MEAL EPISODE START id=$activeMealEpisodeId\n")
+
+            // Activity-logger callback (fire-and-forget, mag nooit dosering blokkeren)
+            try {
+                onEpisodeStarted?.invoke(
+                    activeMealEpisodeId,
+                    ctx.input.bgNow,
+                    input.targetBG,
+                    ctx.iobRatio,
+                    input.currentIOB,
+                    input.isNight,
+                    input.externalBolusU
+                )
+            } catch (_: Exception) { /* stil falen */ }
+        }
+
+// EINDE episode
+        if (!episodeTrigger && activeMealEpisodeId != -1L) {
+
+            status.append("MEAL EPISODE END id=$activeMealEpisodeId\n")
+
+            activeMealEpisodeId = -1
+            mealEpisodeStartTime = null
+            mealEpisodeStartBg = null
+            // Aggressie-geheugen (zie kdoc bij MEAL_AGGRESSION_GRACE_MINUTES)
+            // hoort niet te overleven na een ECHT einde van de episode --
+            // in de praktijk is dit meestal toch al verlopen (de grace-window
+            // is korter dan de meeste episode-einde-gaten), maar expliciet
+            // opruimen hier maakt het makkelijker te auditen.
+            lastHighMealAggressionA = 0.0
+            lastHighMealAggressionAt = null
+            episodeCommitCount = 0
+            episodeCommitWeightSum = 0.0
+            episodeBoostBudgetU = 0.0
+            // 16/08/2026: episodeAigfBPct/Result/WakeOverlapFrac NIET meer
+            // hier resetten — component B is nu continu, zie HERONTWERP-kdoc
+            // bij lastSmoothedAigfBPct.
+            episodeAigfBFrozen = false
+            episodePeakCommitU = 0.0
+            lastKnownLateDecayMul = 1.0
+            lastKnownCommitDoseFinalU = 0.0
+            episodeHypoDebtU = 0.0
+            postHypoBrakeActive = false
+            postHypoBrakeBg = 0.0
+            postHypoBrakeArmedAt = null
+            postHypoBrakeArmedByRecentLow = false
+            episodePeakRecentSlope = 0.0
+            rapidDecelLocked = false
+            rapidDecelConfirm = 0
+            vroegeStijgingBevestigdUsedThisEpisode = false
+            vroegeStijgingBevestigdSinds = null
+            vroegeStijgingFalseStreak = 0
+            episodeAnyRealDeliveryDone = false
+            episodeAnyRealDeliverySinceReentry = true
+            plateauSinceVroegeStijging = false
+            episodeCumulativeCommandedU = 0.0
+            episodeMaxDeltaTargetSoFar = 0.0
+            doseRatioElevatedSinceAt = null
+            // RONDE 33 (03/08/2026) — nieuwe-maaltijd trog-detectie hoort bij
+            // dezelfde episode-levenscyclus als de twee velden hierboven.
+            declineStreakMinutes = 0.0
+            declineStreakPeakBg = null
+            nieuweMaaltijdTrogBevestigd = false
+            lastNieuweMaaltijdResetAt = null
+        }
+
+        // v142: afbouw resetten na 15 min zonder maaltijd en met weinig IOB, ook als de
+        // episode zelf nog open staat (bijvoorbeeld door peakEstimator.active). Zie kdoc bij noMealSince.
+        if (mealSignal.state == MealState.NONE) {
+            if (noMealSince == null) noMealSince = now
+        } else {
+            noMealSince = null
+        }
+        val noMealMinutes = noMealSince?.let { minutesSince(it, now) } ?: 0
+        if (noMealMinutes >= AFBOUW_RESET_NONE_MIN &&
+            ctx.input.currentIOB < AFBOUW_RESET_MAX_IOB_U &&
+            (episodeCommitCount > 0 || lastKnownLateDecayMul < 0.999 || episodeBoostBudgetU > 0.0 || episodePeakCommitU > 0.0)
+        ) {
+            status.append(
+                "AFBOUW RESET: ${noMealMinutes} min geen maaltijd, IOB ${"%.2f".format(ctx.input.currentIOB)} U " +
+                    "(teller=$episodeCommitCount, late_decay=${"%.2f".format(lastKnownLateDecayMul)})\n"
+            )
+            episodeCommitCount = 0
+            episodeCommitWeightSum = 0.0
+            episodeBoostBudgetU = 0.0
+            episodePeakCommitU = 0.0
+            lastKnownLateDecayMul = 1.0
+            lastKnownCommitDoseFinalU = 0.0
+        }
+
+        // ── Maaltijdtype update (elke cyclus tijdens episode) ─────────────
+        if (activeMealEpisodeId != -1L && mealEpisodeStartTime != null) {
+            val minSinceStart = org.joda.time.Minutes.minutesBetween(mealEpisodeStartTime, now).minutes
+        }
+    }
+
+    /**
+     * Afterload guard: scales the dose down late in a meal (future IOB drop, high IOB late wave, late second wave,
+     * big commit just before, AIGF). Returns the new dose. Moved out of `getAdvice` without any change in behavior.
+     */
+    private fun applyAfterloadGuard(
+        ctx: FCLvNextContext,
+        peak: PeakEstimate,
+        logRow: FCLvNextCsvLogRow,
+        status: StringBuilder,
+        now: DateTime,
+        doseIn: Double,
+        lastBigCommitAtSnapshot: DateTime?,
+        lastBigCommitDoseSnapshot: Double,
+        aigfEnabled: Boolean,
+        aigfSmoothedAPct: Double
+    ): Double {
+        var commandedDose = doseIn
         if (commandedDose > 0.0) {
 
-            // Alleen relevant in “meal-like” situaties (waar jij dit vooral wil)
-            val mealLikeForReserve =
-                mealSignal.state != MealState.NONE ||
-                    prePeakCommitWindow ||
-                    earlyDose.stage > 0
+            // Laag 1: futureDrop60 guard
+            // futureDrop60 is in mmol/L (deltaIob * effectiveISF).
+            // Drempel: 0.56 mmol (= 10 mg/dL equivalent).
+            // Bereik: 0.80 mmol span (0.56-1.36 mmol) met max 80% reductie.
+            // Steile curve: bij fd60=0.99 mmol (typische piek) al 57% reductie.
+            // Vloer 20%: nooit meer dan 80% reductie zodat er altijd een kleine
+            // correctiedosis mogelijk blijft bij echte tweede gang.
+            // Normale frontload heeft fd60 < 0.10 mmol → guard volledig inactief.
+            val futureDrop60Mmol = peak.futureDrop60   // in mmol/L
+            // iob_ratio bepaalt hoe sterk de fd60 guard actief is:
+            //   iob_r < 0.50: frontload nog volop nodig → guard inactief
+            //   iob_r 0.50-0.65: overgang → guard gradueel actief
+            //   iob_r > 0.65: genoeg insuline aan boord → guard volledig actief
+            // Dit onderscheidt correctie: bij episode 1 (iob_r 0.62-0.83)
+            // remt de guard terecht, bij episode 2 met lage iob_r (0.47-0.56)
+            // laat de guard de frontload vrij.
+            val fd60IobFactor: Double = when {
+                ctx.iobRatio < 0.50 -> 0.0
+                ctx.iobRatio <= 0.65 -> (ctx.iobRatio - 0.50) / 0.15
+                else -> 1.0
+            }
+            // Slope-demper: als BG nog fors stijgt is de futureDrop60 voorspelling
+            // wel correct (IOB gáát de BG doen dalen), maar die daling komt PAS
+            // nadat de BG zijn piek heeft bereikt. Ondertussen moet het systeem nog
+            // kunnen doseren. De guard wordt daarom deels opgeschort bij actieve stijging:
+            //   slope >= 3.0 mmol/h → guard op 30% (BG stijgt harder dan insuline werkt)
+            //   slope >= 2.0 mmol/h → guard op 55%
+            //   slope >= 1.0 mmol/h → guard op 80%
+            //   slope < 1.0         → guard volledig actief (BG stabiel/dalend)
+            // Achtergrond 28/06/2026: bij de maaltijden van 25–28 juni remde
+            // de guard al op 0.43–0.65 terwijl BG met 5–8 mmol/h steeg naar 12–14 mmol.
+            // De guard combineert dan met late_decay_mul=0.10 en commitIobFactor=0.22 tot
+            // een effectieve dosis van <0.05U op het commit-pad — de EarlyBoost is dan
+            // de enige route, maar die stopt bij commit 4 (iobRatio > 0.50).
+            val slopeAfterloadDemper = when {
+                ctx.slope >= 3.0 -> 0.30
+                ctx.slope >= 2.0 -> 0.55
+                ctx.slope >= 1.0 -> 0.80
+                else             -> 1.0
+            }
+            val effectiveFd60IobFactor = fd60IobFactor * slopeAfterloadDemper
 
-            // Niet stashen als we in harde stijging zitten
-            val strongRisingNow =
-                ctx.recentDelta5m >= 0.10 || ctx.recentSlope >= 0.45
-
-            // A) klassieke false-dip / korte terugval
-            val shortTermDip =
-                (ctx.recentDelta5m <= -0.06 || ctx.recentSlope <= -0.20) &&
-                    ctx.acceleration <= 0.0 &&
-                    ctx.consistency >= config.minConsistency
-
-            // 🟠 NIEUW: topvorming zonder dip (zoals 09:42 / 09:48)
-            val peakTopForming =
-                peak.state == PeakPredictionState.WATCHING &&
-                    ctx.acceleration <= -0.02 &&                 // afremmen begint
-                    ctx.iobRatio >= 0.35 &&                       // al insuline aan boord
-                    predictedPeak >= ctx.input.bgNow + 0.6 &&    // piek ligt nog boven ons
-                    ctx.consistency >= config.minConsistency
-
-
-            // B) ✅ TOPVORMING / "net over de top" situatie (jouw issue rond 09:42 / 09:48):
-            // - relatief hoge IOB
-            // - accel zwakt af (maar je bent nog niet per se dalend)
-            // - nog boven target
-            val topForming =
-                ctx.iobRatio >= 0.60 &&
-                    ctx.acceleration <= 0.10 &&
-                    ctx.deltaToTarget >= 1.2 &&
-                    ctx.consistency >= config.minConsistency &&
-                    ctx.recentSlope <= 0.35          // ✅ short-term stijging moet al “weg” zijn
-
-
-            val postPeakNoStash = postPeak.noStash
-            if (postPeakNoStash) {
-                status.append("POSTPEAK → NO-STASH window\n")
+            val futureDrop60Scale: Double = if (futureDrop60Mmol <= 8.0 || effectiveFd60IobFactor == 0.0) {
+                1.0
+            } else {
+                val baseReductie = when {
+                    futureDrop60Mmol <= 12.0 -> ((futureDrop60Mmol - 8.0) / 4.0) * 0.40
+                    else -> (0.40 + ((futureDrop60Mmol - 12.0) / 8.0) * 0.40).coerceAtMost(0.80)
+                }
+                (1.0 - baseReductie * effectiveFd60IobFactor).coerceAtLeast(0.20)
             }
 
-            // C) ✅ NIEUW (10/09/2026, analyse gebruiker n.a.v. 19:39-incident): ruwe
-            // bg al niet meer gestegen, ondanks een commit. AANLEIDING: de bestaande
-            // FALLBACK-OMSLAG-VETO hierboven (ruwe-bg-check) geldt bewust alleen voor
-            // NIET-commit-doses (!commandedDoseIsFromCommit) — een commit is een
-            // grotere, "bevestigde" beslissing, dus die veto raakt hem expres niet.
-            // Maar geen van de bestaande postpeak/reserve-remmen (commitFactor,
-            // tailSuppress, preCommitTop, sensorBlip, peakIobBrake, shortTermDip,
-            // peakTopForming, topForming hierboven) is gebouwd voor een BESCHEIDEN
-            // stijging met lage iobRatio en een nog-niet-WATCHING piekschatter — ze
-            // vereisen allemaal ofwel hoge iobRatio, ofwel een al bevestigde piek,
-            // ofwel een al-negatieve gladgestreken trend.
+            // Laag 1b: tijdelijke verzwaring direct na een grote commit
             //
-            // Concreet, 19:39 (eigen csv, v112): committedDose=3,44U, door
-            // hypoProtection() teruggebracht naar 1,04U (iobRatio=0,19, peak_state=
-            // IDLE, recentSlope/recentDelta5m nog zwak positief) — maar de RUWE bg
-            // was al gedaald (6,4→6,2). Geen van bovenstaande condities (A/B) ving
-            // dit. Gevolg: bg zakte ~40 min later naar 3,8 mmol met nog 1,48U IOB.
+            // Achtergrond (17/06-incident): een korte, scherpe stijging
+            // (snoep/drop) gaf in twee opeenvolgende cycli 4.69U + 2.60U.
+            // Op het moment van de tweede dosis was futureDrop60 nog maar
+            // net over de 8.0-drempel gekomen (de IOB-sprong van de eerste
+            // dosis was nog vers), waardoor laag 1 maar 11% afremde — te
+            // weinig om de stapeling te voorkomen. Analyse van 51 historische
+            // episodes toonde geen betrouwbaar vroeg kinematisch signaal om
+            // zo'n korte, "lege" stijging te onderscheiden van een echte
+            // maaltijd op het moment zelf — daarom grijpt deze laag niet in
+            // op basis van curve-vorm, maar puur op recente dosis-grootte:
+            // vlak na een forse commit is voorzichtigheid altijd verstandig,
+            // ongeacht de oorzaak van de stijging.
             //
-            // OPLOSSING: i.p.v. een harde veto (zoals bij de niet-commit-variant)
-            // wordt het bedrag hier — net als bij A/B hierboven — in de reserve
-            // pool gestashed. Mocht dit toch sensorruis blijken en de bg alsnog
-            // fors doorstijgen, dan geeft de bestaande RELEASE-regel (risingAgain-
-            // check, verderop) dit bedrag vanzelf over de eerstvolgende cycli weer
-            // vrij — niets extra's nodig voor dat scenario.
-            //
-            // Bewust beperkt tot commandedDoseIsFromCommit: voor het niet-commit-pad
-            // bestaat de hardere FALLBACK-OMSLAG-VETO al hierboven, dus die gevallen
-            // zijn hier altijd al 0,00 en deze check is daar een no-op.
-            val rawBgAlreadyTurnedOnCommit =
-                if (commandedDoseIsFromCommit) {
-                    val sortedBg = ctx.input.bgHistory.sortedBy { it.first.millis }
-                    if (sortedBg.size >= 2) {
-                        val bgNowRaw = sortedBg[sortedBg.size - 1].second
-                        val bgPrevRaw = sortedBg[sortedBg.size - 2].second
-                        bgNowRaw <= bgPrevRaw + 0.001
-                    } else false
-                } else false
+            // Werking: binnen ~10 min (2 cycli) na een commit >= 1.5U wordt
+            // dezelfde fd60-curve als laag 1 toegepast, maar met een lagere
+            // bodem (max 90% reductie i.p.v. 80%) — kortdurend en zelf-
+            // beperkend, want zodra het venster verstrijkt of futureDrop60
+            // weer onder 8.0 zakt is deze laag net als laag 1 inactief.
+            // Normale, doorlopende maaltijden met geleidelijk oplopende IOB
+            // raken deze laag niet: die houden futureDrop60 doorgaans onder
+            // de 8.0-drempel totdat het venster al verstreken is.
+            val minutesSinceLastBigCommit = lastBigCommitAtSnapshot?.let {
+                org.joda.time.Minutes.minutesBetween(it, now).minutes
+            } ?: 999
+            val postBigCommitActive =
+                lastBigCommitDoseSnapshot >= 1.5 && minutesSinceLastBigCommit in 0..10
+            val postBigCommitScale: Double = if (postBigCommitActive && futureDrop60Mmol > 8.0 && fd60IobFactor > 0.0) {
+                val baseReductie = when {
+                    futureDrop60Mmol <= 12.0 -> ((futureDrop60Mmol - 8.0) / 4.0) * 0.40
+                    else -> (0.40 + ((futureDrop60Mmol - 12.0) / 8.0) * 0.40).coerceAtMost(0.80)
+                }
+                (1.0 - baseReductie * fd60IobFactor * 1.5).coerceAtLeast(0.10)
+            } else 1.0
+            if (postBigCommitActive && postBigCommitScale < 0.999) {
+                status.append(
+                    "POST-COMMIT REM ×${"%.2f".format(postBigCommitScale)} " +
+                        "(${minutesSinceLastBigCommit}min na ${"%.2f".format(lastBigCommitDoseSnapshot)}U, fd60=${"%.1f".format(futureDrop60Mmol)})\n"
+                )
+            }
 
-            // stash-conditie: dip OF topvorming, maar niet tijdens sterke hernieuwde
-            // stijging — OF ruwe-omslag-op-commit, die bewust WEL door strongRisingNow
-            // heen mag. Reden: strongRisingNow leunt zelf op recentSlope/recentDelta5m
-            // — exact de gladgestreken signalen die bij het 19:39-incident nog
-            // (zwak) positief waren terwijl de ruwe bg al gedaald was. Zou
-            // rawBgAlreadyTurnedOnCommit ook aan !strongRisingNow gekoppeld worden,
-            // dan ving de nieuwe check precies dit incident alsnog niet — de ruwe
-            // meting is hier het meer directe, autoritaire signaal (zelfde aanname
-            // als bij de bestaande FALLBACK-OMSLAG-VETO hierboven, die om dezelfde
-            // reden ook geen smoothed-trend-vrijwaring heeft).
-            val shouldStash =
-                !postPeakNoStash &&
-                    mealLikeForReserve &&
-                    (
-                        (shortTermDip || peakTopForming || topForming) && !strongRisingNow ||
-                            rawBgAlreadyTurnedOnCommit
+            // Laag 2: hoge IOB + late fase guard
+            val minutesSinceEpisode = mealEpisodeStartTime?.let {
+                org.joda.time.Minutes.minutesBetween(it, now).minutes
+            } ?: 0
+            // Tijdsgrens 40 min: remmen zodra maaltijdcurve begint af te vlakken
+            val isLatePhase = minutesSinceEpisode > 40
+            // Drempel 0.70: ook bij iob_ratio 0.70-0.79 al licht remmen
+            val highIobLateWaveScale: Double = if (isLatePhase && ctx.iobRatio > 0.70) {
+                val excess = (ctx.iobRatio - 0.70) / 0.30   // 0..1 over bereik 0.70-1.00
+                1.0 - (excess * 0.60).coerceIn(0.0, 0.60)   // max 60% reductie
+            } else 1.0
+
+            // Laag 2b: late tweede golf — onafhankelijk van actuele iobRatio
+            //
+            // Achtergrond (12/06-episode): na een eerste piek+daling kan de
+            // IOB tussentijds uitwerken (iob_ratio terug naar ~0.10) terwijl
+            // de BG vervolgens een TWEEDE keer stijgt door dezelfde
+            // (vetrijke) maaltijd. Laag 2 grijpt dan niet in omdat
+            // iobRatio > 0.70 niet gehaald wordt — het systeem "ziet" een
+            // frisse episode en geeft een volle frontload-dosis, die samen
+            // met de net-uitgewerkte IOB-rest overshoot en een late hypo
+            // veroorzaakt.
+            //
+            // Laag 2b kijkt daarom alleen naar minutesSinceEpisode, los van
+            // iobRatio: hoe langer de episode al loopt, hoe meer een nieuwe
+            // forse dosis wordt teruggeschaald. Tussen 90-180 min loopt de
+            // reductie lineair op tot max 60%; binnen 90 min (normale
+            // episodes) is deze laag volledig inactief.
+            //
+            // GAT (2/9-incident, v92): de piek-episode (peakEstimator/
+            // activeMealEpisodeId) sluit pas als er ÉÉN cyclus is met zowel
+            // mealSignal.state==NONE als een écht vlak plateau (exit-
+            // voorwaarde B bij peakEstimator vereist |slope|<0.20). Een
+            // normale na-maaltijd-daling is per definitie hellend, niet
+            // vlak — bij een maaltijdritme van 1,5-2u loopt de daling van de
+            // ene maaltijd in de praktijk vaak door tot de volgende alweer
+            // een nieuwe stijging inzet, zonder dat de episode ooit sluit.
+            // Gevolg: twee (of meer) volledig losse, gewone maaltijden delen
+            // dan ongewild dezelfde, steeds ouder wordende episode, en de
+            // tweede/derde maaltijd wordt door laag 2b afgeremd alsof het
+            // een late golf van de EERSTE maaltijd is, terwijl het gewoon
+            // een verse, aparte maaltijd is. Concreet voorval: maaltijd
+            // 18:44 (2/9) zat al 194 min in een episode die in werkelijk-
+            // heid van een eerdere, allang afgeronde maaltijd om 15:54
+            // stamde; een 1,09U-commit werd hierdoor tot 0,44U afgeknepen.
+            //
+            // FIX: vereis, naast de duur, ook `episodePeakCommitU > 0.0` —
+            // dat veld wordt uitsluitend verankerd door een commit die zelf
+            // al ≥PEAK_ANCHOR_THRESHOLD_FRAC (75%) van maxSMB was (zie kdoc
+            // daar), dus al bevestigd bewijs dat dít een substantiële
+            // maaltijd betreft, niet alleen "het duurt al lang". Bij het
+            // 2/9-incident stond episodePeakCommitU nog op 0,00 — er was
+            // nog nooit een grote commit in die episode geweest. Steekproef
+            // over de volledige week 26/8-2/9 (alle clusters met episode
+            // >100 min): bij gevallen met een reeds verankerde grote commit
+            // (bijv. 26/8 22:34, 3,91U; 29/8 17:04, 3,52U) blijft laag 2b nu
+            // gewoon actief — precies het 12/06-scenario waar hij voor
+            // gebouwd is. Bij gevallen zonder verankerde commit (bijv. 1/9
+            // 03:19 nachtepisode, en de 2/9-episode van dit incident) stond
+            // episodePeakCommitU op 0,00 en wordt laag 2b nu terecht over-
+            // geslagen. Overige episode-state (episodeCommitCount, hypo-
+            // schuld, taper-anker, trickle-gate uit v91) blijft ongewijzigd
+            // — alleen deze ene afterload-laag krijgt de extra voorwaarde.
+            //
+            // 07/11/2026 (de gebruiker, 19:12-20:17): de leeftijd van de OUDE episode gaf ook een
+            // NIEUWE stijging in die episode een korting tot 40%. Nu gradueel gemaakt: de korting
+            // vervaagt met NewRiseWeight (stijging vanaf het dal van het laatste uur x huidige helling).
+            // Een echte staart (geen nieuwe stijging) houdt dezelfde korting als voorheen.
+            val newRiseWeightLate = NewRiseWeight.calculate(
+                ctx.input.bgNow,
+                ctx.input.bgHistory
+                    .filter { it.first.millis >= now.millis - NewRiseWeight.WINDOW_MIN * 60_000L }
+                    .map { it.second },
+                ctx.recentSlope
+            )
+            val lateSecondWaveScale: Double = if (minutesSinceEpisode > 90 && episodePeakCommitU > 0.0) {
+                val frac = ((minutesSinceEpisode - 90).toDouble() / 90.0).coerceAtMost(1.0)
+                1.0 - frac * 0.60 * (1.0 - newRiseWeightLate)
+            } else 1.0
+
+            // ── AIGF-reductie als extra afterload-laag (14/07/2026) ──────
+            // Alleen actief als AIGF>100 (gevoeliger, minder insuline nodig).
+            // Bewust in DEZE laag (i.p.v. rechtstreeks op committedDose): de
+            // afterload-groep is per definitie de "afbouw ná de grote commit"-
+            // fase (futureDrop60/highIobLateWave/lateSecondWave/postBigCommit
+            // werken hier allemaal al zo) — precies zoals de gebruiker vroeg:
+            // "getallen boven de 100 als extra afbouw nadat de eerste echt
+            // grotere commit is geweest". AIGF-B<100 heeft hier bewust GEEN
+            // effect (dat loopt uitsluitend via aigfCommitBoost hierboven).
+            // 28/07/2026 (herzien): gebruikt nu component A (continu,
+            // vorige-dag-naijling) i.p.v. de oude, ongesplitste waarde — dit is
+            // precies het "gehele volgende 24 uur"-effect dat A moet dekken.
+            val aigfAfterloadScale = if (aigfEnabled && aigfSmoothedAPct > 100.0 + 1e-9)
+                (100.0 / aigfSmoothedAPct)
+            else 1.0
+            val afterloadScale = futureDrop60Scale * highIobLateWaveScale * lateSecondWaveScale * postBigCommitScale * aigfAfterloadScale
+            logRow.afterloadFutureDrop60Scale = futureDrop60Scale
+            logRow.afterloadHighIobLateScale  = highIobLateWaveScale
+            // lateSecondWaveScale en postBigCommitScale zijn bewust niet
+            // toegevoegd aan LogRow/Entity: dat zou een Room schema-bump
+            // vereisen die (met de huidige fallbackToDestructiveMigration)
+            // de 7-dagen cyclus-log wist. Beide waarden zijn zichtbaar via
+            // de status-regels (hieronder resp. hierboven).
+
+            if (afterloadScale < 1.0 - 1e-9) {
+                val beforeAfterload = commandedDose
+                commandedDose *= afterloadScale
+                doseCutTrace.mark("AFTERLOAD_GUARD", commandedDose)
+                status.append(
+                    "AFTERLOAD GUARD: fd60=${"%.2f".format(futureDrop60Mmol)}mmol " +
+                        "fdScale=${"%.2f".format(futureDrop60Scale)} " +
+                        "iobR=${"%.2f".format(ctx.iobRatio)} " +
+                        "late=${isLatePhase}(${minutesSinceEpisode}min) " +
+                        "hiScale=${"%.2f".format(highIobLateWaveScale)} " +
+                        "lateWaveScale=${"%.2f".format(lateSecondWaveScale)} " +
+                        "→ dose ${"%.2f".format(beforeAfterload)}→${"%.2f".format(commandedDose)}U\n"
+                )
+            }
+        }
+        return commandedDose
+    }
+
+    /**
+     * Sustained-rise top-up, plateau-hold top-up and shortfall minimum: three rules that add insulin to a weak dose.
+     * They run late, so the extra dose still meets all guards after it. Returns the new dose.
+     * Moved out of `getAdvice` without any change in behavior.
+     */
+    private fun applySustainedRiseAndShortfall(
+        ctx: FCLvNextContext,
+        config: FCLvNextConfig,
+        mealSignal: MealSignal,
+        postPeak: PostPeakSummary,
+        logRow: FCLvNextCsvLogRow,
+        status: StringBuilder,
+        now: DateTime,
+        doseIn: Double,
+        commitFraction: Double,
+        suppressForPeak: Boolean,
+        energyTotal: Double
+    ): Double {
+        var commandedDose = doseIn
+        val sustainedRiseCandidate =
+            ctx.deltaToTarget >= 3.0 &&
+                ctx.slope > config.persistentSlopeAbs && ctx.slope <= 1.3 &&
+                kotlin.math.abs(ctx.acceleration) <= 0.25 &&
+                ctx.consistency >= 0.45 &&
+                commitFraction >= 0.95 &&
+                commandedDose <= 0.60
+
+        val sustainedRiseResult = sustainedRiseCtrl.tickAndMaybeFire(
+            tsMillis = now.millis,
+            bgMmol = ctx.input.bgNow,
+            targetMmol = ctx.input.targetBG,
+            deltaToTarget = ctx.deltaToTarget,
+            slope = ctx.slope,
+            accel = ctx.acceleration,
+            consistency = ctx.consistency,
+            iob = ctx.input.currentIOB,
+            iobRatio = ctx.iobRatio,
+            maxBolusU = config.maxSMB,
+
+            // 29/09/2026 (de gebruiker) — recentSlope/recentDelta5m MOETEN hier
+            // expliciet meegegeven worden: zonder waarde vallen ze terug op de
+            // defaults (0.0/0.0), en 0.0/0.0 voldoet toevallig altijd aan de nieuwe
+            // plateau-poort in PersistentCorrectionController (recentSlope<=
+            // plateauSlopeAbs EN |recentDelta5m|<=plateauDelta5mAbs zijn dan allebei
+            // triviaal waar). plateauSlopeAbs hieronder blijft daarom net als
+            // stableSlopeAbs op -999 gezet: deze instantie mag bewust ALLEEN via
+            // overrideCandidate vuren (zie kdoc daar), de nieuwe plateau-poort is
+            // niet voor deze (stijgend-BG-)instantie bedoeld.
+            recentSlope = ctx.recentSlope,
+            recentDelta5m = ctx.recentDelta5m,
+            plateauSlopeAbs = -999.0,
+
+            minDeltaToTarget = 3.0,
+            stableSlopeAbs = -999.0,   // schakelt het ingebouwde vlak/dalend-pad uit; alleen overrideCandidate telt
+            stableAccelAbs = 0.25,
+            minConsistency = 0.45,
+            confirmCycles = 2,
+
+            minDoseU = 0.05,
+            iobRatioHardStop = 0.45,
+            overrideCandidate = sustainedRiseCandidate
+        )
+
+        // Puur additief — NOOIT commandedDose vervangen of op 0 zetten (dat
+        // is precies wat persistCtrl hierboven wél doet, en wat hier een
+        // nog doorgaande stijging juist zou blokkeren tijdens de cooldown).
+        if (sustainedRiseResult.fired) {
+            val before = commandedDose
+            commandedDose += sustainedRiseResult.doseU
+            status.append(
+                "SUSTAINED-RISE TOP-UP: +${"%.2f".format(sustainedRiseResult.doseU)}U " +
+                    "(${"%.2f".format(before)}→${"%.2f".format(commandedDose)}U) " +
+                    "delta=${"%.2f".format(ctx.deltaToTarget)} slope=${"%.2f".format(ctx.slope)} " +
+                    "commitFraction=${"%.2f".format(commitFraction)}\n"
+            )
+        }
+
+        // ── Plateau-houden top-up (18/10/2026) — zie kdoc bij plateauHoldBoostThisCycle ──
+        // Zelfde plek als de SUSTAINED-RISE TOP-UP: erft de downtrend-gate en de absolute cap hieronder.
+        // De gewone dosis telt mee in de ruimte, dus dit is geen dubbele dosis.
+        if (!sustainedRiseResult.fired &&
+            plateauHoldBoostThisCycle > 0.05 &&
+            ctx.iobRatio < HIGH_PLATEAU_MAX_IOB_RATIO
+        ) {
+            val holdRiseFrac = smooth01((ctx.recentDelta5m - 0.10) / 0.30)
+            val holdTargetIob = plateauHoldPeakIob *
+                (HOLD_TARGET_BASE_FRAC + HOLD_TARGET_RISE_EXTRA_FRAC * holdRiseFrac)
+            val holdRoom = holdTargetIob - ctx.input.currentIOB - commandedDose
+            if (holdRoom > 0.0) {
+                val holdDose = plateauHoldBoostThisCycle * minOf(holdRoom, HOLD_MAX_STEP_U)
+                if (holdDose >= 0.05) {
+                    val voorHold = commandedDose
+                    commandedDose += holdDose
+                    status.append(
+                        "PLATEAU-HOUDEN TOP-UP: +${"%.2f".format(holdDose)}U " +
+                            "(${"%.2f".format(voorHold)}→${"%.2f".format(commandedDose)}U) " +
+                            "IOB ${"%.2f".format(ctx.input.currentIOB)} doel ${"%.2f".format(holdTargetIob)} " +
+                            "gewicht=${"%.2f".format(plateauHoldBoostThisCycle)}\n"
+                    )
+                }
+            }
+        }
+
+        // ── Tekort-minimum (v147, 19/10/2026) ──
+        // Als de BG ver boven target nog stijgt en het model nog duidelijk meer insuline wil dan er
+        // actief is (energyTotal - IOB), dan is de minimale dosis niet 0,15 U maar een deel van dat tekort.
+        // Alleen een ondergrens: een grotere gewone dosis blijft zoals hij is. Niet bij een rem, hypo,
+        // lockout of piek-onderdrukking. Erft de downtrend-gate en de absolute cap hieronder.
+        // 24 dagen log: +0,5 U per dag, piek 10,8 -> 10,0, minuten boven 10 van 45 naar 27.
+        if (mealSignal.state == MealState.CONFIRMED &&
+            !postHypoBrakeActive && !logRow.hypoActive && !postPeak.lockout &&
+            !suppressForPeak && postPeak.peakBrake.reason == "NONE" &&
+            ctx.input.bgNow >= ctx.input.targetBG + SHORTFALL_MIN_ABOVE_TARGET &&
+            ctx.input.bgNow <= SHORTFALL_MAX_BG &&
+            ctx.recentDelta5m >= SHORTFALL_MIN_DELTA5M &&
+            ctx.iobRatio <= SHORTFALL_MAX_IOB_RATIO
+        ) {
+            val shortfallU = (energyTotal - ctx.input.currentIOB).coerceAtLeast(0.0)
+            val shortfallDose = (SHORTFALL_DOSE_FRAC * shortfallU)
+                .coerceIn(SHORTFALL_DOSE_MIN_U, SHORTFALL_DOSE_MAX_U)
+            if (commandedDose < shortfallDose) {
+                val voorTekort = commandedDose
+                commandedDose = shortfallDose
+                status.append(
+                    "TEKORT-MINIMUM (v147): ${"%.2f".format(voorTekort)}→${"%.2f".format(commandedDose)}U " +
+                        "(energie ${"%.2f".format(energyTotal)} - IOB ${"%.2f".format(ctx.input.currentIOB)} = " +
+                        "${"%.2f".format(shortfallU)}U tekort)\n"
+                )
+            }
+        }
+        return commandedDose
+    }
+
+    /**
+     * Settles the preset portion of this cycle: how much of the requested extra insulin was really left in the
+     * dose, and writes the override log lines. Reads the dose, does not change it.
+     * Moved out of `getAdvice` without any change in behavior.
+     */
+    private fun settleTempOverridePortion(
+        now: DateTime,
+        status: StringBuilder,
+        commandedDose: Double,
+        overridePositive: Boolean,
+        overrideBrakeSeverity: Double,
+        overrideGateWeight: Double,
+        portionRequestBeforeDose: Double,
+        portionRequestAmount: Double,
+        portionRequestId: Int?,
+        ovrBrakePortionCutU: Double
+    ) {
+        if (overridePositive && (overrideBrakeSeverity > 0.01 || overrideGateWeight > 0.01)) {
+            OverrideBrakeScale.addEvent(
+                context,
+                OverrideBrakeScale.Event(now.millis, overrideBrakeSeverity, ovrBrakePortionCutU, overrideGateWeight)
+            )
+        }
+        var portionDeliveredThisCycle = 0.0
+        val settlePortionId = portionRequestId
+        if (settlePortionId != null) {
+            val rawDelta = commandedDose - portionRequestBeforeDose
+            portionDeliveredThisCycle = if (portionRequestAmount >= 0.0)
+                rawDelta.coerceIn(0.0, portionRequestAmount)
+            else
+                rawDelta.coerceIn(portionRequestAmount, 0.0)
+            FclTempOverrideSettings.applyPortionDelivery(context, settlePortionId, portionDeliveredThisCycle, now.millis)
+            // Telt mee voor de factor-afbouw (terugbetaling): alleen positieve porties.
+            if (portionDeliveredThisCycle > 0.0) ovrPortionDeliveredU += portionDeliveredThisCycle
+            if (kotlin.math.abs(portionDeliveredThisCycle - portionRequestAmount) > 0.001) {
+                status.append(
+                    "PRESET PORTIE AFREKENING: ${"%.2f".format(portionDeliveredThisCycle)}U geleverd van " +
+                        "${"%+.2f".format(portionRequestAmount)}U aangevraagd — restant blijft openstaan\n"
+                )
+            }
+        }
+
+        // Diagnostiek (11/09/2026, +portion/+pending/+preset 24/09/2026, herzien
+        // ronde 3): pas hier — ná de afrekening hierboven — is bekend hoeveel
+        // er DIT cyclus écht is afgeleverd, dus de logTempOverride()-aanroep
+        // staat bewust hier en niet bij de andere 4 *ThisCycle-velden
+        // verderop in deze functie — zie kdoc bij die velden.
+        tempOverridePortionAmountThisCycle = portionDeliveredThisCycle
+        tempOverridePendingExtraThisCycle = FclTempOverrideSettings.activePortionsSnapshot(context)
+            .sumOf { it.remainingU }
+        tempOverridePresetNameThisCycle = FclTempOverrideSettings.activePresetName(context)
+        cycleLogRepository.logTempOverride(
+            active = tempOverrideActiveThisCycle,
+            targetPct = tempOverrideTargetPctThisCycle,
+            effectiveMul = tempOverrideEffectiveMulThisCycle,
+            remainingMinutes = tempOverrideRemainingMinThisCycle,
+            timestampMs = now.millis,
+            portionAmountU = tempOverridePortionAmountThisCycle,
+            pendingExtraU = tempOverridePendingExtraThisCycle,
+            presetName = tempOverridePresetNameThisCycle
+        )
+    }
+
+    /**
+     * Final safety gates, the last line of defence before delivery: down-trend gate, absolute safety cap,
+     * frozen BG guard and restart block. Also adds an "always give" preset portion after the down-trend gate.
+     * Returns the new dose. Fills [portion] when a portion is added here.
+     * Moved out of `getAdvice` without any change in behavior.
+     */
+    private fun applyFinalSafetyGates(
+        ctx: FCLvNextContext,
+        config: FCLvNextConfig,
+        mealSignal: MealSignal,
+        downGate: DowntrendGate,
+        downtrendPassStrength: Double,
+        softHoldPass: Double,
+        status: StringBuilder,
+        now: DateTime,
+        doseIn: Double,
+        portionRequest: FclTempOverrideSettings.PortionRequest?,
+        portion: PortionState,
+        scaledPortion: (Double) -> Double
+    ): Double {
+        var commandedDose = doseIn
+        if (downGate.locked && mealSignal.state == MealState.NONE) {
+            // 9/11/2026: no longer a hard 0. A part of the dose passes when the BG is still well above target, the
+            // fall is mild and the IOB is low (see DowntrendPass). Close to target or with a steep fall it is still 0.
+            val downtrendPass = DowntrendPass.weight(ctx.deltaToTarget, ctx.recentSlope, ctx.iobRatio, downtrendPassStrength)
+            if (downtrendPass > 0.001 && commandedDose > 0.0) {
+                val beforeDowntrend = commandedDose
+                commandedDose *= downtrendPass
+                doseCutTrace.mark("DOWNTREND_GATE", commandedDose)
+                DowntrendPassLog.addEvent(context, DowntrendPassLog.Event(now.millis, commandedDose))
+                status.append(
+                    "DOWNTREND LOCKED (no-meal): ${"%.2f".format(beforeDowntrend)}→${"%.2f".format(commandedDose)}U " +
+                        "(doorlaat ${"%.0f".format(downtrendPass * 100)}%)\n"
+                )
+            } else {
+                status.append("DOWNTREND LOCKED (no-meal): commandedDose forced to 0\n")
+                commandedDose = 0.0
+                doseCutTrace.mark("DOWNTREND_GATE", commandedDose)
+                earlyConfirmDone = false
+            }
+        } else if (softHoldPass < 1.0 && commandedDose > 0.0) {
+            // SHORT-TERM DIP or LONG-SLOPE BLOCK that no longer stops the cycle (see softHoldPass above).
+            val beforeHold = commandedDose
+            commandedDose *= softHoldPass
+            doseCutTrace.mark("DOWNTREND_SOFT_HOLD", commandedDose)
+            DowntrendPassLog.addEvent(context, DowntrendPassLog.Event(now.millis, commandedDose))
+            status.append(
+                "DAAL-STOP GEDEMPT: ${"%.2f".format(beforeHold)}→${"%.2f".format(commandedDose)}U " +
+                    "(doorlaat ${"%.0f".format(softHoldPass * 100)}%)\n"
+            )
+        }
+
+        // "Altijd geven"-portie (04/10/2026): op het ingestelde tijdstip erbij, ook als de BG daalt of
+        // de down-trend-gate de basisdosis op 0 zette. Enige uitzondering: BG onder
+        // ALWAYS_GIVE_MIN_BG_MMOL — dan wacht de portie (blijft open) tot de BG weer hoger is.
+        // 06/10/2026 (de gebruiker): ook wachten als de BG echt aan het dalen is (down-trend-gate, geen
+        // maaltijd). De portie blijft dan open tot de BG weer stijgt of de override vervalt.
+        doseCutTrace.mark("DOWNTREND_PASS_END", commandedDose)
+        val alwaysGiveFalling = downGate.locked && mealSignal.state == MealState.NONE
+        if (portionRequest != null && portionRequest.alwaysGive) {
+            if (ctx.input.bgNow >= FclTempOverrideSettings.ALWAYS_GIVE_MIN_BG_MMOL && !alwaysGiveFalling) {
+                portion.beforeDose = commandedDose
+                portion.amount = scaledPortion(portionRequest.requestU)
+                portion.brakeCutU = portionRequest.requestU - portion.amount
+                portion.id = portionRequest.portionId
+                commandedDose = (commandedDose + portion.amount).coerceAtLeast(0.0)
+                status.append(
+                    "PRESET PORTIE ALTIJD-GEVEN AANVRAAG: ${"%+.2f".format(portion.amount)}U " +
+                        "(${"%.2f".format(portion.beforeDose)}→${"%.2f".format(commandedDose)}U, " +
+                        "portionId=${portion.id})\n"
+                )
+            } else {
+                status.append(
+                    "PRESET PORTIE ALTIJD-GEVEN WACHT: BG ${"%.1f".format(ctx.input.bgNow)} " +
+                        "(onder ${"%.1f".format(FclTempOverrideSettings.ALWAYS_GIVE_MIN_BG_MMOL)} mmol of dalend) — portie blijft open\n"
+                )
+            }
+        }
+
+        // ─────────────────────────────────────────────
+
+
+
+        // ── Absolute veiligheidsvangrail (22/07/2026) ──────────────────
+        // Pure laatste-linie-check, vlak vóór executeDelivery — geen van de
+        // vele mechanismen hierboven zou dit ooit mogen laten gebeuren (er zit
+        // al een aparte, eerdere absoluteUcap=maxSMB*1.5 op een specifiek
+        // deelpad), maar mocht een combinatie van mechanismen toch een te hoge
+        // waarde laten doorglippen, is dit de allerlaatste stop vóórdat er
+        // daadwerkelijk insuline wordt afgegeven. Loggen bij ingrijpen — als dit
+        // ooit afgaat, is dat zelf het signaal dat er elders een bug zit.
+        // 06/10/2026 (de gebruiker): de override-portie komt BOVENOP de gewone dosis en mag niet door deze
+        // grens worden geknepen; de grens geldt dus voor de basisdosis alleen.
+        val absoluteVeiligheidsCap = config.maxSMB * 1.5 +
+            (if (portion.id != null && portion.amount > 0.0) portion.amount else 0.0)
+        if (commandedDose > absoluteVeiligheidsCap) {
+            status.append(
+                "⚠️ VEILIGHEIDSVANGRAIL: commandedDose ${"%.2f".format(commandedDose)}U " +
+                    "overschreed maxSMB×1,5 (${"%.2f".format(absoluteVeiligheidsCap)}U) — " +
+                    "afgekapt. Dit zou nooit mogen gebeuren; graag dit incident melden.\n"
+            )
+            commandedDose = absoluteVeiligheidsCap
+            doseCutTrace.mark("ABSOLUTE_SAFETY_CAP", commandedDose)
+        }
+
+        // ── Bevroren-BG-invoer-bewaking (05/10/2026) — zie kdoc bij FROZEN_BG_MIN_ABS_DELTA5M ──
+        run {
+            val prevBg = frozenBgPrevBgNow
+            val sameAsPrev = prevBg != null && kotlin.math.abs(ctx.input.bgNow - prevBg) <= FROZEN_BG_SAME_EPS
+            frozenBgStreak =
+                if (sameAsPrev && kotlin.math.abs(ctx.recentDelta5m) >= FROZEN_BG_MIN_ABS_DELTA5M) frozenBgStreak + 1 else 0
+            frozenBgPrevBgNow = ctx.input.bgNow
+            if (frozenBgStreak >= FROZEN_BG_MIN_STREAK && commandedDose > 0.0) {
+                status.append(
+                    "🧊 BEVROREN BG-INVOER: bg ${"%.1f".format(ctx.input.bgNow)} al ${frozenBgStreak + 1} cycli identiek terwijl " +
+                        "recentDelta5m=${"%.2f".format(ctx.recentDelta5m)} beweging meldt — commandedDose " +
+                        "(${"%.2f".format(commandedDose)}U) geblokkeerd tot de BG weer verandert\n"
+                )
+                commandedDose = 0.0
+                doseCutTrace.mark("FROZEN_BG", commandedDose)
+            }
+        }
+
+        // ── Herstart-blokkade, optie 2 (29/07/2026) ────────────────────
+        // Zie de uitgebreide kdoc bij hadOngoingEpisodeAtRestart (bij de
+        // episodePeakCommitU-declaratie hierboven) voor de volledige aanleiding
+        // (18:53-incident) en de afweging tussen optie 1 (reken met de
+        // herstart — nu opgelost door alsnog ALLE taper-/geheugen-state te
+        // persisteren, zie de fixes bij episodeBoostBudgetU/episodeHypoDebtU/
+        // lastKnownLateDecayMul/recentFrontloadDoseU/recentEpisodeCommits
+        // hierboven) en optie 2 (blunt, 100% veilig tegen hypo's: blokkeer de
+        // eerste commit na een herstart per definitie). de gebruikers instructie:
+        // "Bouw maar 1 en 2 samen" — dus dit blok is een EXTRA, onvoorwaardelijke
+        // vangrail bovenop de nu-complete persistentie, niet een vervanging
+        // ervoor. Bewust helemaal aan het eind, na de generieke
+        // absoluteVeiligheidsCap-check hierboven en vlak vóór executeDelivery:
+        // niets muteert commandedDose meer tussen dit punt en de daadwerkelijke
+        // afgifte.
+        //
+        // Vuurt UITSLUITEND op de allereerste cyclus na een (her)start van dit
+        // object (isFirstCycleSinceInit) ÉN alleen als die herstart middenin
+        // een al lopende episode bleek te zitten (hadOngoingEpisodeAtRestart,
+        // momentopname bij constructie — dus vóór dit object ooit iets kon
+        // resetten). Een herstart tussen twee maaltijden door (geen lopende
+        // episode) wordt dus NIET geraakt — daar is een blokkade niet nodig en
+        // zou hij alleen een terechte eerste dosis van een nieuwe maaltijd
+        // vertragen.
+        if (isFirstCycleSinceInit && hadOngoingEpisodeAtRestart && commandedDose > 0.0) {
+            status.append(
+                "🛑 HERSTART-BLOKKADE: eerste cyclus na app-herstart, midden in een " +
+                    "lopende episode (episodeCommitCount=$episodeCommitCount, " +
+                    "episodePeakCommitU=${"%.2f".format(episodePeakCommitU)}U) — " +
+                    "commandedDose (${"%.2f".format(commandedDose)}U) geblokkeerd deze " +
+                    "cyclus, ongeacht de formule hierboven. Vanaf de volgende cyclus " +
+                    "gelden de (nu herstelde) taper-remmen weer normaal.\n"
+            )
+            commandedDose = 0.0
+            doseCutTrace.mark("RESTART_BLOCK", commandedDose)
+        }
+        return commandedDose
+    }
+
+    /**
+     * Early dose at a confirmed rise (adds insulin earlier, not more over the meal) and the recovery buffer after a
+     * near-hypo (only lowers). Returns the new dose.
+     * Moved out of `getAdvice` without any change in behavior.
+     */
+    private fun applyEarlyFrontloadAndReboundBuffer(
+        ctx: FCLvNextContext,
+        input: FCLvNextInput,
+        mealSignal: MealSignal,
+        postPeak: PostPeakSummary,
+        accessLevel: DoseAccessLevel,
+        finalDose: Double,
+        logRow: FCLvNextCsvLogRow,
+        status: StringBuilder,
+        doseIn: Double
+    ): Double {
+        var commandedDose = doseIn
+        if (mealSignal.state == MealState.NONE) episodeFrontloadExtraU = 0.0
+        if (commandedDose > 0.0 &&
+            mealSignal.state == MealState.CONFIRMED &&
+            vroegeStijgingBevestigdThisCycle &&
+            episodePeakCommitU == 0.0 &&                       // nog vóór de eerste echte (grote) commit
+            accessLevel == DoseAccessLevel.NORMAL &&
+            postPeak.suppressReason == "NONE" &&
+            !postHypoBrakeActive && !logRow.hypoActive
+        ) {
+            // Dynamische grenzen: het zwakste van vijf gewichten (0..1) bepaalt hoeveel meegaat.
+            val frontloadWeight = minOf(
+                smoothRamp(ctx.recentDelta5m, FRONTLOAD_DELTA5M_FROM, FRONTLOAD_DELTA5M_TO),
+                smoothRamp(ctx.iobRatio, FRONTLOAD_IOB_RATIO_FROM, FRONTLOAD_IOB_RATIO_TO),
+                smoothRamp(projectedMinNoInsulinThisCycle, FRONTLOAD_PROJ_MIN_FROM, FRONTLOAD_PROJ_MIN_TO),
+                smoothRamp(ctx.input.bgNow, FRONTLOAD_BG_FROM, FRONTLOAD_BG_TO),
+                smoothRamp(ctx.deltaToTarget, FRONTLOAD_ABOVE_TARGET_FROM, FRONTLOAD_ABOVE_TARGET_TO)
+            )
+            if (frontloadWeight >= FRONTLOAD_MIN_WEIGHT) {
+                val wanted = minOf(finalDose * FRONTLOAD_FRACTION * frontloadWeight, FRONTLOAD_MAX_PER_CYCLE_U)
+                val room = (FRONTLOAD_MAX_EXTRA_PER_EPISODE_U - episodeFrontloadExtraU).coerceAtLeast(0.0)
+                val extra = minOf(wanted - commandedDose, room)
+                if (extra > 0.05) {
+                    val beforeFrontload = commandedDose
+                    commandedDose += extra
+                    episodeFrontloadExtraU += extra
+                    status.append(
+                        "VROEGE DOSIS: ${"%.2f".format(beforeFrontload)}→${"%.2f".format(commandedDose)}U " +
+                            "(gewicht=${"%.2f".format(frontloadWeight)}, finalDose=${"%.2f".format(finalDose)}, " +
+                            "rΔ5m=${"%.2f".format(ctx.recentDelta5m)}, iobR=${"%.2f".format(ctx.iobRatio)}, " +
+                            "extra deze episode=${"%.2f".format(episodeFrontloadExtraU)}/" +
+                            "${"%.1f".format(FRONTLOAD_MAX_EXTRA_PER_EPISODE_U)}U)\n"
+                    )
+                }
+            }
+        }
+        doseCutTrace.mark("EARLY_FRONTLOAD", commandedDose)
+
+        // ─────────────────────────────────────────────
+        // 🛟 HERSTEL-BUFFER NA BIJNA-HYPO (12/10/2026)
+        // ─────────────────────────────────────────────
+        // Zie kdoc bij REBOUND_*. Staat na de vroege-dosis regel, zodat de buffer ook die
+        // extra eenheden begrenst, en vóór de IOB hard cap (die blijft van kracht).
+        // Alleen de dosis wordt kleiner, nooit groter. Het ingehouden deel komt later alsnog
+        // als de stijging doorzet, want de loop rekent elke cyclus opnieuw.
+        run {
+            val refMs = ctx.input.bgHistory.maxOfOrNull { it.first.millis } ?: return@run
+            while (reboundDoseLog.isNotEmpty() && refMs - reboundDoseLog.first().first > REBOUND_WINDOW_MIN * 60_000L) {
+                reboundDoseLog.removeFirst()
+            }
+            if (commandedDose <= 0.0) return@run
+            val lowestPoint = ctx.input.bgHistory
+                .filter { refMs - it.first.millis <= REBOUND_LOOKBACK_MIN * 60_000L }
+                .minByOrNull { it.second } ?: return@run
+            val lowestBg = lowestPoint.second
+            val lowestAgeMin = (refMs - lowestPoint.first.millis) / 60_000.0
+            val severity = smoothRamp(lowestBg, REBOUND_SEVERITY_BG_FROM, REBOUND_SEVERITY_BG_TO) *
+                smoothRamp(lowestAgeMin, REBOUND_AGE_FADE_FROM_MIN, REBOUND_AGE_FADE_TO_MIN)
+            if (severity < REBOUND_MIN_SEVERITY || input.effectiveISF <= 0.0) return@run
+            val riseFrac = smooth01((ctx.input.bgNow - lowestBg) / REBOUND_RISE_FULL_MMOL)
+            val bufferMmol = lerp(REBOUND_BUFFER_MMOL_NONE, REBOUND_BUFFER_MMOL_DEEP, severity)
+            val bufferU = bufferMmol / input.effectiveISF * (1.0 + REBOUND_RISE_GROWTH * riseFrac)
+            val alreadyGivenU = reboundDoseLog.sumOf { it.second }
+            val remainingU = (bufferU - alreadyGivenU).coerceAtLeast(0.0)
+            if (commandedDose > remainingU) {
+                val beforeBuffer = commandedDose
+                commandedDose = remainingU
+                status.append(
+                    "HERSTEL-BUFFER: ${"%.2f".format(beforeBuffer)}→${"%.2f".format(commandedDose)}U " +
+                        "(laagste BG ${REBOUND_LOOKBACK_MIN}m=${"%.1f".format(lowestBg)}, ernst=${"%.2f".format(severity)}, " +
+                        "stijging=${"%.2f".format(riseFrac)}, buffer=${"%.1f".format(bufferU)}U, " +
+                        "al gegeven=${"%.1f".format(alreadyGivenU)}U)\n"
+                )
+                doseCutTrace.mark("REBOUND_BUFFER", commandedDose)
+            }
+        }
+        return commandedDose
+    }
+
+    /**
+     * IOB hard cap with a dynamic overshoot, then the peak approach taper. Only lowers the dose. Returns the new dose.
+     * Moved out of `getAdvice` without any change in behavior.
+     */
+    private fun applyIobHardCap(
+        ctx: FCLvNextContext,
+        input: FCLvNextInput,
+        postPeak: PostPeakSummary,
+        logRow: FCLvNextCsvLogRow,
+        status: StringBuilder,
+        doseIn: Double
+    ): Double {
+        var commandedDose = doseIn
+        if (commandedDose > 0.0) {
+
+            // Dynamische overshoot: 0..10% op basis van smoothed trend
+            val iobOvershootFactor =
+                computeIobOvershootFactor(
+                    smoothedSlope = ctx.slope,
+                    deltaToTarget = ctx.deltaToTarget,
+                    maxOvershootPct = 0.10      // later eventueel preference
+                )
+            logRow.iobOvershootFactor = iobOvershootFactor
+
+            val before = commandedDose
+
+            commandedDose =
+                clampDoseByIob(
+                    commandedDose = commandedDose,
+                    currentIob = input.currentIOB,
+                    maxIob = input.maxIOB,
+                    overshootFactor = iobOvershootFactor
+                )
+            doseCutTrace.mark("IOB_HARD_CAP", commandedDose)
+
+// ✅ GECONSOLIDEERD (30/06/2026): piek-nadering taper via postPeak.peakBrake
+            // i.p.v. eigen losse conditie (was: ctx.slope in -0.10..0.50, te laat
+            // bij hoge IOB — zie computePeakBrake() voor de volledige toelichting).
+            // HERZIEN (19/09/2026, de gebruiker): hardBrake is hersteld als
+            // daadwerkelijke lockout (zie evaluatePostPeak()) — bij hardBrake=true
+            // is commandedDose op dit punt dus al 0 en doet deze softBrakeFactor-
+            // toepassing niets meer (0×factor=0). Deze taper is nu alleen nog
+            // relevant voor de MILDERE regio waar hardBrake niet aansloeg.
+            if (commandedDose > 0.0) {
+                val peakApproachFactor: Double = postPeak.peakBrake.softBrakeFactor
+
+                logRow.peakApproachFactor = peakApproachFactor
+                if (peakApproachFactor < 1.0 - 1e-9) {
+                    val headroom = (input.maxIOB - input.currentIOB).coerceAtLeast(0.0)
+                    val reducedHeadroom = headroom * peakApproachFactor
+                    val beforeTaper = commandedDose
+                    commandedDose = minOf(commandedDose, reducedHeadroom)
+                    doseCutTrace.mark("PEAK_APPROACH_TAPER", commandedDose)
+                    if (commandedDose < beforeTaper - 1e-9) {
+                        status.append(
+                            "PEAK-APPROACH TAPER: iobR=${"%.2f".format(ctx.iobRatio)} " +
+                                "severity=${"%.2f".format(postPeak.peakBrake.severity)} " +
+                                "factor=${"%.2f".format(peakApproachFactor)} " +
+                                "→ dose ${"%.2f".format(beforeTaper)}→${"%.2f".format(commandedDose)}U\n"
                         )
+                    }
+                }
+            }
 
+            if (commandedDose < before - 1e-9) {
+                logRow.guardIobLimited = true
+                status.append(
+                    "IOB CLAMP: dose ${"%.2f".format(before)}→${"%.2f".format(commandedDose)}U " +
+                        "(iob=${"%.2f".format(input.currentIOB)} " +
+                        "max=${"%.2f".format(input.maxIOB)} " +
+                        "×${"%.2f".format(iobOvershootFactor)})\n"
+                )
+            }
+        }
+        return commandedDose
+    }
 
-            if (shouldStash) {
+    /**
+     * Late and peak guards: late bolus block, burst cap, universal taper clamp, night plateau and post-commit ceiling.
+     * Only lowers the dose. Returns the new dose and the (maybe blended) late decay multiplier.
+     * Moved out of `getAdvice` without any change in behavior.
+     */
+    private fun applyLateAndPeakGuards(
+        input: FCLvNextInput,
+        ctx: FCLvNextContext,
+        config: FCLvNextConfig,
+        mealSignal: MealSignal,
+        peak: PeakEstimate,
+        postPeak: PostPeakSummary,
+        zoneEnum: BgZone,
+        logRow: FCLvNextCsvLogRow,
+        status: StringBuilder,
+        now: DateTime,
+        doseIn: Double,
+        commandedDoseIsFromCommit: Boolean,
+        lateDecayMulIn: Double,
+        topPlateauConfirmed: Boolean
+    ): LateGuardsResult {
+        var commandedDose = doseIn
+        var lateDecayMul = lateDecayMulIn
+        val lateBolus = computeLateBolusBlock(
+            ctx = ctx,
+            peak = peak,
+            mealSignal = mealSignal,
+            postPeak = postPeak,
+            topPlateauConfirmed = topPlateauConfirmed,
 
+            config = config
+        )
+
+        if (lateBolus.block && commandedDose > 0.0) {
+
+            status.append(lateBolus.reason + " → stash & commandedDose=0\n")
+
+            // stash i.p.v. deliver (zelfde reserve-mechanisme dat je al hebt)
+            if (lateBolus.stashInstead) {
                 reservedInsulinU += commandedDose
                 reserveAddedAt = reserveAddedAt ?: now
+                reserveCause = ReserveCause.POST_PEAK_TOP
                 reserveActionThisCycle = "STASH"
                 reserveDeltaThisCycle += commandedDose
 
-                reserveCause =
-                    when {
-                        rawBgAlreadyTurnedOnCommit -> ReserveCause.RAW_BG_TURNED_ON_COMMIT
-                        topForming || peakTopForming -> ReserveCause.POST_PEAK_TOP
-                        else -> ReserveCause.SHORT_TERM_DIP
+                status.append(
+                    "RESERVE STASH (POST_PEAK_TOP): " +
+                        "${"%.2f".format(commandedDose)}U → reserved=${"%.2f".format(reservedInsulinU)}U\n"
+                )
+            }
+
+            commandedDose = 0.0
+            doseCutTrace.mark("LATE_BOLUS_BLOCK", commandedDose)
+            earlyConfirmDone = false
+            logRow.guardPeakLimited = true
+        }
+
+        // 10-min burst cap
+        if (commandedDose > 0.0) {
+
+            val delivered10m = deliveredInLastMinutes(now, 10)
+            logRow.burstDelivered10m = delivered10m
+
+            // basis cap: max ~1.1×maxSMB per 10m
+            // maar iets ruimer als BG echt hoog is (zone HIGH/EXTREME) én we nog niet plateau zijn
+            val fastPlateau =
+                ctx.recentSlope <= 0.30 && kotlin.math.abs(ctx.recentDelta5m) <= 0.04
+
+            val highRoom = if ((zoneEnum == BgZone.HIGH || zoneEnum == BgZone.EXTREME) && !fastPlateau) 1.45 else 1.10
+            var cap10m = highRoom * config.maxSMB
+
+            // Als FCLvNext zelf kort geleden een grote earlyBoost heeft gegeven
+            // (stage2/3), dan is die dosis al 'ingepland' en telt hij mee in
+            // burst_delivered_10m. Stage3 en de eerste watching commit krijgen
+            // daardoor onterecht een reacquire-cap van 0.35U.
+            // Fix: verhoog de cap tijdelijk met de earlyBoost-dosis zodat
+            // geplande stage-doses gewoon doorgang vinden.
+            val minsSinceBoost = lastEarlyBoostAt?.let {
+                org.joda.time.Minutes.minutesBetween(it, now).minutes
+            } ?: 999
+            if (minsSinceBoost <= 10 && lastEarlyBoostDoseU >= 1.0) {
+                cap10m += lastEarlyBoostDoseU
+            }
+
+            logRow.burstCap10m = cap10m
+
+            val remaining = (cap10m - delivered10m).coerceAtLeast(0.0)
+            logRow.burstRemaining10m = remaining
+
+            // Detecteer hernieuwde duidelijke stijging
+            val risingAgain =
+                ctx.recentDelta5m >= 0.08 || ctx.recentSlope >= 0.30
+
+            if (remaining <= 0.02) {
+                val midOrHigher = (zoneEnum == BgZone.MID || zoneEnum == BgZone.HIGH || zoneEnum == BgZone.EXTREME)
+                if (risingAgain && midOrHigher && ctx.deltaToTarget >= 1.0) {
+
+                    // ── DYNAMISCHE REACQUIRE-CAP (03/10/2026, de gebruiker) ──────────
+                    // AANLEIDING: Ecko's maaltijd 2/10 20:33 (avondeten mosterdsoep +
+                    // broodje ham-kaas) — tussen 19:09-19:18 wilde de commit-engine
+                    // zelf 2,04/2,30/0,63U geven (iobRatio nog maar 0,32-0,41, BG
+                    // 8,4-9,4, dus geen enkele reden tot terughoudendheid), maar deze
+                    // reacquire hield de dosis vast op een hard plafond van 0,35U, los
+                    // van hoe sterk de stijging was of hoe ver BG al van target zat.
+                    // Dat paste niet bij de rode draad "hoe verder van target, hoe
+                    // groter de correctie" die elders (persist-plateau-sterkte,
+                    // downtrend-pauzedrempel) al wordt toegepast.
+                    // FIX: het plafond loopt nu op van 0,35U (bij een twijfelachtige
+                    // stijging) tot 0,80U (bij een duidelijke, aanhoudende stijging
+                    // ver boven target) — ALLEEN in de vroege fase van een maaltijd,
+                    // vóór de piekrem actief is (!postPeak.suppress) en zolang IOB nog
+                    // ruim onder de brandgrens zit (iobRatio<0,55). Dat is precies het
+                    // gat dat Ecko's maaltijd blootlegde: de rem had op die momenten
+                    // nog niet ingegrepen, dus verruimen hier raakt NIET de latere,
+                    // bewust voorzichtige fase (waar de rem al wel aanstaat).
+                    // VEILIGHEIDSVANGNET: niet verruimen als de bloedsuiker deze
+                    // cyclus zelf al aan het afvlakken/dalen is (ctx.acceleration<=0),
+                    // ook als de officiële hypo-vlag nog niet aanslaat — backtest
+                    // (Rick, 28/9 08:49) liet zien dat de bestaande hypo-voorspelling
+                    // (hypo_projected_bg stond toen op 10,2) een latere crash naar
+                    // 3,9 mmol 45 minuten later niet had voorzien.
+                    // BACKTEST (volle week, beide gebruikers, CSV's 30/9 en 3/10):
+                    // Ecko +6,2U/week verdeeld over 40 momenten (laagste BG binnen
+                    // 90min nadien over alle momenten: 5,2 mmol, geen hypo-risico).
+                    // Rick +7,1U/week over 33 momenten (laagste BG binnen 90min: 3,9
+                    // mmol bij het vangnet-geval hierboven — vandaar het vangnet).
+                    // Rick's eigen 26/9 23:34-23:50-crash viel volledig BUITEN deze
+                    // verruiming: op die momenten was iobRatio al >=0,55 en/of de rem
+                    // al actief, dus dit raakt niet het mechanisme dat zijn jojo
+                    // veroorzaakte.
+                    val prebrakeLowIob = ctx.iobRatio < 0.55 && !postPeak.suppress
+                    val notAlreadyTurning = ctx.acceleration > 0.0
+                    val reacquireCeiling = if (prebrakeLowIob && notAlreadyTurning) {
+                        val riseStrength = smooth01((ctx.recentSlope - 0.30) / (3.0 - 0.30))
+                        val deltaStrength = smooth01((ctx.deltaToTarget - 1.0) / (5.0 - 1.0))
+                        0.35 + 0.45 * riseStrength * deltaStrength
+                    } else {
+                        0.35
                     }
 
-                status.append(
-                    "RESERVE STASH (${reserveCause}): " +
-                        "${"%.2f".format(commandedDose)}U → " +
-                        "reserved=${"%.2f".format(reservedInsulinU)}U\n"
+                    // Sta beperkte her-acquire toe ondanks burstcap
+                    val reacquire =
+                        (0.25 * config.maxSMB)
+                            .coerceAtLeast(0.10)
+                            .coerceAtMost(reacquireCeiling)
+
+                    val before = commandedDose
+                    commandedDose = minOf(commandedDose, reacquire)
+
+                    status.append(
+                        "BURSTCAP REACQUIRE: risingAgain → " +
+                            "${"%.2f".format(before)}→${"%.2f".format(commandedDose)}U " +
+                            "(plafond=${"%.2f".format(reacquireCeiling)})\n"
+                    )
+                    doseCutTrace.mark("BURST_CAP", commandedDose)
+
+                } else {
+
+                    status.append(
+                        "BURSTCAP: delivered10m=${"%.2f".format(delivered10m)}U " +
+                            ">= cap10m=${"%.2f".format(cap10m)}U → commandedDose=0\n"
+                    )
+
+                    commandedDose = 0.0
+                    doseCutTrace.mark("BURST_CAP", commandedDose)
+                    earlyConfirmDone = false
+                }
+            }
+
+        }
+
+
+
+        // ── Universele taper-clamp (13/07/2026, de gebruiker; uitgebreid naar unanchored
+        // 14/08/2026, de gebruiker) ──────────────────────────────────────────────────
+        // Vangt het scenario "grote, late commit vlak op de piek" af, ongeacht
+        // via welk pad commandedDose daar terechtkomt (finalDose-fallback of een
+        // ongetemperd commit-pad). Werkt op episodePeakCommitU × lateDecayMul —
+        // dezelfde afbouwlogica die de commit-branch al gebruikt — zodat de
+        // clamp geen nieuw gedrag introduceert, alleen een bestaande grens
+        // universeel afdwingt.
+        // !commandedDoseIsFromCommit: raakt NOOIT een dosis die de taper-aware
+        // commit-branch zelf al bewust heeft vastgesteld (die branch tempert al).
+        // !lastBgStijgtNogFors: het escape-ventiel voor een echt nog-doorzettende
+        // stijging blijft ongemoeid.
+        //
+        // AANLEIDING UITBREIDING (14/8 13:53-13:58): deze clamp vereiste tot nu
+        // toe episodePeakCommitU>0.0 (verankerd) — precies de zeldzame situatie
+        // (zie v55/v56/v57-kdocs elders) die de meeste gewone maaltijden nooit
+        // bereiken. Bij een NIET-verankerde episode kwam een grote, late commit
+        // op de piek dus alsnog ongeremd door: committedDose was die cyclus al
+        // correct afgebouwd naar 0,15U (curveConfirmtOmslag bevestigde de
+        // omslag), maar omdat 0,15U onder effectiveMinCommitDose viel werd de
+        // commit "skipped" — en commandedDose bleef op de ONGETEMPERDE finalDose-
+        // fallback (1,53U) staan, want die skip-tak zet commandedDoseIsFromCommit
+        // nooit op true. Twee grote, ongeremde doses vlak op de piek was het
+        // gevolg. logRow.commitDoseFinal is deze cyclus al berekend (ongeacht of
+        // de drempel werd gehaald) en is exact de taper-aware referentie die hier
+        // ontbrak — bevat zelf al alle relevante afbouw (lateDecayMul, omslag-
+        // rem, AIGF), dus GEEN nogmaals × lateDecayMul hier (dat zou dubbelop
+        // afbouwen). episodeCommitCount>1: de allereerste commit van een episode
+        // blijft bewust vrij, zelfde uitzondering als elders (cappedFinalDose's
+        // commitNr<=1) — voorkomt dat een vroege, legitieme front-load-impuls
+        // hierdoor alsnog wordt afgeknepen voordat de commit-tak zelf goed op
+        // gang is.
+        // Backtest (27/7-14/8, 4959 unieke cycli): 121 momenten waar dit exact
+        // speelde (episode_commit_nr>1, verschil commandedDose-commitDoseFinal
+        // >=0,30U), gemiddeld 0,75U te veel per moment, tot 3,24U op één moment,
+        // 91,0U bij elkaar over de hele periode. Eerlijkheidshalve: het is geen
+        // eenduidig "kleiner is altijd beter" — bij de 12 grootste momenten steeg
+        // BG in 6 van de 12 gevallen daarna nog altijd door (tot +4,6 mmol/40min),
+        // en daalde in 5 van de 12. Laagste BG binnen 40 min ná zo'n moment over
+        // alle 12: 5,3 mmol — geen hypo-risico in geen van de gevallen. Dit is dus
+        // met zekerheid een architecturale inconsistentie (bevestigd door de
+        // eigen kdoc van de bestaande clamp en het feit dat hij precies voor dit
+        // scenario gebouwd is) — geen garantie dat de getemperde waarde altijd de
+        // optimale dosis is. Zie "als dit ongewenst gedrag geeft" in de
+        // leveringsbeschrijving.
+        //
+        // BUGFIX (10/09/2026, analyse gebruiker n.a.v. Rick's maaltijd 10-9
+        // 11:49): de episodeCommitCount>1-tak hierboven gebruikte tot nu toe
+        // logRow.commitDoseFinal — maar logRow wordt ELKE cyclus vers
+        // aangemaakt, dus commitDoseFinal staat op 0,00 op elke cyclus waar
+        // de commit-tak niet draait (bv. commitCooldown), niet alleen op
+        // cycli waar een echte commit naar 0 werd afgebouwd. Gevolg: elke
+        // niet-commit-cyclus na de eerste commit kreeg een plafond van
+        // exact config.minCommitDose×0,5 = 0,15U, ongeacht wat finalDose
+        // zelf berekende. Rick's csv (10/09 12:04-12:59, rijen 678/683/
+        // 688/689): commandedDose steeds naar 0,15U geknepen terwijl
+        // finalDose 2,86/2,34/0,72/0,70U was — 175 minuten aanhoudende
+        // onderdosering tijdens een 6,0→15,2+ mmol-stijging, zonder dat één
+        // guard-vlag afging (dit pad zet er geen). Fix: gebruik
+        // lastKnownCommitDoseFinalU (zie kdoc bij de declaratie) — hetzelfde
+        // "overleeft de cyclus"-patroon als lastKnownLateDecayMul hierboven
+        // al had, nu ook hier.
+        // Experiment "cover decay": in a cycle without the commit block, lateDecayMul is still the stored old value.
+        if (!coverDecayAppliedThisCycle) {
+            lateDecayMul = blendCoverDecay(ctx, lateDecayMul, episodeCommitCount + 1, now.millis, status)
+        }
+        // Experiment "night plateau" (4/12/2026, see NightPlateau): state per cycle (samples, lock, quality). Not a dose layer
+        // by itself. It only lets the ceiling below go up a little, at night, when the BG hangs above target.
+        val nightPlateauStrength = NightPlateau.effectiveStrength(
+            ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.NIGHT_PLATEAU)
+        )
+        val nightPlateau = NightPlateau.onCycle(
+            context, now.millis, ctx.input.bgNow, ctx.input.targetBG, input.isNight, input.nightTransitionFraction,
+            ctx.recentSlope, nightPlateauStrength
+        )
+        var nightPlateauReleasedU = 0.0
+        if (commandedDose > 0.0 && !lastBgStijgtNogFors && !commandedDoseIsFromCommit) {
+            val taperCeiling = when {
+                episodePeakCommitU > 0.0 ->
+                    (episodePeakCommitU * lateDecayMul).coerceAtLeast(config.minCommitDose * 0.5)
+                episodeCommitCount > 1 ->
+                    lastKnownCommitDoseFinalU.coerceAtLeast(config.minCommitDose * 0.5)
+                else -> null
+            }
+            if (taperCeiling != null && commandedDose > taperCeiling) {
+                val before = commandedDose
+                commandedDose = NightPlateau.releasedCeiling(
+                    taperCeiling, before, nightPlateauStrength, nightPlateau.quality, nightPlateau.weight
                 )
-
-                commandedDose = 0.0
-                doseCutTrace.mark("RESERVE_STASH", commandedDose)
+                nightPlateauReleasedU = commandedDose - taperCeiling
+                status.append(
+                    "TAPER CLAMP: ${"%.2f".format(before)}->${"%.2f".format(commandedDose)}U " +
+                        "(episodePeakCommitU=${"%.2f".format(episodePeakCommitU)} " +
+                        "commitDoseFinal=${"%.2f".format(logRow.commitDoseFinal)} " +
+                        "lastKnownCommitDoseFinalU=${"%.2f".format(lastKnownCommitDoseFinalU)} " +
+                        "xlateDecayMul=${"%.2f".format(lateDecayMul)})\n"
+                )
+                if (nightPlateauReleasedU > 0.005) {
+                    status.append(
+                        "NACHT-PLATEAU: plafond ${"%.2f".format(taperCeiling)}->${"%.2f".format(commandedDose)}U " +
+                            "(gewicht ${"%.2f".format(nightPlateau.weight)}, kwaliteit ${"%.2f".format(nightPlateau.quality)})\n"
+                    )
+                    NightPlateau.recordRelease(context, now.millis)
+                }
             }
-
         }
-
-// ─────────────────────────────────────────────
-// 🟠 PRE-COMMIT RESERVE SPLIT (early overshoot protection)
-// ─────────────────────────────────────────────
-        run {
-            val preReserve = computePreReserveSplit(
-                ctx = ctx,
-                mealSignal = mealSignal,
-                commandedDose = commandedDose,
-                config = config,
-                bgZone = zoneEnum
+        doseCutTrace.mark("TAPER_CLAMP", commandedDose)
+        // 7/12/2026: the same release for the layers that held the BG at night (persistence hold, peak suppression, trajectory
+        // damping). A part of what they cut comes back, never when a safety layer cut in this cycle or the hypo check is active.
+        if (nightPlateauStrength > 0.0) {
+            // 12/12/2026: every brake has its own weight. The release is never more than the night maximum (maxSMB) in total.
+            val plateauCutU = NightPlateau.weightedCut(
+                doseCutTrace.cutsSnapshot(), NightPlateau.layerWeights(context), commandedDoseIsFromCommit
             )
-
-            if (preReserve.active && preReserve.stash > 0.0) {
-
-                status.append(preReserve.reason + "\n")
-
-                // stash deel
-                reservedInsulinU += preReserve.stash
-                reserveAddedAt = reserveAddedAt ?: now
-                reserveCause = ReserveCause.PRE_UNCERTAIN_MEAL
-                reserveActionThisCycle = "PRE-STASH"
-                reserveDeltaThisCycle += preReserve.stash
-
-                // reduceer wat we NU gaan leveren
-                commandedDose = preReserve.deliverNow
-                doseCutTrace.mark("PRE_RESERVE_SPLIT", commandedDose)
+            val safetyCutU = doseCutTrace.cutBy(NightPlateau.SAFETY_LAYERS) + (if (logRow.hypoActive) 1.0 else 0.0)
+            // Long hang (12/12/2026): the BG stays high for longer than the IOB and the ISF say it should, so more of the cut comes back.
+            val hang = nightHang(input, now.millis)
+            val hangShare = NightPlateau.hangShare(
+                ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.NIGHT_PLATEAU),
+                nightPlateau.quality, nightPlateau.weight, hang.factor
+            )
+            while (hangReleases.isNotEmpty() && now.millis - hangReleases.first().tsMs > NightPlateau.BUDGET_WINDOW_MIN * 60_000L) {
+                hangReleases.removeFirst()
+            }
+            val budgetLeftU = NightPlateau.hangBudgetU(ctx.input.bgNow, ctx.input.targetBG, ctx.input.effectiveISF) -
+                hangReleases.sumOf { it.releasedU }
+            val release = NightPlateau.extraReleaseWithHang(
+                plateauCutU, safetyCutU, nightPlateauStrength, nightPlateau.quality, nightPlateau.weight, hangShare, budgetLeftU
+            )
+            val room = (config.maxSMB - commandedDose).coerceAtLeast(0.0)
+            val extraU = release.totalU.coerceAtMost(room)
+            var hangPartThisCycleU = 0.0
+            if (extraU > 0.005) {
+                val beforeExtra = commandedDose
+                commandedDose += extraU
+                nightPlateauReleasedU += extraU
+                // Of the part that was added, the share of the long hang (the room limit takes from it first).
+                val hangPartU = (extraU - release.baseU).coerceIn(0.0, release.hangU)
+                hangPartThisCycleU = hangPartU
+                if (hangPartU > 0.005) hangReleases.addLast(HangRelease(now.millis, hangPartU))
+                status.append(
+                    "NACHT-PLATEAU: afgekapt door plateau-lagen ${"%.2f".format(plateauCutU)}U, " +
+                        "${"%.2f".format(beforeExtra)}->${"%.2f".format(commandedDose)}U " +
+                        "(gewicht ${"%.2f".format(nightPlateau.weight)}, kwaliteit ${"%.2f".format(nightPlateau.quality)})\n"
+                )
+                if (hangPartU > 0.005) {
+                    status.append(
+                        "NACHT-HANG: +${"%.2f".format(hangPartU)}U (BG daalt ${"%.1f".format(hang.shortfallMmol)} mmol minder dan " +
+                            "IOB en ISF verwachten, factor ${"%.2f".format(hang.factor)}, budget over ${"%.2f".format(budgetLeftU)}U)\n"
+                    )
+                }
+                NightPlateau.recordRelease(context, now.millis)
+                doseCutTrace.mark("NIGHT_PLATEAU", commandedDose)
+            }
+            // Own dose on a long hang (12/12/2026): not a part of a cut but a small part of what the excess BG needs, at most once
+            // per NightPlateau.HANG_DOSE_MIN_GAP_MIN minutes. What the release above already gave in this cycle counts as part of it.
+            // Never when a safety layer cut in this cycle or the hypo check is active, and always inside the hourly budget
+            // and the night maximum. The layers after this point (IOB cap, hypo protection, hard stops) still act on the result.
+            val hangDoseWantedU = NightPlateau.hangDose(
+                NightPlateau.hangDoseFraction, ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.NIGHT_PLATEAU),
+                hang.factor, nightPlateau.weight, ctx.input.bgNow, ctx.input.targetBG, ctx.input.effectiveISF
+            )
+            if (hangDoseWantedU > 0.005 && safetyCutU <= 0.005 &&
+                now.millis - lastHangDoseMs >= NightPlateau.HANG_DOSE_MIN_GAP_MIN * 60_000L
+            ) {
+                val budgetNowU = budgetLeftU - hangPartThisCycleU
+                val roomNowU = (config.maxSMB - commandedDose).coerceAtLeast(0.0)
+                val addU = (hangDoseWantedU - hangPartThisCycleU).coerceAtLeast(0.0).coerceAtMost(budgetNowU.coerceAtLeast(0.0))
+                    .coerceAtMost(roomNowU)
+                if (addU > 0.005) {
+                    val beforeDose = commandedDose
+                    commandedDose += addU
+                    nightPlateauReleasedU += addU
+                    hangReleases.addLast(HangRelease(now.millis, addU))
+                    lastHangDoseMs = now.millis
+                    status.append(
+                        "NACHT-HANGDOSIS: +${"%.2f".format(addU)}U (${"%.2f".format(beforeDose)}->${"%.2f".format(commandedDose)}U, " +
+                            "wens ${"%.2f".format(hangDoseWantedU)}U, factor ${"%.2f".format(hang.factor)}, " +
+                            "budget over ${"%.2f".format(budgetNowU)}U)\n"
+                    )
+                    NightPlateau.recordRelease(context, now.millis)
+                    doseCutTrace.mark("NIGHT_PLATEAU", commandedDose)
+                }
             }
         }
-
-// ── TOP PLATEAU CONFIRM (hysterese) ──
-        val plateauNow =
-            ctx.recentSlope <= 0.30 && kotlin.math.abs(ctx.recentDelta5m) <= 0.04
-
-        val risingAgainNow =
-            ctx.recentDelta5m >= 0.06 || ctx.recentSlope >= 0.20
-
-        if (risingAgainNow) {
-            // zodra fast lane weer stijgt: meteen reset → voorkomt “te laat weer gas”
-            topPlateauConfirm = 0
-            topPlateauHold = 0
-        } else if (plateauNow) {
-            topPlateauConfirm = (topPlateauConfirm + 1).coerceAtMost(5)
-            topPlateauHold = 2  // houd 2 cycles vast als we eenmaal plateau zagen
-        } else {
-            // geen plateau, maar hold kan nog even doorlopen
-            if (topPlateauHold > 0) topPlateauHold--
-            if (topPlateauHold == 0) topPlateauConfirm = 0
+        // The CSV columns come from these events (merged at export), so the log row is not touched.
+        if (nightPlateauStrength > 0.0 && (nightPlateau.weight > 0.001 || nightPlateau.locked || nightPlateauReleasedU > 0.005)) {
+            NightPlateau.addEvent(
+                context,
+                NightPlateau.Event(now.millis, nightPlateau.weight, nightPlateau.quality, nightPlateauReleasedU, nightPlateau.locked)
+            )
         }
-        val topPlateauConfirmed = topPlateauConfirm >= 2 || topPlateauHold > 0
 
-        // ── Intent vóór final guards ──
+        // v151: ceiling for a normal dose right after a commit (see POST_COMMIT_*).
+        // The commit cooldown does not stop this path, so a second big dose could follow 4 min later.
+        if (commandedDose > 0.0 && !commandedDoseIsFromCommit && postCommitRefU > 0.0) {
+            val minsSinceRef = minutesSince(postCommitRefAt, now).toDouble()
+            if (minsSinceRef in 0.0..POST_COMMIT_WINDOW_MIN) {
+                val ceiling = postCommitRefU * POST_COMMIT_CEIL_FRAC *
+                    smooth01(minsSinceRef / POST_COMMIT_WINDOW_MIN)
+                val excess = (commandedDose - ceiling).coerceAtLeast(0.0)
+                val weight = smoothRamp(commandedDose, POST_COMMIT_DOSE_FROM, POST_COMMIT_DOSE_TO)
+                val cut = excess * weight
+                if (cut > 0.0) {
+                    val before = commandedDose
+                    commandedDose -= cut
+                    status.append(
+                        "POST-COMMIT CEILING: ${"%.2f".format(before)}->${"%.2f".format(commandedDose)}U " +
+                            "(ref=${"%.2f".format(postCommitRefU)}U ${minsSinceRef.toInt()}min ago, " +
+                            "ceiling=${"%.2f".format(ceiling)}U, weight=${"%.2f".format(weight)})\n"
+                    )
+                }
+            }
+        }
+        doseCutTrace.mark("POST_COMMIT_CEILING", commandedDose)
+        return LateGuardsResult(commandedDose, lateDecayMul)
+    }
+
+    /**
+     * Final hypo check, post-peak lockout and top guard. Only lowers the dose. Returns the new dose.
+     * Moved out of `getAdvice` without any change in behavior.
+     */
+    private fun applyHypoLockoutAndTopGuard(
+        input: FCLvNextInput,
+        ctx: FCLvNextContext,
+        config: FCLvNextConfig,
+        mealSignal: MealSignal,
+        peak: PeakEstimate,
+        postPeak: PostPeakSummary,
+        overrideGateWeight: Double,
+        topPlateauConfirmed: Boolean,
+        logRow: FCLvNextCsvLogRow,
+        status: StringBuilder,
+        now: DateTime,
+        doseIn: Double
+    ): Double {
+        var commandedDose = doseIn
         logRow.desiredDosePreGuards = commandedDose
 
 // ─────────────────────────────────────────────
@@ -11792,11 +12389,23 @@ class FCLvNext(
             doseCutTrace.mark("TOP_GUARD", commandedDose)
             logRow.guardPeakLimited = true
         }
+        return commandedDose
+    }
 
-        // ── Voorschot terugnemen (3/12/2026) ────────────────────────────────────────────
-        // Zie NewMealPayback. De geleidelijke nieuwe-maaltijd-reset geeft eerder insuline dan de oude regel. Dat deel is
-        // een voorschot. Latere doses van dezelfde stijging worden met dat voorschot (plus de extra van de gebruiker)
-        // verlaagd. Alleen omlaag, nooit onder 10% van de dosis.
+    /**
+     * Payback of the new-meal advance (lowers) and the flat-high extra dose (adds). Returns the new dose.
+     * Moved out of `getAdvice` without any change in behavior.
+     */
+    private fun applyPaybackAndFlatHighExtra(
+        ctx: FCLvNextContext,
+        postPeak: PostPeakSummary,
+        accessLevel: DoseAccessLevel,
+        logRow: FCLvNextCsvLogRow,
+        status: StringBuilder,
+        now: DateTime,
+        doseIn: Double
+    ): Double {
+        var commandedDose = doseIn
         run {
             val nowMs = now.millis
             val last = newMealBalanceAt
@@ -11896,47 +12505,30 @@ class FCLvNext(
             }
         }
         doseCutTrace.mark("FLAT_SLOW_EXTRA", commandedDose)
+        return commandedDose
+    }
 
-        // ── Post-hypo-rebound rem: activeren + toepassen (24/07/2026, de gebruiker;
-        // aangescherpt + ratchet 25/07/2026, de gebruiker) ──────────────────────────
-        // Zie kdoc bij POST_HYPO_BRAKE_CATCHUP_RISE en
-        // POST_HYPO_BRAKE_ARM_MIN_IOB_RATIO hierboven. Bewust hier, ná beide
-        // hypo-checks en topGuard, als allerlaatste stap vóór de resterende
-        // bezorg-guards: episodeHypoDebtU kan deze cyclus zelf al opgebouwd
-        // zijn (door de eerste hypo-check hierboven), en die opbouw moet dan
-        // óók meteen deze cyclus al gelden — niet pas de volgende.
-        //
-        // AANSCHERPING: naast episodeHypoDebtU>0 nu ook iobRatio>=drempel
-        // vereist — zie kdoc bij POST_HYPO_BRAKE_ARM_MIN_IOB_RATIO voor het
-        // bewijs dat "elke right-sizing telt mee" te breed was.
-        //
-        // TWEEDE WAPEN-PAD (10/09/2026, analyse gebruiker — 20:59-incident):
-        // episodeHypoDebtU wordt UITSLUITEND opgebouwd als hypoProtection()
-        // een gewenste dosis terugschaalt — maar bij een echte, diepe hypo
-        // (BgZone.LOW) staat dose_access al hard op BLOCKED, dus er is nooit
-        // een voorgestelde dosis om terug te schalen en episodeHypoDebtU
-        // blijft op 0. Gevolg: hoe heftiger de hypo, hoe kleiner de kans dat
-        // deze rem daarna aanslaat — precies andersom dan bedoeld.
-        // Concreet, 20:24 bg=3,4 (BLOCKED, dus episodeHypoDebtU=0), koolhydraten,
-        // 20:59 bg=6,7 meal_state=CONFIRMED: een commit van 3,25U kwam ongeremd
-        // door, want episodeHypoDebtU=0,00 EN iobRatio=0,22 < 0,25.
-        //
-        // recentlyLow (zelfde patroon als de bestaande recente-hypo-vrijstelling
-        // bij CURVE_FIT_MIN_R2 hierboven, IN_RANGE-tak van computeDoseAccessLevel):
-        // was bg in de laatste 9 cycli (~45 min) nog <=4.4? Zo ja, wapen ook
-        // zonder episodeHypoDebtU en ZONDER de iobRatio-eis: iobRatio (IOB/
-        // maxIOB) is bij dit profiel geen betrouwbare maat voor "genoeg IOB om
-        // voorzichtig te zijn" (2,40U IOB gaf hier bijvoorbeeld maar 0,22) —
-        // en de vaste bodem (smallCorrectionMaxU) is sowieso klein genoeg om
-        // nooit schadelijk te zijn, ook als er weinig IOB is.
-        //
-        // Bewust GEEN wijziging aan de toepassing/vrijgave hieronder: de
-        // geleidelijke-vrijgave-ramp (08/09/2026) reageert al op de ECHTE
-        // bg-stijging sinds het aanslaan, dus een doorzettende, echte maaltijd
-        // (bv. na een middagdip net onder de 4, gevolgd door eten i.p.v.
-        // corrigeren) krijgt hierdoor nog steeds tijdig weer volledige toegang
-        // — dit wapen-pad maakt de rem alleen sneller/vaker AAN, nooit langer
-        // dicht dan de bestaande vrijgave-logica al toestaat.
+    /**
+     * Post-hypo rebound brake: arms and disarms it, applies it, then the rebound brake. Only lowers the dose.
+     * Also works out whether a positive temp override is active and how strong the low-BG brake still is, because the
+     * later preset steps need both. Returns the new dose and those two values.
+     * Moved out of `getAdvice` without any change in behavior.
+     */
+    private fun applyPostHypoRebound(
+        ctx: FCLvNextContext,
+        config: FCLvNextConfig,
+        mealSignal: MealSignal,
+        tempOverrideStatus: FclTempOverrideSettings.Status,
+        logRow: FCLvNextCsvLogRow,
+        status: StringBuilder,
+        now: DateTime,
+        doseIn: Double,
+        didCommitThisCycle: Boolean,
+        earlyFiredThisCycle: Boolean,
+        boostBudgetAddedThisCycle: Double,
+        commitIntendedThisCycle: Double
+    ): PostHypoResult {
+        var commandedDose = doseIn
         val bgSorted = ctx.input.bgHistory.sortedBy { it.first.millis }
         val recentlyLow = bgSorted.takeLast(9).any { it.second <= POST_HYPO_RECENT_LOW_MMOL }
         // v147: laagste BG van het laatste uur, voor de re-arm-stop en het eerder loslaten hieronder.
@@ -12240,7 +12832,419 @@ class FCLvNext(
                     "van ${"%.2f".format(commitIntendedThisCycle)} U), teller=$episodeCommitCount\n"
             )
         }
+        return PostHypoResult(commandedDose, overridePositive, overrideBrakeSeverity)
+    }
 
+    /**
+     * Temp override (the one place where the user's temporary scale up or down is applied), the override rules for a
+     * flattening rise, and the temp target dose. Returns the new dose and the override status, which later steps need.
+     * Moved out of `getAdvice` without any change in behavior.
+     */
+    private fun applyTempOverride(
+        ctx: FCLvNextContext,
+        mealSignal: MealSignal,
+        persistentOverrideActive: Boolean,
+        commandedDoseIsFromCommit: Boolean,
+        status: StringBuilder,
+        now: DateTime,
+        doseIn: Double
+    ): TempOverrideResult {
+        var commandedDose = doseIn
+        val tempOverrideStatus = FclTempOverrideSettings.status(context, now.millis)
+
+        // ── Override-regels bij afvlakkende stijging (16/10/2026) — zie OVR_* constanten ──
+        // Meting per maaltijd: hoogste recentDelta5m, afgeleverde portie, en het moment waarop de
+        // stijging begon af te vlakken (dan wordt de IOB onthouden voor het plafond verderop).
+        val ovrEpisodeKeyNow = mealEpisodeStartTime?.millis ?: 0L
+        if (ovrEpisodeKeyNow != ovrEpisodeKey) {
+            // De portie wordt meestal al afgeleverd VOOR de maaltijd-episode begint (key 0 -> nieuw):
+            // die telling moet dan blijven staan. Pas bij een ander episode (of tussen maaltijden
+            // zonder override, zie hieronder) begint hij opnieuw.
+            if (ovrEpisodeKey != 0L) ovrPortionDeliveredU = 0.0
+            ovrEpisodeKey = ovrEpisodeKeyNow
+            ovrPeakDelta5m = 0.0
+            ovrCeilArmedAt = null
+            ovrCeilIobU = 0.0
+        }
+        if (ovrEpisodeKeyNow == 0L && !tempOverrideStatus.active) ovrPortionDeliveredU = 0.0
+        ovrPeakDelta5m = maxOf(ovrPeakDelta5m, ctx.recentDelta5m)
+        val ovrMealMinutes = mealEpisodeStartTime
+            ?.let { org.joda.time.Minutes.minutesBetween(it, now).minutes } ?: 0
+        val ovrLateMeasurable = ovrEpisodeKeyNow != 0L &&
+            ovrMealMinutes >= OVR_LATE_MIN_MEAL_MIN &&
+            ovrPeakDelta5m >= OVR_LATE_MIN_PEAK_DELTA
+        val ovrRiseRatio = if (ovrLateMeasurable) ctx.recentDelta5m / ovrPeakDelta5m else 1.0
+        if (ovrLateMeasurable) {
+            if (ovrCeilArmedAt == null && ovrRiseRatio < OVR_CEIL_ARM_RATIO) {
+                ovrCeilArmedAt = now
+                ovrCeilIobU = ctx.input.currentIOB
+                status.append(
+                    "OVERRIDE PLAFOND GEZET: stijging ${"%.0f".format(ovrRiseRatio * 100)}% van de hoogste, " +
+                        "IOB ${"%.2f".format(ovrCeilIobU)}U → plafond " +
+                        "${"%.2f".format(ovrCeilIobU + maxOf(ovrCeilIobU * OVR_CEIL_ALLOWANCE_FRAC, OVR_CEIL_MIN_ALLOWANCE_U))}U\n"
+                )
+            } else if (ovrCeilArmedAt != null && ovrRiseRatio >= OVR_CEIL_DISARM_RATIO) {
+                ovrCeilArmedAt = null
+                status.append("OVERRIDE PLAFOND VERVALLEN: stijging weer ${"%.0f".format(ovrRiseRatio * 100)}% van de hoogste\n")
+            }
+        }
+
+        if (tempOverrideStatus.active && commandedDose > 0.0) {
+            val beforeTempOverride = commandedDose
+            // Factor boven 100% loopt af naar 100% (of naar 70% als er al een portie is gegeven) zodra
+            // de stijging afvlakt. Factor van 100% of lager blijft precies zoals ingesteld.
+            var ovrMul = tempOverrideStatus.effectiveMul
+            if (ovrMul > 1.0 && ovrLateMeasurable) {
+                val keep = smoothRamp(ovrRiseRatio, OVR_FADE_RATIO_FROM, OVR_FADE_RATIO_TO)
+                val low = if (ovrPortionDeliveredU >= OVR_FADE_MIN_PORTION_U) OVR_FADE_FLOOR_AFTER_PORTION else 1.0
+                if (keep < 0.999) {
+                    ovrMul = lerp(low, ovrMul, keep)
+                    status.append(
+                        "OVERRIDE FACTOR AFBOUW: stijging ${"%.0f".format(ovrRiseRatio * 100)}% van de hoogste → " +
+                            "${"%.0f".format(tempOverrideStatus.effectiveMul * 100)}%→${"%.0f".format(ovrMul * 100)}%\n"
+                    )
+                }
+            }
+            commandedDose *= ovrMul
+            doseCutTrace.mark("TEMP_OVERRIDE", commandedDose)
+            status.append(
+                "TEMP OVERRIDE: ${"%.2f".format(beforeTempOverride)}→${"%.2f".format(commandedDose)}U " +
+                    "(doel ${tempOverrideStatus.targetPct}%, effectief ${"%.0f".format(ovrMul * 100)}%, " +
+                    "nog ${tempOverrideStatus.remainingMinutes} min)\n"
+            )
+        }
+        // ── TEMP TARGET → DOSIS (07/10/2026, de gebruiker) ──────────────────────
+        // Hoog temp target = kleinere dosis, laag temp target = grotere dosis (alleen als de
+        // schakelaar "Dosering & gedrag" aan staat). Zie FclTempTargetDoseSettings. Dezelfde plek als
+        // de override-multiplier: vóór alle veiligheidsstappen, en NIET op de override-porties
+        // (die worden pas verderop opgeteld).
+        if (commandedDose > 0.0 && FclTempTargetDoseSettings.isEnabled(context)) {
+            val ttFactor = FclTempTargetDoseSettings.factor(
+                FclTempTargetDoseSettings.currentProfileTargetMmol(),
+                FclTempTargetDoseSettings.currentTempTargetMmol()
+            )
+            if (kotlin.math.abs(ttFactor - 1.0) > 0.005) {
+                val beforeTt = commandedDose
+                commandedDose *= ttFactor
+                doseCutTrace.mark("TEMP_TARGET_DOSE", commandedDose)
+                status.append(
+                    "TEMP TARGET DOSIS: ${"%.2f".format(beforeTt)}→${"%.2f".format(commandedDose)}U " +
+                        "(profiel ${"%.1f".format(FclTempTargetDoseSettings.currentProfileTargetMmol())}, " +
+                        "temp target ${"%.1f".format(FclTempTargetDoseSettings.currentTempTargetMmol() ?: 0.0)}, " +
+                        "factor ${"%.2f".format(ttFactor)})\n"
+                )
+            }
+        }
+        return TempOverrideResult(commandedDose, tempOverrideStatus)
+    }
+
+    /**
+     * Hypo protection (first check), the reserve pool (reset, release, stash) and the pre-commit reserve split.
+     * Only lowers the dose now (released reserve is added through the reserve logic). Returns the new dose.
+     * Moved out of `getAdvice` without any change in behavior.
+     */
+    private fun applyHypoAndReserve(
+        input: FCLvNextInput,
+        ctx: FCLvNextContext,
+        config: FCLvNextConfig,
+        mealSignal: MealSignal,
+        peak: PeakEstimate,
+        postPeak: PostPeakSummary,
+        predictedPeak: Double,
+        prePeakCommitWindow: Boolean,
+        zoneEnum: BgZone,
+        overrideGateWeight: Double,
+        commandedDoseIsFromCommit: Boolean,
+        didCommitThisCycle: Boolean,
+        logRow: FCLvNextCsvLogRow,
+        status: StringBuilder,
+        now: DateTime,
+        doseIn: Double
+    ): Double {
+        var commandedDose = doseIn
+        handleReserveResetAndTtl(
+            didCommitThisCycle = didCommitThisCycle,
+            now = now,
+            status = status
+        )
+
+
+
+        val hypoProj = hypoProtection(
+            ctx = ctx,
+            plannedDoseU = commandedDose,
+            effectiveISF = input.effectiveISF,
+            config = config,
+            mealSignal = mealSignal,
+            overrideRelax = overrideGateWeight
+        )
+        logRow.hypoActive = hypoProj.active
+        logRow.hypoProjectedBg = hypoProj.projectedMin
+        logRow.hypoDebtU = episodeHypoDebtU  // schuld na eventuele opbouw deze cyclus
+
+        val reserveReleaseBlocked = hypoProj.active
+
+        if (hypoProj.active) {
+            // RIGHT-SIZING (17/07/2026): i.p.v. commandedDose altijd naar 0
+            // te klappen zodra één horizon de drempel raakt, alleen het stuk
+            // weerhouden dat echt onveilig is (zie maxSafeDoseU bij hypoProtection()).
+            // Incident 16:47 (snack): een 4,39U-doel werd volledig geveto'd terwijl
+            // een substantieel kleiner deel al veilig was geweest.
+            val doseBefore = commandedDose
+            val safeDose = hypoProj.maxSafeDoseU.coerceIn(0.0, doseBefore)
+
+            // Bouw hypo-debt op over het WEERHOUDEN deel (was: de volle
+            // commandedDose — nu alleen wat na right-sizing nog ontbreekt).
+            // Alleen tellen tijdens een actieve episode (startBg bekend) zodat
+            // nacht-hypo's of correctie-blokkades niet worden meegeteld.
+            if (activeMealEpisodeId != -1L && doseBefore > safeDose) {
+                val debtIncrement = (doseBefore - safeDose).coerceIn(0.0, config.maxSMB)
+                episodeHypoDebtU = (episodeHypoDebtU + debtIncrement)
+                    .coerceAtMost(config.maxSMB * 2.0)  // absolute cap: nooit > 2× maxSMB
+                status.append(
+                    "HYPO DEBT: +${"%.2f".format(debtIncrement)}U " +
+                        "totaal=${"%.2f".format(episodeHypoDebtU)}U\n"
+                )
+            }
+
+            commandedDose = safeDose
+            status.append(
+                "${hypoProj.reason} → commandedDose " +
+                    "${"%.2f".format(doseBefore)}→${"%.2f".format(commandedDose)}U (right-sized)\n"
+            )
+            doseCutTrace.mark("HYPO_PROTECTION", commandedDose)
+        }
+
+
+// 1) Release rule: als reserve bestaat en trend draait weer omhoog → geef gecontroleerd vrij
+        if (reservedInsulinU > 0.0) {
+
+            val risingAgain =
+                ctx.recentDelta5m >= 0.06 || ctx.recentSlope >= 0.20
+
+            val safeToRelease =
+                !reserveReleaseBlocked &&
+                    ctx.acceleration >= 0.0 &&
+                    ctx.input.bgNow >= 4.8 &&
+                    ctx.consistency >= config.minConsistency
+
+
+            if (risingAgain && safeToRelease) {
+
+                // per cycle: max "extra" reserve die we willen toestaan
+                val perCycleCap = (config.maxSMB * RESERVE_RELEASE_CAP_FRAC).coerceAtLeast(0.05)
+
+                // ✅ NIET stapelen bovenop een nieuwe commandedDose:
+                // release alleen als er headroom is t.o.v. perCycleCap
+                val headroom = (perCycleCap - commandedDose).coerceAtLeast(0.0)
+
+                val releaseU = minOf(reservedInsulinU, headroom)
+
+                if (releaseU > 0.0) {
+                    val before = commandedDose
+                    commandedDose += releaseU
+
+                    reservedInsulinU -= releaseU
+                    reserveActionThisCycle = "RELEASE"
+                    reserveDeltaThisCycle -= releaseU
+
+                    if (reservedInsulinU <= 1e-9) {
+                        reservedInsulinU = 0.0
+                        reserveAddedAt = null
+                        reserveCause = null
+                    }
+
+                    status.append(
+                        "RESERVE RELEASE: +${"%.2f".format(releaseU)}U " +
+                            "cmd ${"%.2f".format(before)}→${"%.2f".format(commandedDose)}U " +
+                            "remain=${"%.2f".format(reservedInsulinU)}U " +
+                            "cause=${reserveCause}\n"
+                    )
+                } else {
+                    status.append(
+                        "RESERVE RELEASE SKIP: no headroom " +
+                            "(cmd=${"%.2f".format(commandedDose)} cap=${"%.2f".format(perCycleCap)} " +
+                            "remain=${"%.2f".format(reservedInsulinU)}U cause=${reserveCause})\n"
+                    )
+                }
+
+            } else {
+                status.append(
+                    "RESERVE HOLD: remain=${"%.2f".format(reservedInsulinU)}U " +
+                        "(recentΔ5m=${"%.2f".format(ctx.recentDelta5m)} " +
+                        "recentSlope=${"%.2f".format(ctx.recentSlope)} " +
+                        "accel=${"%.2f".format(ctx.acceleration)} " +
+                        "cause=${reserveCause})\n"
+                )
+            }
+
+        }
+
+
+// 2) Capture rule: als we nu willen doseren, maar top/dip-condities → stash in reserve
+        if (commandedDose > 0.0) {
+
+            // Alleen relevant in “meal-like” situaties (waar jij dit vooral wil)
+            val mealLikeForReserve =
+                mealSignal.state != MealState.NONE ||
+                    prePeakCommitWindow ||
+                    earlyDose.stage > 0
+
+            // Niet stashen als we in harde stijging zitten
+            val strongRisingNow =
+                ctx.recentDelta5m >= 0.10 || ctx.recentSlope >= 0.45
+
+            // A) klassieke false-dip / korte terugval
+            val shortTermDip =
+                (ctx.recentDelta5m <= -0.06 || ctx.recentSlope <= -0.20) &&
+                    ctx.acceleration <= 0.0 &&
+                    ctx.consistency >= config.minConsistency
+
+            // 🟠 NIEUW: topvorming zonder dip (zoals 09:42 / 09:48)
+            val peakTopForming =
+                peak.state == PeakPredictionState.WATCHING &&
+                    ctx.acceleration <= -0.02 &&                 // afremmen begint
+                    ctx.iobRatio >= 0.35 &&                       // al insuline aan boord
+                    predictedPeak >= ctx.input.bgNow + 0.6 &&    // piek ligt nog boven ons
+                    ctx.consistency >= config.minConsistency
+
+
+            // B) ✅ TOPVORMING / "net over de top" situatie (jouw issue rond 09:42 / 09:48):
+            // - relatief hoge IOB
+            // - accel zwakt af (maar je bent nog niet per se dalend)
+            // - nog boven target
+            val topForming =
+                ctx.iobRatio >= 0.60 &&
+                    ctx.acceleration <= 0.10 &&
+                    ctx.deltaToTarget >= 1.2 &&
+                    ctx.consistency >= config.minConsistency &&
+                    ctx.recentSlope <= 0.35          // ✅ short-term stijging moet al “weg” zijn
+
+
+            val postPeakNoStash = postPeak.noStash
+            if (postPeakNoStash) {
+                status.append("POSTPEAK → NO-STASH window\n")
+            }
+
+            // C) ✅ NIEUW (10/09/2026, analyse gebruiker n.a.v. 19:39-incident): ruwe
+            // bg al niet meer gestegen, ondanks een commit. AANLEIDING: de bestaande
+            // FALLBACK-OMSLAG-VETO hierboven (ruwe-bg-check) geldt bewust alleen voor
+            // NIET-commit-doses (!commandedDoseIsFromCommit) — een commit is een
+            // grotere, "bevestigde" beslissing, dus die veto raakt hem expres niet.
+            // Maar geen van de bestaande postpeak/reserve-remmen (commitFactor,
+            // tailSuppress, preCommitTop, sensorBlip, peakIobBrake, shortTermDip,
+            // peakTopForming, topForming hierboven) is gebouwd voor een BESCHEIDEN
+            // stijging met lage iobRatio en een nog-niet-WATCHING piekschatter — ze
+            // vereisen allemaal ofwel hoge iobRatio, ofwel een al bevestigde piek,
+            // ofwel een al-negatieve gladgestreken trend.
+            //
+            // Concreet, 19:39 (eigen csv, v112): committedDose=3,44U, door
+            // hypoProtection() teruggebracht naar 1,04U (iobRatio=0,19, peak_state=
+            // IDLE, recentSlope/recentDelta5m nog zwak positief) — maar de RUWE bg
+            // was al gedaald (6,4→6,2). Geen van bovenstaande condities (A/B) ving
+            // dit. Gevolg: bg zakte ~40 min later naar 3,8 mmol met nog 1,48U IOB.
+            //
+            // OPLOSSING: i.p.v. een harde veto (zoals bij de niet-commit-variant)
+            // wordt het bedrag hier — net als bij A/B hierboven — in de reserve
+            // pool gestashed. Mocht dit toch sensorruis blijken en de bg alsnog
+            // fors doorstijgen, dan geeft de bestaande RELEASE-regel (risingAgain-
+            // check, verderop) dit bedrag vanzelf over de eerstvolgende cycli weer
+            // vrij — niets extra's nodig voor dat scenario.
+            //
+            // Bewust beperkt tot commandedDoseIsFromCommit: voor het niet-commit-pad
+            // bestaat de hardere FALLBACK-OMSLAG-VETO al hierboven, dus die gevallen
+            // zijn hier altijd al 0,00 en deze check is daar een no-op.
+            val rawBgAlreadyTurnedOnCommit =
+                if (commandedDoseIsFromCommit) {
+                    val sortedBg = ctx.input.bgHistory.sortedBy { it.first.millis }
+                    if (sortedBg.size >= 2) {
+                        val bgNowRaw = sortedBg[sortedBg.size - 1].second
+                        val bgPrevRaw = sortedBg[sortedBg.size - 2].second
+                        bgNowRaw <= bgPrevRaw + 0.001
+                    } else false
+                } else false
+
+            // stash-conditie: dip OF topvorming, maar niet tijdens sterke hernieuwde
+            // stijging — OF ruwe-omslag-op-commit, die bewust WEL door strongRisingNow
+            // heen mag. Reden: strongRisingNow leunt zelf op recentSlope/recentDelta5m
+            // — exact de gladgestreken signalen die bij het 19:39-incident nog
+            // (zwak) positief waren terwijl de ruwe bg al gedaald was. Zou
+            // rawBgAlreadyTurnedOnCommit ook aan !strongRisingNow gekoppeld worden,
+            // dan ving de nieuwe check precies dit incident alsnog niet — de ruwe
+            // meting is hier het meer directe, autoritaire signaal (zelfde aanname
+            // als bij de bestaande FALLBACK-OMSLAG-VETO hierboven, die om dezelfde
+            // reden ook geen smoothed-trend-vrijwaring heeft).
+            val shouldStash =
+                !postPeakNoStash &&
+                    mealLikeForReserve &&
+                    (
+                        (shortTermDip || peakTopForming || topForming) && !strongRisingNow ||
+                            rawBgAlreadyTurnedOnCommit
+                        )
+
+
+            if (shouldStash) {
+
+                reservedInsulinU += commandedDose
+                reserveAddedAt = reserveAddedAt ?: now
+                reserveActionThisCycle = "STASH"
+                reserveDeltaThisCycle += commandedDose
+
+                reserveCause =
+                    when {
+                        rawBgAlreadyTurnedOnCommit -> ReserveCause.RAW_BG_TURNED_ON_COMMIT
+                        topForming || peakTopForming -> ReserveCause.POST_PEAK_TOP
+                        else -> ReserveCause.SHORT_TERM_DIP
+                    }
+
+                status.append(
+                    "RESERVE STASH (${reserveCause}): " +
+                        "${"%.2f".format(commandedDose)}U → " +
+                        "reserved=${"%.2f".format(reservedInsulinU)}U\n"
+                )
+
+                commandedDose = 0.0
+                doseCutTrace.mark("RESERVE_STASH", commandedDose)
+            }
+
+        }
+
+// ─────────────────────────────────────────────
+// 🟠 PRE-COMMIT RESERVE SPLIT (early overshoot protection)
+// ─────────────────────────────────────────────
+        run {
+            val preReserve = computePreReserveSplit(
+                ctx = ctx,
+                mealSignal = mealSignal,
+                commandedDose = commandedDose,
+                config = config,
+                bgZone = zoneEnum
+            )
+
+            if (preReserve.active && preReserve.stash > 0.0) {
+
+                status.append(preReserve.reason + "\n")
+
+                // stash deel
+                reservedInsulinU += preReserve.stash
+                reserveAddedAt = reserveAddedAt ?: now
+                reserveCause = ReserveCause.PRE_UNCERTAIN_MEAL
+                reserveActionThisCycle = "PRE-STASH"
+                reserveDeltaThisCycle += preReserve.stash
+
+                // reduceer wat we NU gaan leveren
+                commandedDose = preReserve.deliverNow
+                doseCutTrace.mark("PRE_RESERVE_SPLIT", commandedDose)
+            }
+        }
+        return commandedDose
+    }
+
+    /**
+     * Writes the end state of the post-hypo brake, the explosive rise boost and the early rise ramp to their own log tables.
+     * Log only. Moved out of `getAdvice` without any change in behavior.
+     */
+    private fun logCycleDiagnostics(now: DateTime) {
         // Diagnostiek (26/08/2026, v83): eindstand van de post-hypo-rem deze
         // cyclus, na arm/disarm/ratchet hierboven, weggeschreven naar de eigen
         // post_hypo_brake_log-tabel i.p.v. als kolom op fcl_cycle_log (v82
@@ -12291,317 +13295,881 @@ class FCLvNext(
             curveConfirmtOmslag = curveConfirmtOmslagThisCycle,
             timestampMs = now.millis
         )
+    }
+
+    /**
+     * Experiment IOB_RELAX (15/11/2026): weight (0..1) of the relative IOB cover in the IOB brakes. See [IobRelax.weight].
+     * 0 when the strength is 0, when there is no personal reference, or at night.
+     */
+    private fun iobRelaxWeight(ctx: FCLvNextContext): Double =
+        IobRelax.weight(
+            ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.IOB_RELAX),
+            InsulinBudget.referenceEpisodes(context),
+            1.0 - ctx.input.nightTransitionFraction,
+            !InsulinBudget.reference(context).isNaN()
+        )
+
+    /** The relative cover on `iobRatio` scale, or NaN without a personal reference. */
+    private fun iobRelaxRatioRel(ctx: FCLvNextContext): Double =
+        IobRelativeLog.equivalentRatio(
+            ctx.input.currentIOB, ctx.deltaToTarget, ctx.slope, ctx.recentSlope, InsulinBudget.reference(context)
+        )
+
+    /**
+     * Experiment IOB_RELAX: the IOB factor for the dose step brake. [original] is the normal factor. The result is never
+     * lower than [original]. Stores the weight and the original factor for the CSV. Member function on purpose
+     * (getAdvice is very large, more locals there gave a VerifyError before).
+     */
+    private fun iobRelaxFactor(
+        ctx: FCLvNextContext,
+        peakIobBoost: Double,
+        config: FCLvNextConfig,
+        iobPower: Double,
+        original: Double
+    ): Double {
+        iobFactorOriginalThisCycle = original
+        iobRelaxWeightThisCycle = iobRelaxWeight(ctx)
+        if (iobRelaxWeightThisCycle <= 0.0) return original
+        val ratioRel = iobRelaxRatioRel(ctx)
+        if (ratioRel.isNaN()) return original
+        val factorRel = iobDampingFactor((ratioRel / peakIobBoost).coerceAtLeast(0.0), config, iobPower)
+        return IobRelax.blendFactor(original, factorRel, iobRelaxWeightThisCycle)
+    }
+
+    /** Experiment IOB_RELAX: IOB ratio for the peak brake only. Null = no change (the normal ratio is used). */
+    private fun iobRelaxBrakeRatio(ctx: FCLvNextContext): Double? {
+        val w = iobRelaxWeight(ctx)
+        if (w <= 0.0) return null
+        val ratioRel = iobRelaxRatioRel(ctx)
+        if (ratioRel.isNaN()) return null
+        return IobRelax.blendRatio(ctx.iobRatio, ratioRel, w)
+    }
+
+    /**
+     * Experiment "cover decay" (16/11/2026): the step decay brake [original] fades out while the BG still needs insulin
+     * (far above target, still rising, low relative cover). Only weaker, never stronger. Strength 0, no personal
+     * reference, or night gives [original]. Stores the original brake for the CSV. Member function on purpose
+     * (getAdvice is very large, more locals there gave a VerifyError before).
+     */
+    private fun coverStepBrake(ctx: FCLvNextContext, original: Double): Double {
+        stepBrakeOriginalThisCycle = original
+        val strength = coverDecayStrength(ctx.consistency)
+        if (strength <= 0.0 || original >= 0.999) return original
+        val ref = InsulinBudget.reference(context)
+        if (ref.isNaN() || ref <= 0.0) return original
+        val cover = CoverDecay.iobPerNeed(ctx.input.currentIOB, ctx.deltaToTarget, ctx.slope, ctx.recentSlope) / ref
+        val needs = CoverDecay.needsWeight(
+            ctx.deltaToTarget, ctx.slope, ctx.recentSlope, cover, 1.0 - ctx.input.nightTransitionFraction
+        )
+        return CoverDecay.stepBrakeRelease(original, strength, needs)
+    }
+
+    /**
+     * Experiment "cover decay" (15/11/2026): scale (0 to 1) for the depth of the "turn" (omslag). 1 = no change.
+     * When the BG is far above target, still rises and the IOB cover is low, a rise that only slows down is not
+     * treated as a turn. See [CoverDecay.omslagScale]. Strength 0 (the default) and no personal reference give 1.0.
+     *
+     * This is a member function on purpose: getAdvice is very large, and more local variables there gave a
+     * VerifyError before.
+     */
+    private fun coverOmslagScale(ctx: FCLvNextContext): Double {
+        val strength = coverDecayStrength(ctx.consistency)
+        if (strength <= 0.0) return 1.0
+        val ref = InsulinBudget.reference(context)
+        if (ref.isNaN() || ref <= 0.0) return 1.0
+        val cover = CoverDecay.iobPerNeed(ctx.input.currentIOB, ctx.deltaToTarget, ctx.slope, ctx.recentSlope) / ref
+        val needs = CoverDecay.needsWeight(
+            ctx.deltaToTarget, ctx.slope, ctx.recentSlope, cover, 1.0 - ctx.input.nightTransitionFraction
+        )
+        coverNeedsWeightThisCycle = needs
+        coverOmslagScaleThisCycle = CoverDecay.omslagScale(strength, needs)
+        return coverOmslagScaleThisCycle
+    }
+
+    /**
+     * Stores the event of the experiment "cover decay" at the end of the cycle, with an estimate of the insulin it
+     * added or held back. [commandedDose] is the final dose of this cycle. See [CoverDecay.commitDeltaU].
+     */
+    private fun storeCoverDecayEvent(nowMs: Long, commandedDose: Double) {
+        val result = coverDecayResultThisCycle
+        if (result == null) {
+            // Only the post-peak cut may have been scaled down in this cycle.
+            CoverDecay.recordOmslag(context, nowMs, coverNeedsWeightThisCycle, coverOmslagScaleThisCycle)
+            return
+        }
+        val deltaU = CoverDecay.commitDeltaU(
+            coverDecayCommitDoseThisCycle, coverDecayOldMulThisCycle, result.blendedMul, commandedDose
+        )
+        CoverDecay.record(context, nowMs, coverDecayOldMulThisCycle, result, deltaU, coverOmslagScaleThisCycle)
+    }
+
+    @SuppressLint("SuspiciousIndentation") fun getAdvice(input: FCLvNextInput): FCLvNextAdvice {
+        // reset reserve logging per cycle
+        reserveActionThisCycle = "NONE"
+        reserveDeltaThisCycle = 0.0
+        coverDecayAppliedThisCycle = false
+        coverDecayWeightThisCycle = 0.0
+        coverDecayOldMulThisCycle = 0.0
+        coverDecayResultThisCycle = null
+        coverNeedsWeightThisCycle = 0.0
+        coverOmslagScaleThisCycle = 1.0
+        coverDecayCommitDoseThisCycle = 0.0
+        doseCutTrace.reset()
+        explosiveRiseFracThisCycle = 0.0
+        explosiveRiseMulThisCycle = 1.0
+        explosiveRiseActiveThisCycle = false
+        projectedMinNoInsulinThisCycle = -1.0
+        newMealWeightThisCycle = 0.0
+        newMealAdvanceShareThisCycle = 0.0
+        tempOverrideActiveThisCycle = false
+        tempOverrideTargetPctThisCycle = 100
+        tempOverrideEffectiveMulThisCycle = 1.0
+        tempOverrideRemainingMinThisCycle = -1
+        tempOverridePortionAmountThisCycle = 0.0
+        tempOverridePendingExtraThisCycle = 0.0
+        tempOverridePresetNameThisCycle = null
+
+        // Snapshot vóór deze cyclus' eigen commit-beslissing: de post-big-
+        // commit afterload-laag (zie hieronder) moet reageren op de VORIGE
+        // grote commit, niet op een commit die deze cyclus zelf zojuist
+        // heeft gezet — anders zou elke grote eerste bolus zichzelf
+        // onmiddellijk afremmen.
+        val lastBigCommitAtSnapshot = lastBigCommitAt
+        val lastBigCommitDoseSnapshot = lastBigCommitDose
+
+        val now = DateTime.now()
+        val logRow = FCLvNextCsvLogRow(
+            ts = now,
+            isNight = input.isNight,
+            bg = input.bgNow,
+            target = input.targetBG,
+            realDeliveredBasalU = input.realDeliveredBasalU,
+            realDeliveredBolusU = input.realDeliveredBolusU,
+            profileBasalUH = input.profileBasalUH,
+            activityActive = input.activityActive,
+            activityInsulinPct = input.activityInsulinPct,
+            activityTargetAdjust = input.activityTargetAdjust,
+            aapsMultiplier = input.aapsMultiplier
+        )
+        // codeVersion/appRestartThisCycle zijn BEWUST GEEN constructor-
+        // parameters van FCLvNextCsvLogRow (zie kdoc daar — DEX-registerlimiet-
+        // crash) en worden daarom hier, net als vrijwel alle andere velden,
+        // via een gewone toekenning gezet i.p.v. in de constructor-aanroep.
+        logRow.codeVersion = FCL_CODE_VERSION
+        logRow.appRestartThisCycle = isFirstCycleSinceInit
+        isFirstCycleSinceInit = false
+        val status = StringBuilder()
+
+
+        // ─────────────────────────────────────────────
+        // 1️⃣ Config & context (trends, IOB, delta)
+        var config = loadFCLvNextConfig(preferences, input.isNight, input.nightTransitionFraction, input.effectiveISF, input.realMaxBasalUh)
+        lastActiveConfig = config
+
+        // ─────────────────────────────────────────────
+        // 🍽️⏰ Maaltijd-tijd-anticipatie — VERWIJDERD (29/07/2026)
+        // Zie de kdoc bij mealEpisodeStartBg hierboven voor de reden. Zowel
+        // deze `isWeekendNow`-berekening (die alleen voor de nu-verwijderde
+        // opname-hook bestond) als de hook zelf verderop zijn weg.
+        // ─────────────────────────────────────────────
+
+        val ctx = buildContext(input, config)
+        var pred60 = predictBg60(ctx)
+
+        val zoneEnum = computeBgZone(ctx)
+
+        // ── AIGF component A: vorige dag/naijling (14/07/2026, 
+        // herontworpen 28/07/2026 — zie kdoc bij FclActivitySensitivity.kt) ──
+        // Eén berekening per cyclus, hier al vroeg zodat de afterload-reductie
+        // (verderop, bij afterloadScale) 'm kan gebruiken. Continu venster
+        // (24u vs. 24u-eigen-baseline) — reageert niet op één specifieke
+        // maaltijd maar op "hoe actief was de afgelopen dag" in het algemeen.
+        // Standaard UIT (aigfEnabled=false in Settings) → geen enkel effect op
+        // de dosering.
+        val aigfEnabled = isAigfActive()
+        val aigfARawResult = if (aigfEnabled) {
+            FclActivitySensitivity.computeComponentA(
+                history = FclActivitySensitivity.loadHistoryA(context),
+                currentCal24h = input.activityCal24h,
+                minPct = getAigfMinPct(),
+                maxPct = getAigfMaxPct(),
+                nowMs = now.millis
+            )
+        } else {
+            FclActivitySensitivity.AigfResult(
+                active = false, aigf = 100.0, rawRatio = 1.0, baselineMedian = 0.0, sampleCount = 0,
+                reasonNl = "AIGF staat uit in Settings"
+            )
+        }
+        // ── Vloeiende overgang, component A (14/07/2026) ─────────────
+        // lastSmoothedAigfAPct is de waarde die ECHT gebruikt wordt (afterload +
+        // status), nooit de ruwe aigfARawResult.aigf rechtstreeks. Bij geen
+        // geldige berekening deze cyclus blijft de vorige gladde waarde staan.
+        if (aigfARawResult.active) {
+            val delta = (aigfARawResult.aigf - lastSmoothedAigfAPct)
+                .coerceIn(-AIGF_MAX_STEP_PER_CYCLE_PCT, AIGF_MAX_STEP_PER_CYCLE_PCT)
+            lastSmoothedAigfAPct += delta
+        }
+        val aigfSmoothedAPct = lastSmoothedAigfAPct
+
+        // ── AIGF component B: recente uren, LIVE (16/08/2026, de gebruiker —
+        // HERONTWERP, zie uitgebreide kdoc bij lastSmoothedAigfBPct
+        // hierboven). Elke cyclus opnieuw berekend en gladgestreken, net als
+        // component A hierboven — niet langer gebonden aan het bereiken van
+        // AIGF_B_FREEZE_THRESHOLD_FRAC. computeWakeOverlapFrac() hier al
+        // live opgevraagd (was voorheen alleen berekend bij het bevriezen
+        // verderop) zodat de eerste commit van een episode al een actuele
+        // waarde ziet in plaats van de neutrale 100 die tot nu toe gold
+        // totdat de dosis-drempel werd gehaald.
+        val aigfBWakeOverlapLive = computeWakeOverlapFrac(
+            input.daystartTodayMs, now.millis, 4L * 60L * 60L * 1000L
+        )
+        val aigfBRawResult = if (aigfEnabled) {
+            FclActivitySensitivity.computeComponentB(
+                history = FclActivitySensitivity.loadHistoryB(context),
+                currentCal4h = input.activityCal4h,
+                wakeOverlapFrac = aigfBWakeOverlapLive,
+                minPct = getAigfMinPct(),
+                maxPct = getAigfMaxPct(),
+                nowMs = now.millis
+            )
+        } else {
+            FclActivitySensitivity.AigfResult(
+                active = false, aigf = 100.0, rawRatio = 1.0, baselineMedian = 0.0, sampleCount = 0,
+                reasonNl = "AIGF staat uit in Settings"
+            )
+        }
+        if (aigfBRawResult.active) {
+            val delta = (aigfBRawResult.aigf - lastSmoothedAigfBPct)
+                .coerceIn(-AIGF_B_MAX_STEP_PER_CYCLE_PCT, AIGF_B_MAX_STEP_PER_CYCLE_PCT)
+            lastSmoothedAigfBPct += delta
+        }
+        episodeAigfBPct = lastSmoothedAigfBPct
+        episodeAigfBResult = aigfBRawResult
+        episodeAigfBWakeOverlapFrac = aigfBWakeOverlapLive
+
+        if (aigfEnabled) {
+            if (aigfARawResult.active) {
+                status.append(
+                    "AIGF-A (vorige dag)=${"%.1f".format(aigfSmoothedAPct)} (ruw=${"%.1f".format(aigfARawResult.aigf)} " +
+                        "ratio=${"%.2f".format(aigfARawResult.rawRatio)} " +
+                        "baseline=${"%.0f".format(aigfARawResult.baselineMedian)}kcal/24u " +
+                        "n=${aigfARawResult.sampleCount} " +
+                        "historie=${"%.1f".format(aigfARawResult.daysOfHistory)}/${"%.0f".format(5.0)}d)\n"
+                )
+            } else {
+                status.append("AIGF-A AAN maar geen verse berekening: ${aigfARawResult.reasonNl} (huidig=${"%.1f".format(aigfSmoothedAPct)})\n")
+            }
+            if (aigfBRawResult.active) {
+                status.append(
+                    "AIGF-B (recente uren, live)=${"%.1f".format(episodeAigfBPct)} (ruw=${"%.1f".format(aigfBRawResult.aigf)} " +
+                        "ratio=${"%.2f".format(aigfBRawResult.rawRatio)} " +
+                        "baseline=${"%.0f".format(aigfBRawResult.baselineMedian)}kcal/4u " +
+                        "wakker-aandeel=${"%.0f".format(aigfBWakeOverlapLive * 100.0)}%)\n"
+                )
+            } else {
+                status.append("AIGF-B AAN maar geen verse berekening: ${aigfBRawResult.reasonNl} (huidig=${"%.1f".format(episodeAigfBPct)})\n")
+            }
+        }
+
+        logRow.guardIobLimited = false
+        logRow.guardPeakLimited = false
+        logRow.guardMaxSmbLimited = false
+        logRow.guardMinDeliverClipped = false
+        logRow.guardZoneLimited = false
+
+
+        // S/T/V/N percentages — actieve waarden uit prefs
+        logRow.sterktePct        = preferences.get(IntKey.fcl_vnext_sterkte)
+        logRow.timingPct         = preferences.get(IntKey.fcl_vnext_timing)
+        logRow.volhoudendheidPct = preferences.get(IntKey.fcl_vnext_volhoudendheid)
+        logRow.nachtFactorPct    = DFLearner.getNfLevel(context).toInt()  // nfLevel als proxy (legacy kolom, lage precisie — zie nf_level_geleerd/effectief hieronder)
+        logRow.doseDistributionStyle = config.doseDistributionStyle
+        logRow.nightResponseStyle    = "NF${config.nfLevel.toInt()}"  // nfLevel als label
+
+        // NF: geleerd vs effectief (incl. handmatige Nacht-Agressiviteit-
+        // offset) apart loggen, met volle precisie — i.t.t. nachtFactorPct
+        // hierboven (Int, en alleen de geleerde waarde). Pas toegevoegd
+        // 19/06/2026 bij het loskoppelen van schuif en geleerde waarde; dat
+        // onderscheid was tot nu toe nergens zichtbaar in de log.
+        logRow.nfLevelGeleerd    = DFLearner.getNfLevel(context)
+        logRow.nfLevelEffectief  = config.nfLevel
+        logRow.nachtAggressiviteit = DFLearner.getNachtAggressiviteit(context)
+
+        // De 6 sub-parameters die NF 's nachts daadwerkelijk afleidt
+        // (applyNightResponseStyle in FCLvNextConfig.kt) — overdag staan ze
+        // op hun ongemoeide basiswaarde (geen NF-effect), 's nachts tonen ze
+        // het NF-gemoduleerde resultaat. Tot nu toe alleen impliciet
+        // herleidbaar via de formule, nooit rechtstreeks gelogd.
+        logRow.nightStagnationDeltaMin        = config.stagnationDeltaMin
+        logRow.nightStagnationEnergyBoost     = config.stagnationEnergyBoost
+        logRow.nightPersistentAggressionMul   = config.persistentAggressionMul
+        logRow.nightCooldownMinutes           = config.smallCorrectionCooldownMinutes
+        logRow.nightCorrectionHoldDeltaMax    = config.correctionHoldDeltaMax
+        logRow.nightAbsorptionDoseFactor      = config.absorptionDoseFactor
+
+        logRow.bgZone = zoneEnum.name
+        logRow.iob = input.currentIOB
+        logRow.iobRatio = ctx.iobRatio   // lag-gecorrigeerd via effectiveIobRatio
+
+        // Log IOB-lag compensatie als die actief is (zichtbaar in decision_reason)
+        val pendingIobLog = input.pendingBolusU10min
+        if (pendingIobLog > 0.05) {
+            val rawIobRatio = if (input.maxIOB > 0.0) input.currentIOB / input.maxIOB else 0.0
+            status.append(
+                "IOB-lag: gerapporteerd=${"%.2f".format(input.currentIOB)}U " +
+                    "pending=${"%.2f".format(pendingIobLog)}U " +
+                    "effectief=${"%.2f".format(input.currentIOB + pendingIobLog)}U " +
+                    "(ratio ${"%.2f".format(rawIobRatio)}→${"%.2f".format(ctx.iobRatio)})\n"
+            )
+        }
+
+        logRow.slope = ctx.slope
+        logRow.accel = ctx.acceleration
+        logRow.recentSlope = ctx.recentSlope
+        logRow.recentDelta5m = ctx.recentDelta5m
+        logRow.consistency = ctx.consistency
+        logRow.curveFitR2 = ctx.curveFitR2
+        logRow.curveAcceleration = ctx.curveAcceleration
+
+        logRow.watchingFrontloadTriggered = false
+        logRow.watchingFrontloadTargetU = 0.0
+        logRow.watchingSlopeOk = false
+        logRow.watchingDeltaOk = false
+        logRow.watchingPeakRiseOk = false
+        logRow.watchingIobOk = false
+
+
+        status.append("S=${preferences.get(IntKey.fcl_vnext_sterkte)} T=${preferences.get(IntKey.fcl_vnext_timing)} V=${preferences.get(IntKey.fcl_vnext_volhoudendheid)} NF=${DFLearner.getNfLevel(context).toInt()}\n")
+        status.append("DIST=${config.doseDistributionStyle} NF=${config.nfLevel.toInt()}\n")
+
+
+        val baseDose = computeBaseDose(input, ctx, config, status)
+        val decidedDose = baseDose.decidedDose
+        val decision = baseDose.decision
+        val energy = baseDose.energy
+        val energyTotal = baseDose.energyTotal
+        val rawDose = baseDose.rawDose
+        val stagnationBoost = baseDose.stagnationBoost
+
+        // ─────────────────────────────────────────────
+        // 6️⃣ IOB-remming (centraal, altijd toepassen)
+        // ─────────────────────────────────────────────
+        // ─────────────────────────────────────────────
+        // 6a️⃣ Peak prediction (voor IOB-remming)
+        // ─────────────────────────────────────────────
+
+
+        val mealSignal = detectMealSignal(ctx, config)
+        // Peak-estimator mag ook actief worden zonder mealSignal,
+        // maar niet bij lage betrouwbaarheid
+        if (ctx.consistency < config.minConsistency) {
+            peakEstimator.active = false
+        }
+        val peak = updatePeakEstimate(config, ctx, mealSignal, now)
+
+        // ── IOB-gecorrigeerde pred60 ──────────────────────────────────────
+        // Corrigeer de trend-only pred60 met het bekende IOB-effect.
+        // Bij een actieve maaltijd werkt carb-absorptie tégen de IOB-drop in,
+        // daarom schalen we de correctie af op basis van meal state:
+        //   CONFIRMED → 25% (carbs domineren, IOB-drop grotendeels geneutraliseerd)
+        //   UNCERTAIN → 50% (onzeker: halve correctie)
+        //   NONE      → 100% (geen carbs: volledige IOB-drop verwacht)
+        // Dit maakt pred60 realistischer voor rescue-detectie en statusweergave.
+        val iobCorrectionFrac = when (mealSignal.state) {
+            MealState.CONFIRMED -> 0.25
+            MealState.UNCERTAIN -> 0.50
+            MealState.NONE      -> 1.00
+        }
+        pred60 -= peak.futureDrop60 * iobCorrectionFrac
+        // Floor: pred60 mag niet onder bgNow zakken bij stijgende trend
+        if (ctx.recentDelta5m > 0.02 || ctx.recentSlope > 0.2) {
+            pred60 = maxOf(pred60, ctx.input.bgNow)
+        }
+
+        val predictedPeak = peak.predictedPeak
+        val peakCategory = classifyPeak(predictedPeak)
+
+        // 🍽️ MEAL EPISODE TRACKING (for CSV analysis)
+        trackMealEpisode(input, ctx, mealSignal, now, status)
+
+        // ─────────────────────────────────────────────
+        // 🧯 DOWN-TREND GATE (short-term trend lockout)
+        // ─────────────────────────────────────────────
+        val downGate = updateDowntrendGate(ctx, mealSignal, peak, config)
+        status.append(downGate.reason + "\n")
+
+        val trend = classifyTrendState(ctx, config, sustainedHighSlopeMinutes, peak.predictedPeak)
+        // ↑ sustainedHighSlopeMinutes hier is nog de waarde van een cyclus terug
+        // (de update verderop in deze cyclus, bij SUSTAINED RISE TRACKING, is nog
+        // niet gebeurd) — zelfde, al gangbare patroon als prevRecentSlopeForBrake.
+        status.append(trend.reason + "\n")
+
+        // ─────────────────────────────────────────────
+        // 🔴 LONG-SLOPE SAFETY BLOCK (anti-hypo)
+        // Blokkeer dosing bij sterke structurele daling,
+        // ook als short-term ruis het maskeert.
+        //
+        // KERING-DETECTIE: het blok wordt opgeheven als BG aantoonbaar keert.
+        // Vereist TWEE opeenvolgende stijgende metingen (niet één — sensorspike
+        // geeft maar één verhoogde meting, een echte kering geeft twee of meer).
+        // ─────────────────────────────────────────────
+
+        val watchingOrConfirmed =
+            (peak.state == PeakPredictionState.WATCHING || peak.state == PeakPredictionState.CONFIRMED)
+
+        val allowDespiteLongSlope =
+            zoneEnum == BgZone.EXTREME && watchingOrConfirmed && ctx.recentSlope > 0.0
+
+        // Kering-detectie: minimaal 2 opeenvolgende stijgende BG-metingen
+        // vereist om het blok op te heffen. Dit filtert sensorspikes eruit
+        // (één afwijkende meting) maar herkent een echte BG-kering tijdig.
+        val bgHistory = ctx.input.bgHistory
+        val bgRisingCount = if (bgHistory.size >= 3) {
+            // Tel hoeveel van de laatste metingen aaneengesloten stijgend zijn
+            var count = 0
+            for (i in bgHistory.indices.reversed().drop(1)) {
+                if (i + 1 < bgHistory.size && bgHistory[i].second > bgHistory[i + 1].second) {
+                    count++
+                } else break
+            }
+            count
+        } else 0
+        val confirmedReversal = bgRisingCount >= 2
+
+        val hardNoDelivery =
+            downGate.pauseThisCycle ||
+                (
+                    !allowDespiteLongSlope &&
+                        !confirmedReversal &&          // blok opgeheven bij bevestigde kering
+                        ctx.slope <= -1.0 &&
+                        ctx.recentSlope <= 0.0 &&
+                        ctx.recentDelta5m <= 0.0 &&
+                        ctx.deltaToTarget <= 3.0 &&
+                        ctx.consistency >= 0.55
+                    )
+
+        // 9/11/2026: these two stops (SHORT-TERM DIP and LONG-SLOPE BLOCK) were a hard 0 for the whole cycle.
+        // Backtest: in 256 cycles of one week, 114 had a BG of 7.5 or higher, and with an IOB ratio below 0.30 the BG
+        // stayed at 7.3 to 8.6 for the next hour and never went below 5.7. Now a part of the dose passes when the BG
+        // is well above target, the fall is mild and the IOB is low (DowntrendPass, the same weight as the
+        // down-trend gate). The cycle goes on and the dose is multiplied by this weight near the end of the cycle.
+        // At a weight of 0.02 or lower it is still the old stop.
+        // The strength of the experiment "Doorlaat bij lichte daling" (0 = off = the old hard stop, the default).
+        val downtrendPassStrength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.DOWNTREND_PASS)
+        val softHoldPass =
+            if (hardNoDelivery) {
+                DowntrendPass.weight(ctx.deltaToTarget, ctx.recentSlope, ctx.iobRatio, downtrendPassStrength)
+            } else 1.0
+
+        if (hardNoDelivery && softHoldPass <= 0.02) {
+
+            val reason =
+                if (downGate.pauseThisCycle && !isMacroRising(ctx, peak, config)) {
+                    "SHORT-TERM DIP: recentSlope=${"%.2f".format(ctx.recentSlope)} " +
+                        "recentΔ5m=${"%.2f".format(ctx.recentDelta5m)}"
+                } else {
+                    "LONG-SLOPE BLOCK: slope=${"%.2f".format(ctx.slope)} " +
+                        "delta=${"%.2f".format(ctx.deltaToTarget)} rising=${bgRisingCount}"
+                }
+
+            status.append("$reason → handoff to AAPS\n")
+            // 11/11/2026: log only. No dose was worked out in this cycle, so the stop itself is the top layer.
+            doseCutTrace.markHardStop(
+                if (reason.startsWith("SHORT-TERM DIP")) "HARD_STOP_SHORT_TERM_DIP" else "HARD_STOP_LONG_SLOPE"
+            )
+            DoseCutLog.record(context, now.millis, doseCutTrace)
+
+            // ⬇️ LOGROW VULLEN
+            logRow.decisionReason = reason
+            logRow.finalDose = 0.0
+            logRow.commandedDose = 0.0
+            logRow.deliveredTotal = 0.0
+            logRow.bolus = 0.0
+            logRow.basalRate = 0.0
+            logRow.shouldDeliver = false
+
+            // ⬇️ LOGGEN
+
+            cycleLogRepository.insert(logRow.toEntity())
+            // ⬇️ ÉÉN return
+
+            return FCLvNextAdvice(
+                bolusAmount = 0.0,
+                basalRate = 0.0,
+                shouldDeliver = false,
+                effectiveISF = input.effectiveISF,
+                targetAdjustment = 0.0,
+
+                predictedPeak = predictedPeak,
+                peakBand = peak.peakBand,
+                peakState = peak.state.name,
+                secondDerivative = ctx.acceleration,
+
+                statusText = status.toString()
+            )
+        }
+
+
+// downGate.locked: NIET returnen, maar later dose=0 afdwingen (zie last line)
+
+
+
+        status.append(
+            "PeakEstimate=${peak.state} " +
+                "pred=${"%.2f".format(peak.predictedPeak)} " +
+                "cat=$peakCategory " +
+                "band=${peak.peakBand} " +
+                "maxSlope=${"%.2f".format(peak.maxSlope)} " +
+                "mom=${"%.2f".format(peak.momentum)}\n"
+        )
+
+        // ✅ Pre-peak commit window: helpt IOB eerder opbouwen vóór de top
+        // Sta vroege commits toe bij duidelijke herstel-signalen, ook zonder active episode
+        val prePeakCommitWindow =
+            (peak.state == PeakPredictionState.WATCHING ||
+                (peak.state == PeakPredictionState.IDLE &&
+                    ctx.recentSlope >= 1.5 &&
+                    ctx.deltaToTarget >= 1.5)) &&
+                peak.predictedPeak >= 9.5 &&  // ← Lager, 13.0 is te conservatief
+                ctx.consistency >= 0.50 &&      // ← Iets lager
+                ctx.iobRatio <= 0.60 &&          // ← Hoger, 0.50 is te strikt bij herstel
+                ctx.acceleration >= -0.05         // ← Iets negatief toestaan bij herstel
+
+        status.append("PrePeakCommitWindow=${if (prePeakCommitWindow) "YES" else "NO"}\n")
+
+        // v120 -- VLOEIENDE OVERGANG I.P.V. CATEGORIE-STAFFEL (17/09/2026, de
+        // gebruiker) -- was een trapfunctie op basis van peakCategory (NONE/MILD/
+        // MEAL/HIGH/EXTREME), met een instant sprong bij elke categorie-grens
+        // (9,8/11,8/14,5/17,5 mmol), ongeacht hoe dicht bij de grens de
+        // voorspelde piek zat. peakCategory zelf blijft bestaan (elders nog
+        // gebruikt voor andere, categorische beslissingen) -- alleen deze
+        // boost-waarde wordt nu direct continu op predictedPeak berekend.
+        // De ankers zijn een categorie verschoven: de oude waarde van een
+        // categorie wordt nu pas bereikt op de grens van de VOLGENDE categorie
+        // (bv. de oude MILD-waarde 1,10 wordt nu pas bij 11,8 bereikt, niet meer
+        // al bij 9,8) -- daardoor ligt de nieuwe functie op geen enkel punt
+        // hoger dan de oude (geverifieerd door terugrekenen op 3 weken data/2
+        // gebruikers: max verschil 0,00, min -0,15 -- dus uitsluitend
+        // voorzichtiger tijdens de overgang, nooit agressiever).
+        val peakIobBoost = interpLinear(
+            predictedPeak,
+            doubleArrayOf(8.8, 9.8, 11.8, 14.5, 17.5, 18.5),
+            doubleArrayOf(1.00, 1.00, 1.10, 1.25, 1.40, 1.55)
+        )
+
+        val boostedIobRatio =
+            (ctx.iobRatio / peakIobBoost).coerceAtLeast(0.0)
+
+        // 17/07/2026: lineair gemengd i.p.v. harde dag/nacht-knip —
+        // zie kdoc bij FCLvNextInput.nightTransitionFraction.
+        val iobPower = config.iobPowerDay + input.nightTransitionFraction * (config.iobPowerNight - config.iobPowerDay)
+        // 15/11/2026, experiment IOB_RELAX: only looser, weight 0 (default) gives the old factor. See IobRelax.
+        val iobFactor = iobRelaxFactor(
+            ctx, peakIobBoost, config, iobPower,
+            iobDampingFactor(
+                iobRatio = boostedIobRatio,
+                config = config,
+                power = iobPower
+            )
+        )
+
+        val commitIobFactorRaw = iobDampingFactor(
+            iobRatio = ctx.iobRatio,
+            config = config,
+            power = config.commitIobPower   // NIEUW, milder
+        )
+
+        // ── IOB-rem versoepeling bij langdurig hoge BG -- zie kdoc bij
+        // SUSTAINED_HIGH_RELIEF_START_MIN hierboven.
+        val isSustainedHighDespiteIob =
+            (zoneEnum == BgZone.HIGH || zoneEnum == BgZone.EXTREME) &&
+                ctx.deltaToTarget >= SUSTAINED_HIGH_MIN_DELTA_TO_TARGET &&
+                ctx.iobRatio >= SUSTAINED_HIGH_MIN_IOB_RATIO &&
+                ctx.recentDelta5m > -0.05   // niet gebruiken terwijl bg al duidelijk daalt
+
+        if (isSustainedHighDespiteIob) {
+            if (sustainedHighDespiteIobSinceAt == null) sustainedHighDespiteIobSinceAt = now
+        } else {
+            sustainedHighDespiteIobSinceAt = null
+        }
+        val sustainedHighMinutes = minutesSince(sustainedHighDespiteIobSinceAt, now)
+            .let { if (it == Int.MAX_VALUE) 0.0 else it.toDouble() }
+
+        val sustainedHighReliefFrac = SUSTAINED_HIGH_RELIEF_MAX_FRAC * smooth01(
+            (sustainedHighMinutes - SUSTAINED_HIGH_RELIEF_START_MIN) /
+                (SUSTAINED_HIGH_RELIEF_FULL_MIN - SUSTAINED_HIGH_RELIEF_START_MIN)
+        )
+        val commitIobFactor =
+            (commitIobFactorRaw + (1.0 - commitIobFactorRaw) * sustainedHighReliefFrac)
+                .coerceIn(config.iobMinFactor, 1.0)
+
+        if (sustainedHighReliefFrac > 0.0) {
+            status.append(
+                "IOB-REM VERSOEPELD: sustainedHighMin=${"%.0f".format(sustainedHighMinutes)} " +
+                    "relief=${"%.2f".format(sustainedHighReliefFrac)} " +
+                    "commitIobFactor ${"%.2f".format(commitIobFactorRaw)} -> ${"%.2f".format(commitIobFactor)}\n"
+            )
+        }
+
+        logRow.commitIobFactor = commitIobFactor
+
+
+        // v140/v141: rem op de laatste echte 5-minuten-stap t.o.v. de grootste stap in deze stijging.
+        // v141: geldt nu ook voor finalDose (basis-energiepad), niet alleen voor de commit-dosis
+        // (9/10 19:28: 0,85 U op de top via dit pad).
+        // 16/11/2026, experiment COVER_DECAY: the brake fades out while the BG still needs insulin. See CoverDecay.stepBrakeRelease.
+        val stepDecelBrake = coverStepBrake(ctx, run {
+            val pts = ctx.input.bgHistory.sortedBy { it.first.millis }.takeLast(STEP_DECEL_WINDOW_READINGS)
+            if (pts.size < 3) return@run 1.0
+            val steps = pts.zipWithNext().mapNotNull { (a, b) ->
+                val dtMin = (b.first.millis - a.first.millis) / 60000.0
+                if (dtMin < 2.0 || dtMin > 8.0) null else (b.second - a.second) * 5.0 / dtMin
+            }
+            if (steps.size < 2) return@run 1.0
+            val lastStep = steps.last()
+            val maxStep = steps.max()
+            if (maxStep < STEP_DECEL_MIN_MAX_STEP) return@run 1.0
+            val ratio = (lastStep / maxStep).coerceAtLeast(0.0)
+            val frac = smooth01((STEP_DECEL_RATIO_HIGH - ratio) / (STEP_DECEL_RATIO_HIGH - STEP_DECEL_RATIO_LOW))
+            val brake = 1.0 - STEP_DECEL_MAX_CUT * frac
+            if (brake < 0.99) {
+                status.append(
+                    "STAP-AFBOUW: ×${"%.2f".format(brake)} (laatste stap ${"%.2f".format(lastStep)} = " +
+                        "${"%.0f".format(ratio * 100)}% van max ${"%.2f".format(maxStep)} mmol/5min)\n"
+                )
+            }
+            brake
+        })
+
+        val earlyStage = applyEarlyCorrections(
+            input, ctx, config, mealSignal, peak, trend, zoneEnum, now, status, logRow, bgHistory,
+            decidedDose, iobFactor, iobPower, stepDecelBrake, stagnationBoost, peakIobBoost,
+            peakCategory, prePeakCommitWindow
+        )
+        var accessLevel = earlyStage.accessLevel
+        val boostBudgetAddedThisCycle = earlyStage.boostBudgetAddedThisCycle
+        val early = earlyStage.early
+        val earlyFiredThisCycle = earlyStage.earlyFiredThisCycle
+        val earlyResetThisCycle = earlyStage.earlyResetThisCycle
+        var finalDose = earlyStage.finalDose
+        val hypoNoInsulinProjection = earlyStage.hypoNoInsulinProjection
+        val overrideGateWeight = earlyStage.overrideGateWeight
+        val postPeak = earlyStage.postPeak
+        val recentCurveFitR2Min = earlyStage.recentCurveFitR2Min
+        val recentFrontloadSnapshot = earlyStage.recentFrontloadSnapshot
+        val suppressForPeak = earlyStage.suppressForPeak
+        // ─────────────────────────────────────────────
+        // 🟥 HEIGHT ESCALATION (single, smooth factor)
+        // ─────────────────────────────────────────────
+        // heightEscalationFactor is verwijderd (26/06/2026): de piekdruk-
+        // en momentum-logica is geabsorbeerd in effectiveBoostFactor binnen
+        // computeEarlyDoseDecision() — zie commentaar aldaar. Eén mechanisme
+        // per scenario is beter te onderhouden dan twee ongecoördineerde.
+
+
+        val persistStage = applyPersistAndMaxSmbCap(
+            ctx, now, config, early, peak, trend, logRow, status, finalDose, earlyFiredThisCycle, recentFrontloadSnapshot
+        )
+        finalDose = persistStage.dose
+        val persistResult = persistStage.persistResult
+        val persistentOverrideActive = persistStage.persistentOverrideActive
+
+        val gateStage = applyWatchingFrontloadAndCommitGates(
+            ctx, config, mealSignal, peak, trend, now, status, logRow, zoneEnum, postPeak,
+            predictedPeak, suppressForPeak, hypoNoInsulinProjection, commitIobFactor, finalDose
+        )
+        finalDose = gateStage.finalDose
+        val allowCommitPath = gateStage.allowCommitPath
+        var commandedDose = gateStage.commandedDose
+        var commandedDoseIsFromCommit = gateStage.commandedDoseIsFromCommit
+        val commitAllowed = gateStage.commitAllowed
+        val commitFraction = gateStage.commitFraction
+        var commitIntendedThisCycle = gateStage.commitIntendedThisCycle
+        var didCommitThisCycle = gateStage.didCommitThisCycle
+        var lateDecayMul = gateStage.lateDecayMul
+        val mealForCommit = gateStage.mealForCommit
+        val reentry = gateStage.reentry
+
+        val commitStage = applyMealCommit(
+            input, ctx, config, mealSignal, peak, trend, now, status, logRow, downGate, accessLevel,
+            aigfEnabled, allowCommitPath, mealForCommit, reentry, commitAllowed, commitFraction,
+            commitIobFactor, earlyFiredThisCycle, finalDose, hypoNoInsulinProjection, postPeak,
+            prePeakCommitWindow, predictedPeak, recentCurveFitR2Min, stepDecelBrake, peakCategory,
+            commandedDose, commandedDoseIsFromCommit, commitIntendedThisCycle, didCommitThisCycle, lateDecayMul
+        )
+        commandedDose = commitStage.commandedDose
+        commandedDoseIsFromCommit = commitStage.commandedDoseIsFromCommit
+        commitIntendedThisCycle = commitStage.commitIntendedThisCycle
+        didCommitThisCycle = commitStage.didCommitThisCycle
+        lateDecayMul = commitStage.lateDecayMul
+
+        // ── Snelle-omslag-veto op het fallback-pad (08/09/2026, de gebruiker) ──
+        // AANLEIDING: 7-8/9 22:19-22:29 en 00:59-01:04 — kleine doses (0,13-0,16U)
+        // bleven doorlopen terwijl de ruwe BG al niet meer gestegen was, omdat dit
+        // NIET via de commit-motor liep (committedDose haalde effectiveMinCommitDose
+        // niet) en NIET via de persistente-correctie-functie (persistentOverrideActive).
+        // In dat "restpad" viel commandedDose terug op de ongefilterde finalDose uit
+        // het energiemodel, die geen enkele omslag-check kent — zelfs niet de
+        // langzamere recentSlope/recentDelta5m-check die elders al bestaat (die
+        // loopt met vertraging achter de ruwe meting aan, zie ook de WFF-fix
+        // hierboven bij watchingRecentReversal).
+        //
+        // Backtest over 1-8/9 (1999 cycli, alle code-versies): dit pad kwam 22 keer
+        // voor waarbij de laatste ruwe BG-meting niet gestegen was terwijl de
+        // bestaande, langzamere omslag-check nog niet aansloeg. In alle 22 gevallen
+        // bleek de BG er na ook daadwerkelijk gedaald/vlak te blijven (0 gevallen
+        // waarin de stijging achteraf alsnog doorzette) — dus 1 niet-gestegen meting
+        // is in dit smalle restpad al een betrouwbaar signaal (i.t.t. elders in de
+        // code, waar dat te gevoelig voor ruis zou zijn: hier heeft de commit-motor
+        // zelf al besloten dat het geen "echte" dosis meer is).
+        //
+        // Bewust GEEN afhankelijkheid van delta-target of IOB toegevoegd: de
+        // bedragen zijn hoe dan ook klein (0,13-0,44U per voorval in de backtest)
+        // en de data liet geen betrouwbaar verband zien tussen delta-target op het
+        // moment zelf en het risico op een hypo later in dezelfde episode (2 van de
+        // 3 hypo-gevallen in de backtest hadden juist een hoge, geen lage
+        // delta-target — vermoedelijk domineert de opgebouwde IOB van de hele
+        // episode, niet dit laatste restje).
+        //
+        // persistentOverrideActive expliciet uitgezonderd: die functie is bedoeld
+        // om juist door te gaan bij een vlakke, te hoge BG — dat mag deze veto niet
+        // raken.
+        if (!commandedDoseIsFromCommit &&
+            !persistentOverrideActive &&
+            mealSignal.state != MealState.NONE
+        ) {
+            commandedDose = fallbackTurnVeto(ctx, commandedDose, status)
+        }
+
+        // ─────────────────────────────────────────────
+        // 🎚️ TEMP OVERRIDE (11/09/2026) — zie kdoc bij FclTempOverrideSettings.kt
+        // Vaste, ENIGE plek waar de gebruikers-ingestelde tijdelijke op-/
+        // afschaling wordt toegepast: precies HIER, na het fallback-omslag-
+        // veto-blok en vóór alle veiligheidscontroles hieronder (reserve-pool,
+        // hypoProtection x2, topGuard, post-hypo-brake, IOB-plafond,
+        // piek-benadering-taper) — die blijven dus onverkort op de
+        // al-geschaalde waarde werken. Eén multiplicatie op commandedDose ->
+        // gegarandeerd proportioneel (bv. 50% geeft ~50% van wat anders
+        // gegeven zou zijn), geen los knopje her en der in de pijplijn.
+        // status() zet zelf de opgeslagen active-vlag terug op false zodra de
+        // volledige duur verstreken is (auto-expire) -- geen aparte
+        // "vergeten uit te zetten"-toestand mogelijk.
+        val tempOverrideResult = applyTempOverride(
+            ctx, mealSignal, persistentOverrideActive, commandedDoseIsFromCommit, status, now, commandedDose
+        )
+        commandedDose = tempOverrideResult.dose
+        val tempOverrideStatus = tempOverrideResult.status
+        tempOverrideActiveThisCycle = tempOverrideStatus.active
+        tempOverrideTargetPctThisCycle = tempOverrideStatus.targetPct
+        tempOverrideEffectiveMulThisCycle = tempOverrideStatus.effectiveMul
+        tempOverrideRemainingMinThisCycle = tempOverrideStatus.remainingMinutes
+
+// ─────────────────────────────────────────────
+// 🟧 RESERVE POOL LOGIC
+// 1) Reset / TTL
+// 2) Controlled release
+// 3) Capture (stash)
+// ─────────────────────────────────────────────
+// 0) TTL + commit reset (houdbaarheid)
+        commandedDose = applyHypoAndReserve(
+            input, ctx, config, mealSignal, peak, postPeak, predictedPeak, prePeakCommitWindow,
+            zoneEnum, overrideGateWeight, commandedDoseIsFromCommit, didCommitThisCycle, logRow, status, now, commandedDose
+        )
+
+// ── TOP PLATEAU CONFIRM (hysterese) ──
+        val plateauNow =
+            ctx.recentSlope <= 0.30 && kotlin.math.abs(ctx.recentDelta5m) <= 0.04
+
+        val risingAgainNow =
+            ctx.recentDelta5m >= 0.06 || ctx.recentSlope >= 0.20
+
+        if (risingAgainNow) {
+            // zodra fast lane weer stijgt: meteen reset → voorkomt “te laat weer gas”
+            topPlateauConfirm = 0
+            topPlateauHold = 0
+        } else if (plateauNow) {
+            topPlateauConfirm = (topPlateauConfirm + 1).coerceAtMost(5)
+            topPlateauHold = 2  // houd 2 cycles vast als we eenmaal plateau zagen
+        } else {
+            // geen plateau, maar hold kan nog even doorlopen
+            if (topPlateauHold > 0) topPlateauHold--
+            if (topPlateauHold == 0) topPlateauConfirm = 0
+        }
+        val topPlateauConfirmed = topPlateauConfirm >= 2 || topPlateauHold > 0
+
+        // ── Intent vóór final guards ──
+        commandedDose = applyHypoLockoutAndTopGuard(
+            input, ctx, config, mealSignal, peak, postPeak, overrideGateWeight, topPlateauConfirmed,
+            logRow, status, now, commandedDose
+        )
+
+        // ── Voorschot terugnemen (3/12/2026) ────────────────────────────────────────────
+        // Zie NewMealPayback. De geleidelijke nieuwe-maaltijd-reset geeft eerder insuline dan de oude regel. Dat deel is
+        // een voorschot. Latere doses van dezelfde stijging worden met dat voorschot (plus de extra van de gebruiker)
+        // verlaagd. Alleen omlaag, nooit onder 10% van de dosis.
+        commandedDose = applyPaybackAndFlatHighExtra(ctx, postPeak, accessLevel, logRow, status, now, commandedDose)
+
+        // ── Post-hypo-rebound rem: activeren + toepassen (24/07/2026, de gebruiker;
+        // aangescherpt + ratchet 25/07/2026, de gebruiker) ──────────────────────────
+        // Zie kdoc bij POST_HYPO_BRAKE_CATCHUP_RISE en
+        // POST_HYPO_BRAKE_ARM_MIN_IOB_RATIO hierboven. Bewust hier, ná beide
+        // hypo-checks en topGuard, als allerlaatste stap vóór de resterende
+        // bezorg-guards: episodeHypoDebtU kan deze cyclus zelf al opgebouwd
+        // zijn (door de eerste hypo-check hierboven), en die opbouw moet dan
+        // óók meteen deze cyclus al gelden — niet pas de volgende.
+        //
+        // AANSCHERPING: naast episodeHypoDebtU>0 nu ook iobRatio>=drempel
+        // vereist — zie kdoc bij POST_HYPO_BRAKE_ARM_MIN_IOB_RATIO voor het
+        // bewijs dat "elke right-sizing telt mee" te breed was.
+        //
+        // TWEEDE WAPEN-PAD (10/09/2026, analyse gebruiker — 20:59-incident):
+        // episodeHypoDebtU wordt UITSLUITEND opgebouwd als hypoProtection()
+        // een gewenste dosis terugschaalt — maar bij een echte, diepe hypo
+        // (BgZone.LOW) staat dose_access al hard op BLOCKED, dus er is nooit
+        // een voorgestelde dosis om terug te schalen en episodeHypoDebtU
+        // blijft op 0. Gevolg: hoe heftiger de hypo, hoe kleiner de kans dat
+        // deze rem daarna aanslaat — precies andersom dan bedoeld.
+        // Concreet, 20:24 bg=3,4 (BLOCKED, dus episodeHypoDebtU=0), koolhydraten,
+        // 20:59 bg=6,7 meal_state=CONFIRMED: een commit van 3,25U kwam ongeremd
+        // door, want episodeHypoDebtU=0,00 EN iobRatio=0,22 < 0,25.
+        //
+        // recentlyLow (zelfde patroon als de bestaande recente-hypo-vrijstelling
+        // bij CURVE_FIT_MIN_R2 hierboven, IN_RANGE-tak van computeDoseAccessLevel):
+        // was bg in de laatste 9 cycli (~45 min) nog <=4.4? Zo ja, wapen ook
+        // zonder episodeHypoDebtU en ZONDER de iobRatio-eis: iobRatio (IOB/
+        // maxIOB) is bij dit profiel geen betrouwbare maat voor "genoeg IOB om
+        // voorzichtig te zijn" (2,40U IOB gaf hier bijvoorbeeld maar 0,22) —
+        // en de vaste bodem (smallCorrectionMaxU) is sowieso klein genoeg om
+        // nooit schadelijk te zijn, ook als er weinig IOB is.
+        //
+        // Bewust GEEN wijziging aan de toepassing/vrijgave hieronder: de
+        // geleidelijke-vrijgave-ramp (08/09/2026) reageert al op de ECHTE
+        // bg-stijging sinds het aanslaan, dus een doorzettende, echte maaltijd
+        // (bv. na een middagdip net onder de 4, gevolgd door eten i.p.v.
+        // corrigeren) krijgt hierdoor nog steeds tijdig weer volledige toegang
+        // — dit wapen-pad maakt de rem alleen sneller/vaker AAN, nooit langer
+        // dicht dan de bestaande vrijgave-logica al toestaat.
+        val postHypo = applyPostHypoRebound(
+            ctx, config, mealSignal, tempOverrideStatus, logRow, status, now,
+            commandedDose, didCommitThisCycle, earlyFiredThisCycle, boostBudgetAddedThisCycle, commitIntendedThisCycle
+        )
+        commandedDose = postHypo.dose
+        val overridePositive = postHypo.overridePositive
+        val overrideBrakeSeverity = postHypo.overrideBrakeSeverity
+
+        logCycleDiagnostics(now)
 
         // ─────────────────────────────────────────────
         // 🧨 LATE-BOLUS HARD BLOCK (avoid hypo after/at peak)
         // If triggered: do NOT deliver now; stash into reserve instead.
         // ─────────────────────────────────────────────
-        val lateBolus = computeLateBolusBlock(
-            ctx = ctx,
-            peak = peak,
-            mealSignal = mealSignal,
-            postPeak = postPeak,
-            topPlateauConfirmed = topPlateauConfirmed,
-
-            config = config
+        val lateGuards = applyLateAndPeakGuards(
+            input, ctx, config, mealSignal, peak, postPeak, zoneEnum, logRow, status, now,
+            commandedDose, commandedDoseIsFromCommit, lateDecayMul, topPlateauConfirmed
         )
-
-        if (lateBolus.block && commandedDose > 0.0) {
-
-            status.append(lateBolus.reason + " → stash & commandedDose=0\n")
-
-            // stash i.p.v. deliver (zelfde reserve-mechanisme dat je al hebt)
-            if (lateBolus.stashInstead) {
-                reservedInsulinU += commandedDose
-                reserveAddedAt = reserveAddedAt ?: now
-                reserveCause = ReserveCause.POST_PEAK_TOP
-                reserveActionThisCycle = "STASH"
-                reserveDeltaThisCycle += commandedDose
-
-                status.append(
-                    "RESERVE STASH (POST_PEAK_TOP): " +
-                        "${"%.2f".format(commandedDose)}U → reserved=${"%.2f".format(reservedInsulinU)}U\n"
-                )
-            }
-
-            commandedDose = 0.0
-            doseCutTrace.mark("LATE_BOLUS_BLOCK", commandedDose)
-            earlyConfirmDone = false
-            logRow.guardPeakLimited = true
-        }
-
-        // 10-min burst cap
-        if (commandedDose > 0.0) {
-
-            val delivered10m = deliveredInLastMinutes(now, 10)
-            logRow.burstDelivered10m = delivered10m
-
-            // basis cap: max ~1.1×maxSMB per 10m
-            // maar iets ruimer als BG echt hoog is (zone HIGH/EXTREME) én we nog niet plateau zijn
-            val fastPlateau =
-                ctx.recentSlope <= 0.30 && kotlin.math.abs(ctx.recentDelta5m) <= 0.04
-
-            val highRoom = if ((zoneEnum == BgZone.HIGH || zoneEnum == BgZone.EXTREME) && !fastPlateau) 1.45 else 1.10
-            var cap10m = highRoom * config.maxSMB
-
-            // Als FCLvNext zelf kort geleden een grote earlyBoost heeft gegeven
-            // (stage2/3), dan is die dosis al 'ingepland' en telt hij mee in
-            // burst_delivered_10m. Stage3 en de eerste watching commit krijgen
-            // daardoor onterecht een reacquire-cap van 0.35U.
-            // Fix: verhoog de cap tijdelijk met de earlyBoost-dosis zodat
-            // geplande stage-doses gewoon doorgang vinden.
-            val minsSinceBoost = lastEarlyBoostAt?.let {
-                org.joda.time.Minutes.minutesBetween(it, now).minutes
-            } ?: 999
-            if (minsSinceBoost <= 10 && lastEarlyBoostDoseU >= 1.0) {
-                cap10m += lastEarlyBoostDoseU
-            }
-
-            logRow.burstCap10m = cap10m
-
-            val remaining = (cap10m - delivered10m).coerceAtLeast(0.0)
-            logRow.burstRemaining10m = remaining
-
-            // Detecteer hernieuwde duidelijke stijging
-            val risingAgain =
-                ctx.recentDelta5m >= 0.08 || ctx.recentSlope >= 0.30
-
-            if (remaining <= 0.02) {
-                val midOrHigher = (zoneEnum == BgZone.MID || zoneEnum == BgZone.HIGH || zoneEnum == BgZone.EXTREME)
-                if (risingAgain && midOrHigher && ctx.deltaToTarget >= 1.0) {
-
-                    // ── DYNAMISCHE REACQUIRE-CAP (03/10/2026, de gebruiker) ──────────
-                    // AANLEIDING: Ecko's maaltijd 2/10 20:33 (avondeten mosterdsoep +
-                    // broodje ham-kaas) — tussen 19:09-19:18 wilde de commit-engine
-                    // zelf 2,04/2,30/0,63U geven (iobRatio nog maar 0,32-0,41, BG
-                    // 8,4-9,4, dus geen enkele reden tot terughoudendheid), maar deze
-                    // reacquire hield de dosis vast op een hard plafond van 0,35U, los
-                    // van hoe sterk de stijging was of hoe ver BG al van target zat.
-                    // Dat paste niet bij de rode draad "hoe verder van target, hoe
-                    // groter de correctie" die elders (persist-plateau-sterkte,
-                    // downtrend-pauzedrempel) al wordt toegepast.
-                    // FIX: het plafond loopt nu op van 0,35U (bij een twijfelachtige
-                    // stijging) tot 0,80U (bij een duidelijke, aanhoudende stijging
-                    // ver boven target) — ALLEEN in de vroege fase van een maaltijd,
-                    // vóór de piekrem actief is (!postPeak.suppress) en zolang IOB nog
-                    // ruim onder de brandgrens zit (iobRatio<0,55). Dat is precies het
-                    // gat dat Ecko's maaltijd blootlegde: de rem had op die momenten
-                    // nog niet ingegrepen, dus verruimen hier raakt NIET de latere,
-                    // bewust voorzichtige fase (waar de rem al wel aanstaat).
-                    // VEILIGHEIDSVANGNET: niet verruimen als de bloedsuiker deze
-                    // cyclus zelf al aan het afvlakken/dalen is (ctx.acceleration<=0),
-                    // ook als de officiële hypo-vlag nog niet aanslaat — backtest
-                    // (Rick, 28/9 08:49) liet zien dat de bestaande hypo-voorspelling
-                    // (hypo_projected_bg stond toen op 10,2) een latere crash naar
-                    // 3,9 mmol 45 minuten later niet had voorzien.
-                    // BACKTEST (volle week, beide gebruikers, CSV's 30/9 en 3/10):
-                    // Ecko +6,2U/week verdeeld over 40 momenten (laagste BG binnen
-                    // 90min nadien over alle momenten: 5,2 mmol, geen hypo-risico).
-                    // Rick +7,1U/week over 33 momenten (laagste BG binnen 90min: 3,9
-                    // mmol bij het vangnet-geval hierboven — vandaar het vangnet).
-                    // Rick's eigen 26/9 23:34-23:50-crash viel volledig BUITEN deze
-                    // verruiming: op die momenten was iobRatio al >=0,55 en/of de rem
-                    // al actief, dus dit raakt niet het mechanisme dat zijn jojo
-                    // veroorzaakte.
-                    val prebrakeLowIob = ctx.iobRatio < 0.55 && !postPeak.suppress
-                    val notAlreadyTurning = ctx.acceleration > 0.0
-                    val reacquireCeiling = if (prebrakeLowIob && notAlreadyTurning) {
-                        val riseStrength = smooth01((ctx.recentSlope - 0.30) / (3.0 - 0.30))
-                        val deltaStrength = smooth01((ctx.deltaToTarget - 1.0) / (5.0 - 1.0))
-                        0.35 + 0.45 * riseStrength * deltaStrength
-                    } else {
-                        0.35
-                    }
-
-                    // Sta beperkte her-acquire toe ondanks burstcap
-                    val reacquire =
-                        (0.25 * config.maxSMB)
-                            .coerceAtLeast(0.10)
-                            .coerceAtMost(reacquireCeiling)
-
-                    val before = commandedDose
-                    commandedDose = minOf(commandedDose, reacquire)
-
-                    status.append(
-                        "BURSTCAP REACQUIRE: risingAgain → " +
-                            "${"%.2f".format(before)}→${"%.2f".format(commandedDose)}U " +
-                            "(plafond=${"%.2f".format(reacquireCeiling)})\n"
-                    )
-                    doseCutTrace.mark("BURST_CAP", commandedDose)
-
-                } else {
-
-                    status.append(
-                        "BURSTCAP: delivered10m=${"%.2f".format(delivered10m)}U " +
-                            ">= cap10m=${"%.2f".format(cap10m)}U → commandedDose=0\n"
-                    )
-
-                    commandedDose = 0.0
-                    doseCutTrace.mark("BURST_CAP", commandedDose)
-                    earlyConfirmDone = false
-                }
-            }
-
-        }
-
-
-
-        // ── Universele taper-clamp (13/07/2026, de gebruiker; uitgebreid naar unanchored
-        // 14/08/2026, de gebruiker) ──────────────────────────────────────────────────
-        // Vangt het scenario "grote, late commit vlak op de piek" af, ongeacht
-        // via welk pad commandedDose daar terechtkomt (finalDose-fallback of een
-        // ongetemperd commit-pad). Werkt op episodePeakCommitU × lateDecayMul —
-        // dezelfde afbouwlogica die de commit-branch al gebruikt — zodat de
-        // clamp geen nieuw gedrag introduceert, alleen een bestaande grens
-        // universeel afdwingt.
-        // !commandedDoseIsFromCommit: raakt NOOIT een dosis die de taper-aware
-        // commit-branch zelf al bewust heeft vastgesteld (die branch tempert al).
-        // !lastBgStijgtNogFors: het escape-ventiel voor een echt nog-doorzettende
-        // stijging blijft ongemoeid.
-        //
-        // AANLEIDING UITBREIDING (14/8 13:53-13:58): deze clamp vereiste tot nu
-        // toe episodePeakCommitU>0.0 (verankerd) — precies de zeldzame situatie
-        // (zie v55/v56/v57-kdocs elders) die de meeste gewone maaltijden nooit
-        // bereiken. Bij een NIET-verankerde episode kwam een grote, late commit
-        // op de piek dus alsnog ongeremd door: committedDose was die cyclus al
-        // correct afgebouwd naar 0,15U (curveConfirmtOmslag bevestigde de
-        // omslag), maar omdat 0,15U onder effectiveMinCommitDose viel werd de
-        // commit "skipped" — en commandedDose bleef op de ONGETEMPERDE finalDose-
-        // fallback (1,53U) staan, want die skip-tak zet commandedDoseIsFromCommit
-        // nooit op true. Twee grote, ongeremde doses vlak op de piek was het
-        // gevolg. logRow.commitDoseFinal is deze cyclus al berekend (ongeacht of
-        // de drempel werd gehaald) en is exact de taper-aware referentie die hier
-        // ontbrak — bevat zelf al alle relevante afbouw (lateDecayMul, omslag-
-        // rem, AIGF), dus GEEN nogmaals × lateDecayMul hier (dat zou dubbelop
-        // afbouwen). episodeCommitCount>1: de allereerste commit van een episode
-        // blijft bewust vrij, zelfde uitzondering als elders (cappedFinalDose's
-        // commitNr<=1) — voorkomt dat een vroege, legitieme front-load-impuls
-        // hierdoor alsnog wordt afgeknepen voordat de commit-tak zelf goed op
-        // gang is.
-        // Backtest (27/7-14/8, 4959 unieke cycli): 121 momenten waar dit exact
-        // speelde (episode_commit_nr>1, verschil commandedDose-commitDoseFinal
-        // >=0,30U), gemiddeld 0,75U te veel per moment, tot 3,24U op één moment,
-        // 91,0U bij elkaar over de hele periode. Eerlijkheidshalve: het is geen
-        // eenduidig "kleiner is altijd beter" — bij de 12 grootste momenten steeg
-        // BG in 6 van de 12 gevallen daarna nog altijd door (tot +4,6 mmol/40min),
-        // en daalde in 5 van de 12. Laagste BG binnen 40 min ná zo'n moment over
-        // alle 12: 5,3 mmol — geen hypo-risico in geen van de gevallen. Dit is dus
-        // met zekerheid een architecturale inconsistentie (bevestigd door de
-        // eigen kdoc van de bestaande clamp en het feit dat hij precies voor dit
-        // scenario gebouwd is) — geen garantie dat de getemperde waarde altijd de
-        // optimale dosis is. Zie "als dit ongewenst gedrag geeft" in de
-        // leveringsbeschrijving.
-        //
-        // BUGFIX (10/09/2026, analyse gebruiker n.a.v. Rick's maaltijd 10-9
-        // 11:49): de episodeCommitCount>1-tak hierboven gebruikte tot nu toe
-        // logRow.commitDoseFinal — maar logRow wordt ELKE cyclus vers
-        // aangemaakt, dus commitDoseFinal staat op 0,00 op elke cyclus waar
-        // de commit-tak niet draait (bv. commitCooldown), niet alleen op
-        // cycli waar een echte commit naar 0 werd afgebouwd. Gevolg: elke
-        // niet-commit-cyclus na de eerste commit kreeg een plafond van
-        // exact config.minCommitDose×0,5 = 0,15U, ongeacht wat finalDose
-        // zelf berekende. Rick's csv (10/09 12:04-12:59, rijen 678/683/
-        // 688/689): commandedDose steeds naar 0,15U geknepen terwijl
-        // finalDose 2,86/2,34/0,72/0,70U was — 175 minuten aanhoudende
-        // onderdosering tijdens een 6,0→15,2+ mmol-stijging, zonder dat één
-        // guard-vlag afging (dit pad zet er geen). Fix: gebruik
-        // lastKnownCommitDoseFinalU (zie kdoc bij de declaratie) — hetzelfde
-        // "overleeft de cyclus"-patroon als lastKnownLateDecayMul hierboven
-        // al had, nu ook hier.
-        // Experiment "cover decay": in a cycle without the commit block, lateDecayMul is still the stored old value.
-        if (!coverDecayAppliedThisCycle) {
-            lateDecayMul = blendCoverDecay(ctx, lateDecayMul, episodeCommitCount + 1, now.millis, status)
-        }
-        // Experiment "night plateau" (4/12/2026, see NightPlateau): state per cycle (samples, lock, quality). Not a dose layer
-        // by itself. It only lets the ceiling below go up a little, at night, when the BG hangs above target.
-        val nightPlateauStrength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.NIGHT_PLATEAU)
-        val nightPlateau = NightPlateau.onCycle(
-            context, now.millis, ctx.input.bgNow, ctx.input.targetBG, input.isNight, input.nightTransitionFraction,
-            ctx.recentSlope, nightPlateauStrength
-        )
-        var nightPlateauReleasedU = 0.0
-        if (commandedDose > 0.0 && !lastBgStijgtNogFors && !commandedDoseIsFromCommit) {
-            val taperCeiling = when {
-                episodePeakCommitU > 0.0 ->
-                    (episodePeakCommitU * lateDecayMul).coerceAtLeast(config.minCommitDose * 0.5)
-                episodeCommitCount > 1 ->
-                    lastKnownCommitDoseFinalU.coerceAtLeast(config.minCommitDose * 0.5)
-                else -> null
-            }
-            if (taperCeiling != null && commandedDose > taperCeiling) {
-                val before = commandedDose
-                commandedDose = NightPlateau.releasedCeiling(
-                    taperCeiling, before, nightPlateauStrength, nightPlateau.quality, nightPlateau.weight
-                )
-                nightPlateauReleasedU = commandedDose - taperCeiling
-                status.append(
-                    "TAPER CLAMP: ${"%.2f".format(before)}->${"%.2f".format(commandedDose)}U " +
-                        "(episodePeakCommitU=${"%.2f".format(episodePeakCommitU)} " +
-                        "commitDoseFinal=${"%.2f".format(logRow.commitDoseFinal)} " +
-                        "lastKnownCommitDoseFinalU=${"%.2f".format(lastKnownCommitDoseFinalU)} " +
-                        "xlateDecayMul=${"%.2f".format(lateDecayMul)})\n"
-                )
-                if (nightPlateauReleasedU > 0.005) {
-                    status.append(
-                        "NACHT-PLATEAU: plafond ${"%.2f".format(taperCeiling)}->${"%.2f".format(commandedDose)}U " +
-                            "(gewicht ${"%.2f".format(nightPlateau.weight)}, kwaliteit ${"%.2f".format(nightPlateau.quality)})\n"
-                    )
-                    NightPlateau.recordRelease(context, now.millis)
-                }
-            }
-        }
-        doseCutTrace.mark("TAPER_CLAMP", commandedDose)
-        // 7/12/2026: the same release for the layers that held the BG at night (persistence hold, peak suppression, trajectory
-        // damping). A part of what they cut comes back, never when a safety layer cut in this cycle or the hypo check is active.
-        if (nightPlateauStrength > 0.0 && !commandedDoseIsFromCommit) {
-            val plateauCutU = doseCutTrace.cutBy(NightPlateau.PLATEAU_LAYERS)
-            val safetyCutU = doseCutTrace.cutBy(NightPlateau.SAFETY_LAYERS) + (if (logRow.hypoActive) 1.0 else 0.0)
-            val extraU = NightPlateau.extraRelease(
-                plateauCutU, safetyCutU, nightPlateauStrength, nightPlateau.quality, nightPlateau.weight
-            )
-            if (extraU > 0.005) {
-                val beforeExtra = commandedDose
-                commandedDose += extraU
-                nightPlateauReleasedU += extraU
-                status.append(
-                    "NACHT-PLATEAU: afgekapt door plateau-lagen ${"%.2f".format(plateauCutU)}U, " +
-                        "${"%.2f".format(beforeExtra)}->${"%.2f".format(commandedDose)}U " +
-                        "(gewicht ${"%.2f".format(nightPlateau.weight)}, kwaliteit ${"%.2f".format(nightPlateau.quality)})\n"
-                )
-                NightPlateau.recordRelease(context, now.millis)
-                doseCutTrace.mark("NIGHT_PLATEAU", commandedDose)
-            }
-        }
-        // The CSV columns come from these events (merged at export), so the log row is not touched.
-        if (nightPlateauStrength > 0.0 && (nightPlateau.weight > 0.001 || nightPlateau.locked || nightPlateauReleasedU > 0.005)) {
-            NightPlateau.addEvent(
-                context,
-                NightPlateau.Event(now.millis, nightPlateau.weight, nightPlateau.quality, nightPlateauReleasedU, nightPlateau.locked)
-            )
-        }
-
-        // v151: ceiling for a normal dose right after a commit (see POST_COMMIT_*).
-        // The commit cooldown does not stop this path, so a second big dose could follow 4 min later.
-        if (commandedDose > 0.0 && !commandedDoseIsFromCommit && postCommitRefU > 0.0) {
-            val minsSinceRef = minutesSince(postCommitRefAt, now).toDouble()
-            if (minsSinceRef in 0.0..POST_COMMIT_WINDOW_MIN) {
-                val ceiling = postCommitRefU * POST_COMMIT_CEIL_FRAC *
-                    smooth01(minsSinceRef / POST_COMMIT_WINDOW_MIN)
-                val excess = (commandedDose - ceiling).coerceAtLeast(0.0)
-                val weight = smoothRamp(commandedDose, POST_COMMIT_DOSE_FROM, POST_COMMIT_DOSE_TO)
-                val cut = excess * weight
-                if (cut > 0.0) {
-                    val before = commandedDose
-                    commandedDose -= cut
-                    status.append(
-                        "POST-COMMIT CEILING: ${"%.2f".format(before)}->${"%.2f".format(commandedDose)}U " +
-                            "(ref=${"%.2f".format(postCommitRefU)}U ${minsSinceRef.toInt()}min ago, " +
-                            "ceiling=${"%.2f".format(ceiling)}U, weight=${"%.2f".format(weight)})\n"
-                    )
-                }
-            }
-        }
-        doseCutTrace.mark("POST_COMMIT_CEILING", commandedDose)
+        commandedDose = lateGuards.dose
+        lateDecayMul = lateGuards.lateDecayMul
 
         // ─────────────────────────────────────────────
         // ⏩ VROEGE DOSIS BIJ BEVESTIGDE STIJGING (12/10/2026)
@@ -12610,81 +14178,9 @@ class FCLvNext(
         // peak-approach taper hieronder: die blijven dus volledig van kracht.
         // De extra eenheden zijn geen extra insuline over de hele maaltijd: ze komen
         // eerder, en tellen mee in de IOB, zodat de latere afbouw kleiner uitvalt.
-        if (mealSignal.state == MealState.NONE) episodeFrontloadExtraU = 0.0
-        if (commandedDose > 0.0 &&
-            mealSignal.state == MealState.CONFIRMED &&
-            vroegeStijgingBevestigdThisCycle &&
-            episodePeakCommitU == 0.0 &&                       // nog vóór de eerste echte (grote) commit
-            accessLevel == DoseAccessLevel.NORMAL &&
-            postPeak.suppressReason == "NONE" &&
-            !postHypoBrakeActive && !logRow.hypoActive
-        ) {
-            // Dynamische grenzen: het zwakste van vijf gewichten (0..1) bepaalt hoeveel meegaat.
-            val frontloadWeight = minOf(
-                smoothRamp(ctx.recentDelta5m, FRONTLOAD_DELTA5M_FROM, FRONTLOAD_DELTA5M_TO),
-                smoothRamp(ctx.iobRatio, FRONTLOAD_IOB_RATIO_FROM, FRONTLOAD_IOB_RATIO_TO),
-                smoothRamp(projectedMinNoInsulinThisCycle, FRONTLOAD_PROJ_MIN_FROM, FRONTLOAD_PROJ_MIN_TO),
-                smoothRamp(ctx.input.bgNow, FRONTLOAD_BG_FROM, FRONTLOAD_BG_TO),
-                smoothRamp(ctx.deltaToTarget, FRONTLOAD_ABOVE_TARGET_FROM, FRONTLOAD_ABOVE_TARGET_TO)
-            )
-            if (frontloadWeight >= FRONTLOAD_MIN_WEIGHT) {
-                val wanted = minOf(finalDose * FRONTLOAD_FRACTION * frontloadWeight, FRONTLOAD_MAX_PER_CYCLE_U)
-                val room = (FRONTLOAD_MAX_EXTRA_PER_EPISODE_U - episodeFrontloadExtraU).coerceAtLeast(0.0)
-                val extra = minOf(wanted - commandedDose, room)
-                if (extra > 0.05) {
-                    val beforeFrontload = commandedDose
-                    commandedDose += extra
-                    episodeFrontloadExtraU += extra
-                    status.append(
-                        "VROEGE DOSIS: ${"%.2f".format(beforeFrontload)}→${"%.2f".format(commandedDose)}U " +
-                            "(gewicht=${"%.2f".format(frontloadWeight)}, finalDose=${"%.2f".format(finalDose)}, " +
-                            "rΔ5m=${"%.2f".format(ctx.recentDelta5m)}, iobR=${"%.2f".format(ctx.iobRatio)}, " +
-                            "extra deze episode=${"%.2f".format(episodeFrontloadExtraU)}/" +
-                            "${"%.1f".format(FRONTLOAD_MAX_EXTRA_PER_EPISODE_U)}U)\n"
-                    )
-                }
-            }
-        }
-        doseCutTrace.mark("EARLY_FRONTLOAD", commandedDose)
-
-        // ─────────────────────────────────────────────
-        // 🛟 HERSTEL-BUFFER NA BIJNA-HYPO (12/10/2026)
-        // ─────────────────────────────────────────────
-        // Zie kdoc bij REBOUND_*. Staat na de vroege-dosis regel, zodat de buffer ook die
-        // extra eenheden begrenst, en vóór de IOB hard cap (die blijft van kracht).
-        // Alleen de dosis wordt kleiner, nooit groter. Het ingehouden deel komt later alsnog
-        // als de stijging doorzet, want de loop rekent elke cyclus opnieuw.
-        run {
-            val refMs = ctx.input.bgHistory.maxOfOrNull { it.first.millis } ?: return@run
-            while (reboundDoseLog.isNotEmpty() && refMs - reboundDoseLog.first().first > REBOUND_WINDOW_MIN * 60_000L) {
-                reboundDoseLog.removeFirst()
-            }
-            if (commandedDose <= 0.0) return@run
-            val lowestPoint = ctx.input.bgHistory
-                .filter { refMs - it.first.millis <= REBOUND_LOOKBACK_MIN * 60_000L }
-                .minByOrNull { it.second } ?: return@run
-            val lowestBg = lowestPoint.second
-            val lowestAgeMin = (refMs - lowestPoint.first.millis) / 60_000.0
-            val severity = smoothRamp(lowestBg, REBOUND_SEVERITY_BG_FROM, REBOUND_SEVERITY_BG_TO) *
-                smoothRamp(lowestAgeMin, REBOUND_AGE_FADE_FROM_MIN, REBOUND_AGE_FADE_TO_MIN)
-            if (severity < REBOUND_MIN_SEVERITY || input.effectiveISF <= 0.0) return@run
-            val riseFrac = smooth01((ctx.input.bgNow - lowestBg) / REBOUND_RISE_FULL_MMOL)
-            val bufferMmol = lerp(REBOUND_BUFFER_MMOL_NONE, REBOUND_BUFFER_MMOL_DEEP, severity)
-            val bufferU = bufferMmol / input.effectiveISF * (1.0 + REBOUND_RISE_GROWTH * riseFrac)
-            val alreadyGivenU = reboundDoseLog.sumOf { it.second }
-            val remainingU = (bufferU - alreadyGivenU).coerceAtLeast(0.0)
-            if (commandedDose > remainingU) {
-                val beforeBuffer = commandedDose
-                commandedDose = remainingU
-                status.append(
-                    "HERSTEL-BUFFER: ${"%.2f".format(beforeBuffer)}→${"%.2f".format(commandedDose)}U " +
-                        "(laagste BG ${REBOUND_LOOKBACK_MIN}m=${"%.1f".format(lowestBg)}, ernst=${"%.2f".format(severity)}, " +
-                        "stijging=${"%.2f".format(riseFrac)}, buffer=${"%.1f".format(bufferU)}U, " +
-                        "al gegeven=${"%.1f".format(alreadyGivenU)}U)\n"
-                )
-                doseCutTrace.mark("REBOUND_BUFFER", commandedDose)
-            }
-        }
+        commandedDose = applyEarlyFrontloadAndReboundBuffer(
+            ctx, input, mealSignal, postPeak, accessLevel, finalDose, logRow, status, commandedDose
+        )
 
         // ─────────────────────────────────────────────
         // 🛡️ IOB HARD CAP + DYNAMIC OVERSHOOT
@@ -12692,67 +14188,7 @@ class FCLvNext(
 
 
 
-        if (commandedDose > 0.0) {
-
-            // Dynamische overshoot: 0..10% op basis van smoothed trend
-            val iobOvershootFactor =
-                computeIobOvershootFactor(
-                    smoothedSlope = ctx.slope,
-                    deltaToTarget = ctx.deltaToTarget,
-                    maxOvershootPct = 0.10      // later eventueel preference
-                )
-            logRow.iobOvershootFactor = iobOvershootFactor
-
-            val before = commandedDose
-
-            commandedDose =
-                clampDoseByIob(
-                    commandedDose = commandedDose,
-                    currentIob = input.currentIOB,
-                    maxIob = input.maxIOB,
-                    overshootFactor = iobOvershootFactor
-                )
-            doseCutTrace.mark("IOB_HARD_CAP", commandedDose)
-
-// ✅ GECONSOLIDEERD (30/06/2026): piek-nadering taper via postPeak.peakBrake
-            // i.p.v. eigen losse conditie (was: ctx.slope in -0.10..0.50, te laat
-            // bij hoge IOB — zie computePeakBrake() voor de volledige toelichting).
-            // HERZIEN (19/09/2026, de gebruiker): hardBrake is hersteld als
-            // daadwerkelijke lockout (zie evaluatePostPeak()) — bij hardBrake=true
-            // is commandedDose op dit punt dus al 0 en doet deze softBrakeFactor-
-            // toepassing niets meer (0×factor=0). Deze taper is nu alleen nog
-            // relevant voor de MILDERE regio waar hardBrake niet aansloeg.
-            if (commandedDose > 0.0) {
-                val peakApproachFactor: Double = postPeak.peakBrake.softBrakeFactor
-
-                logRow.peakApproachFactor = peakApproachFactor
-                if (peakApproachFactor < 1.0 - 1e-9) {
-                    val headroom = (input.maxIOB - input.currentIOB).coerceAtLeast(0.0)
-                    val reducedHeadroom = headroom * peakApproachFactor
-                    val beforeTaper = commandedDose
-                    commandedDose = minOf(commandedDose, reducedHeadroom)
-                    doseCutTrace.mark("PEAK_APPROACH_TAPER", commandedDose)
-                    if (commandedDose < beforeTaper - 1e-9) {
-                        status.append(
-                            "PEAK-APPROACH TAPER: iobR=${"%.2f".format(ctx.iobRatio)} " +
-                                "severity=${"%.2f".format(postPeak.peakBrake.severity)} " +
-                                "factor=${"%.2f".format(peakApproachFactor)} " +
-                                "→ dose ${"%.2f".format(beforeTaper)}→${"%.2f".format(commandedDose)}U\n"
-                        )
-                    }
-                }
-            }
-
-            if (commandedDose < before - 1e-9) {
-                logRow.guardIobLimited = true
-                status.append(
-                    "IOB CLAMP: dose ${"%.2f".format(before)}→${"%.2f".format(commandedDose)}U " +
-                        "(iob=${"%.2f".format(input.currentIOB)} " +
-                        "max=${"%.2f".format(input.maxIOB)} " +
-                        "×${"%.2f".format(iobOvershootFactor)})\n"
-                )
-            }
-        }
+        commandedDose = applyIobHardCap(ctx, input, postPeak, logRow, status, commandedDose)
 
         // ─────────────────────────────────────────────
         // 🛡️ AFTERLOAD GUARD: begrens late/nafase dosering
@@ -12772,221 +14208,10 @@ class FCLvNext(
         //   Watching stopt eerder als fd60 hoog is — blokkeert grote doses
         //   voordat de afterload guard ze hoeft te schalen.
         // ─────────────────────────────────────────────
-        if (commandedDose > 0.0) {
-
-            // Laag 1: futureDrop60 guard
-            // futureDrop60 is in mmol/L (deltaIob * effectiveISF).
-            // Drempel: 0.56 mmol (= 10 mg/dL equivalent).
-            // Bereik: 0.80 mmol span (0.56-1.36 mmol) met max 80% reductie.
-            // Steile curve: bij fd60=0.99 mmol (typische piek) al 57% reductie.
-            // Vloer 20%: nooit meer dan 80% reductie zodat er altijd een kleine
-            // correctiedosis mogelijk blijft bij echte tweede gang.
-            // Normale frontload heeft fd60 < 0.10 mmol → guard volledig inactief.
-            val futureDrop60Mmol = peak.futureDrop60   // in mmol/L
-            // iob_ratio bepaalt hoe sterk de fd60 guard actief is:
-            //   iob_r < 0.50: frontload nog volop nodig → guard inactief
-            //   iob_r 0.50-0.65: overgang → guard gradueel actief
-            //   iob_r > 0.65: genoeg insuline aan boord → guard volledig actief
-            // Dit onderscheidt correctie: bij episode 1 (iob_r 0.62-0.83)
-            // remt de guard terecht, bij episode 2 met lage iob_r (0.47-0.56)
-            // laat de guard de frontload vrij.
-            val fd60IobFactor: Double = when {
-                ctx.iobRatio < 0.50 -> 0.0
-                ctx.iobRatio <= 0.65 -> (ctx.iobRatio - 0.50) / 0.15
-                else -> 1.0
-            }
-            // Slope-demper: als BG nog fors stijgt is de futureDrop60 voorspelling
-            // wel correct (IOB gáát de BG doen dalen), maar die daling komt PAS
-            // nadat de BG zijn piek heeft bereikt. Ondertussen moet het systeem nog
-            // kunnen doseren. De guard wordt daarom deels opgeschort bij actieve stijging:
-            //   slope >= 3.0 mmol/h → guard op 30% (BG stijgt harder dan insuline werkt)
-            //   slope >= 2.0 mmol/h → guard op 55%
-            //   slope >= 1.0 mmol/h → guard op 80%
-            //   slope < 1.0         → guard volledig actief (BG stabiel/dalend)
-            // Achtergrond 28/06/2026: bij de maaltijden van 25–28 juni remde
-            // de guard al op 0.43–0.65 terwijl BG met 5–8 mmol/h steeg naar 12–14 mmol.
-            // De guard combineert dan met late_decay_mul=0.10 en commitIobFactor=0.22 tot
-            // een effectieve dosis van <0.05U op het commit-pad — de EarlyBoost is dan
-            // de enige route, maar die stopt bij commit 4 (iobRatio > 0.50).
-            val slopeAfterloadDemper = when {
-                ctx.slope >= 3.0 -> 0.30
-                ctx.slope >= 2.0 -> 0.55
-                ctx.slope >= 1.0 -> 0.80
-                else             -> 1.0
-            }
-            val effectiveFd60IobFactor = fd60IobFactor * slopeAfterloadDemper
-
-            val futureDrop60Scale: Double = if (futureDrop60Mmol <= 8.0 || effectiveFd60IobFactor == 0.0) {
-                1.0
-            } else {
-                val baseReductie = when {
-                    futureDrop60Mmol <= 12.0 -> ((futureDrop60Mmol - 8.0) / 4.0) * 0.40
-                    else -> (0.40 + ((futureDrop60Mmol - 12.0) / 8.0) * 0.40).coerceAtMost(0.80)
-                }
-                (1.0 - baseReductie * effectiveFd60IobFactor).coerceAtLeast(0.20)
-            }
-
-            // Laag 1b: tijdelijke verzwaring direct na een grote commit
-            //
-            // Achtergrond (17/06-incident): een korte, scherpe stijging
-            // (snoep/drop) gaf in twee opeenvolgende cycli 4.69U + 2.60U.
-            // Op het moment van de tweede dosis was futureDrop60 nog maar
-            // net over de 8.0-drempel gekomen (de IOB-sprong van de eerste
-            // dosis was nog vers), waardoor laag 1 maar 11% afremde — te
-            // weinig om de stapeling te voorkomen. Analyse van 51 historische
-            // episodes toonde geen betrouwbaar vroeg kinematisch signaal om
-            // zo'n korte, "lege" stijging te onderscheiden van een echte
-            // maaltijd op het moment zelf — daarom grijpt deze laag niet in
-            // op basis van curve-vorm, maar puur op recente dosis-grootte:
-            // vlak na een forse commit is voorzichtigheid altijd verstandig,
-            // ongeacht de oorzaak van de stijging.
-            //
-            // Werking: binnen ~10 min (2 cycli) na een commit >= 1.5U wordt
-            // dezelfde fd60-curve als laag 1 toegepast, maar met een lagere
-            // bodem (max 90% reductie i.p.v. 80%) — kortdurend en zelf-
-            // beperkend, want zodra het venster verstrijkt of futureDrop60
-            // weer onder 8.0 zakt is deze laag net als laag 1 inactief.
-            // Normale, doorlopende maaltijden met geleidelijk oplopende IOB
-            // raken deze laag niet: die houden futureDrop60 doorgaans onder
-            // de 8.0-drempel totdat het venster al verstreken is.
-            val minutesSinceLastBigCommit = lastBigCommitAtSnapshot?.let {
-                org.joda.time.Minutes.minutesBetween(it, now).minutes
-            } ?: 999
-            val postBigCommitActive =
-                lastBigCommitDoseSnapshot >= 1.5 && minutesSinceLastBigCommit in 0..10
-            val postBigCommitScale: Double = if (postBigCommitActive && futureDrop60Mmol > 8.0 && fd60IobFactor > 0.0) {
-                val baseReductie = when {
-                    futureDrop60Mmol <= 12.0 -> ((futureDrop60Mmol - 8.0) / 4.0) * 0.40
-                    else -> (0.40 + ((futureDrop60Mmol - 12.0) / 8.0) * 0.40).coerceAtMost(0.80)
-                }
-                (1.0 - baseReductie * fd60IobFactor * 1.5).coerceAtLeast(0.10)
-            } else 1.0
-            if (postBigCommitActive && postBigCommitScale < 0.999) {
-                status.append(
-                    "POST-COMMIT REM ×${"%.2f".format(postBigCommitScale)} " +
-                        "(${minutesSinceLastBigCommit}min na ${"%.2f".format(lastBigCommitDoseSnapshot)}U, fd60=${"%.1f".format(futureDrop60Mmol)})\n"
-                )
-            }
-
-            // Laag 2: hoge IOB + late fase guard
-            val minutesSinceEpisode = mealEpisodeStartTime?.let {
-                org.joda.time.Minutes.minutesBetween(it, now).minutes
-            } ?: 0
-            // Tijdsgrens 40 min: remmen zodra maaltijdcurve begint af te vlakken
-            val isLatePhase = minutesSinceEpisode > 40
-            // Drempel 0.70: ook bij iob_ratio 0.70-0.79 al licht remmen
-            val highIobLateWaveScale: Double = if (isLatePhase && ctx.iobRatio > 0.70) {
-                val excess = (ctx.iobRatio - 0.70) / 0.30   // 0..1 over bereik 0.70-1.00
-                1.0 - (excess * 0.60).coerceIn(0.0, 0.60)   // max 60% reductie
-            } else 1.0
-
-            // Laag 2b: late tweede golf — onafhankelijk van actuele iobRatio
-            //
-            // Achtergrond (12/06-episode): na een eerste piek+daling kan de
-            // IOB tussentijds uitwerken (iob_ratio terug naar ~0.10) terwijl
-            // de BG vervolgens een TWEEDE keer stijgt door dezelfde
-            // (vetrijke) maaltijd. Laag 2 grijpt dan niet in omdat
-            // iobRatio > 0.70 niet gehaald wordt — het systeem "ziet" een
-            // frisse episode en geeft een volle frontload-dosis, die samen
-            // met de net-uitgewerkte IOB-rest overshoot en een late hypo
-            // veroorzaakt.
-            //
-            // Laag 2b kijkt daarom alleen naar minutesSinceEpisode, los van
-            // iobRatio: hoe langer de episode al loopt, hoe meer een nieuwe
-            // forse dosis wordt teruggeschaald. Tussen 90-180 min loopt de
-            // reductie lineair op tot max 60%; binnen 90 min (normale
-            // episodes) is deze laag volledig inactief.
-            //
-            // GAT (2/9-incident, v92): de piek-episode (peakEstimator/
-            // activeMealEpisodeId) sluit pas als er ÉÉN cyclus is met zowel
-            // mealSignal.state==NONE als een écht vlak plateau (exit-
-            // voorwaarde B bij peakEstimator vereist |slope|<0.20). Een
-            // normale na-maaltijd-daling is per definitie hellend, niet
-            // vlak — bij een maaltijdritme van 1,5-2u loopt de daling van de
-            // ene maaltijd in de praktijk vaak door tot de volgende alweer
-            // een nieuwe stijging inzet, zonder dat de episode ooit sluit.
-            // Gevolg: twee (of meer) volledig losse, gewone maaltijden delen
-            // dan ongewild dezelfde, steeds ouder wordende episode, en de
-            // tweede/derde maaltijd wordt door laag 2b afgeremd alsof het
-            // een late golf van de EERSTE maaltijd is, terwijl het gewoon
-            // een verse, aparte maaltijd is. Concreet voorval: maaltijd
-            // 18:44 (2/9) zat al 194 min in een episode die in werkelijk-
-            // heid van een eerdere, allang afgeronde maaltijd om 15:54
-            // stamde; een 1,09U-commit werd hierdoor tot 0,44U afgeknepen.
-            //
-            // FIX: vereis, naast de duur, ook `episodePeakCommitU > 0.0` —
-            // dat veld wordt uitsluitend verankerd door een commit die zelf
-            // al ≥PEAK_ANCHOR_THRESHOLD_FRAC (75%) van maxSMB was (zie kdoc
-            // daar), dus al bevestigd bewijs dat dít een substantiële
-            // maaltijd betreft, niet alleen "het duurt al lang". Bij het
-            // 2/9-incident stond episodePeakCommitU nog op 0,00 — er was
-            // nog nooit een grote commit in die episode geweest. Steekproef
-            // over de volledige week 26/8-2/9 (alle clusters met episode
-            // >100 min): bij gevallen met een reeds verankerde grote commit
-            // (bijv. 26/8 22:34, 3,91U; 29/8 17:04, 3,52U) blijft laag 2b nu
-            // gewoon actief — precies het 12/06-scenario waar hij voor
-            // gebouwd is. Bij gevallen zonder verankerde commit (bijv. 1/9
-            // 03:19 nachtepisode, en de 2/9-episode van dit incident) stond
-            // episodePeakCommitU op 0,00 en wordt laag 2b nu terecht over-
-            // geslagen. Overige episode-state (episodeCommitCount, hypo-
-            // schuld, taper-anker, trickle-gate uit v91) blijft ongewijzigd
-            // — alleen deze ene afterload-laag krijgt de extra voorwaarde.
-            //
-            // 07/11/2026 (de gebruiker, 19:12-20:17): de leeftijd van de OUDE episode gaf ook een
-            // NIEUWE stijging in die episode een korting tot 40%. Nu gradueel gemaakt: de korting
-            // vervaagt met NewRiseWeight (stijging vanaf het dal van het laatste uur x huidige helling).
-            // Een echte staart (geen nieuwe stijging) houdt dezelfde korting als voorheen.
-            val newRiseWeightLate = NewRiseWeight.calculate(
-                ctx.input.bgNow,
-                ctx.input.bgHistory
-                    .filter { it.first.millis >= now.millis - NewRiseWeight.WINDOW_MIN * 60_000L }
-                    .map { it.second },
-                ctx.recentSlope
-            )
-            val lateSecondWaveScale: Double = if (minutesSinceEpisode > 90 && episodePeakCommitU > 0.0) {
-                val frac = ((minutesSinceEpisode - 90).toDouble() / 90.0).coerceAtMost(1.0)
-                1.0 - frac * 0.60 * (1.0 - newRiseWeightLate)
-            } else 1.0
-
-            // ── AIGF-reductie als extra afterload-laag (14/07/2026) ──────
-            // Alleen actief als AIGF>100 (gevoeliger, minder insuline nodig).
-            // Bewust in DEZE laag (i.p.v. rechtstreeks op committedDose): de
-            // afterload-groep is per definitie de "afbouw ná de grote commit"-
-            // fase (futureDrop60/highIobLateWave/lateSecondWave/postBigCommit
-            // werken hier allemaal al zo) — precies zoals de gebruiker vroeg:
-            // "getallen boven de 100 als extra afbouw nadat de eerste echt
-            // grotere commit is geweest". AIGF-B<100 heeft hier bewust GEEN
-            // effect (dat loopt uitsluitend via aigfCommitBoost hierboven).
-            // 28/07/2026 (herzien): gebruikt nu component A (continu,
-            // vorige-dag-naijling) i.p.v. de oude, ongesplitste waarde — dit is
-            // precies het "gehele volgende 24 uur"-effect dat A moet dekken.
-            val aigfAfterloadScale = if (aigfEnabled && aigfSmoothedAPct > 100.0 + 1e-9)
-                (100.0 / aigfSmoothedAPct)
-            else 1.0
-            val afterloadScale = futureDrop60Scale * highIobLateWaveScale * lateSecondWaveScale * postBigCommitScale * aigfAfterloadScale
-            logRow.afterloadFutureDrop60Scale = futureDrop60Scale
-            logRow.afterloadHighIobLateScale  = highIobLateWaveScale
-            // lateSecondWaveScale en postBigCommitScale zijn bewust niet
-            // toegevoegd aan LogRow/Entity: dat zou een Room schema-bump
-            // vereisen die (met de huidige fallbackToDestructiveMigration)
-            // de 7-dagen cyclus-log wist. Beide waarden zijn zichtbaar via
-            // de status-regels (hieronder resp. hierboven).
-
-            if (afterloadScale < 1.0 - 1e-9) {
-                val beforeAfterload = commandedDose
-                commandedDose *= afterloadScale
-                doseCutTrace.mark("AFTERLOAD_GUARD", commandedDose)
-                status.append(
-                    "AFTERLOAD GUARD: fd60=${"%.2f".format(futureDrop60Mmol)}mmol " +
-                        "fdScale=${"%.2f".format(futureDrop60Scale)} " +
-                        "iobR=${"%.2f".format(ctx.iobRatio)} " +
-                        "late=${isLatePhase}(${minutesSinceEpisode}min) " +
-                        "hiScale=${"%.2f".format(highIobLateWaveScale)} " +
-                        "lateWaveScale=${"%.2f".format(lateSecondWaveScale)} " +
-                        "→ dose ${"%.2f".format(beforeAfterload)}→${"%.2f".format(commandedDose)}U\n"
-                )
-            }
-        }
+        commandedDose = applyAfterloadGuard(
+            ctx, peak, logRow, status, now, commandedDose,
+            lastBigCommitAtSnapshot, lastBigCommitDoseSnapshot, aigfEnabled, aigfSmoothedAPct
+        )
 
 
         // ─────────────────────────────────────────────
@@ -13011,117 +14236,10 @@ class FCLvNext(
         // keer verkeerd: exact op een piek-omslag, of bovenop een toch al
         // grote dosis van het normale systeem — die momenten filtert deze
         // eis er expliciet uit.
-        val sustainedRiseCandidate =
-            ctx.deltaToTarget >= 3.0 &&
-                ctx.slope > config.persistentSlopeAbs && ctx.slope <= 1.3 &&
-                kotlin.math.abs(ctx.acceleration) <= 0.25 &&
-                ctx.consistency >= 0.45 &&
-                commitFraction >= 0.95 &&
-                commandedDose <= 0.60
-
-        val sustainedRiseResult = sustainedRiseCtrl.tickAndMaybeFire(
-            tsMillis = now.millis,
-            bgMmol = ctx.input.bgNow,
-            targetMmol = ctx.input.targetBG,
-            deltaToTarget = ctx.deltaToTarget,
-            slope = ctx.slope,
-            accel = ctx.acceleration,
-            consistency = ctx.consistency,
-            iob = ctx.input.currentIOB,
-            iobRatio = ctx.iobRatio,
-            maxBolusU = config.maxSMB,
-
-            // 29/09/2026 (de gebruiker) — recentSlope/recentDelta5m MOETEN hier
-            // expliciet meegegeven worden: zonder waarde vallen ze terug op de
-            // defaults (0.0/0.0), en 0.0/0.0 voldoet toevallig altijd aan de nieuwe
-            // plateau-poort in PersistentCorrectionController (recentSlope<=
-            // plateauSlopeAbs EN |recentDelta5m|<=plateauDelta5mAbs zijn dan allebei
-            // triviaal waar). plateauSlopeAbs hieronder blijft daarom net als
-            // stableSlopeAbs op -999 gezet: deze instantie mag bewust ALLEEN via
-            // overrideCandidate vuren (zie kdoc daar), de nieuwe plateau-poort is
-            // niet voor deze (stijgend-BG-)instantie bedoeld.
-            recentSlope = ctx.recentSlope,
-            recentDelta5m = ctx.recentDelta5m,
-            plateauSlopeAbs = -999.0,
-
-            minDeltaToTarget = 3.0,
-            stableSlopeAbs = -999.0,   // schakelt het ingebouwde vlak/dalend-pad uit; alleen overrideCandidate telt
-            stableAccelAbs = 0.25,
-            minConsistency = 0.45,
-            confirmCycles = 2,
-
-            minDoseU = 0.05,
-            iobRatioHardStop = 0.45,
-            overrideCandidate = sustainedRiseCandidate
+        commandedDose = applySustainedRiseAndShortfall(
+            ctx, config, mealSignal, postPeak, logRow, status, now,
+            commandedDose, commitFraction, suppressForPeak, energyTotal
         )
-
-        // Puur additief — NOOIT commandedDose vervangen of op 0 zetten (dat
-        // is precies wat persistCtrl hierboven wél doet, en wat hier een
-        // nog doorgaande stijging juist zou blokkeren tijdens de cooldown).
-        if (sustainedRiseResult.fired) {
-            val before = commandedDose
-            commandedDose += sustainedRiseResult.doseU
-            status.append(
-                "SUSTAINED-RISE TOP-UP: +${"%.2f".format(sustainedRiseResult.doseU)}U " +
-                    "(${"%.2f".format(before)}→${"%.2f".format(commandedDose)}U) " +
-                    "delta=${"%.2f".format(ctx.deltaToTarget)} slope=${"%.2f".format(ctx.slope)} " +
-                    "commitFraction=${"%.2f".format(commitFraction)}\n"
-            )
-        }
-
-        // ── Plateau-houden top-up (18/10/2026) — zie kdoc bij plateauHoldBoostThisCycle ──
-        // Zelfde plek als de SUSTAINED-RISE TOP-UP: erft de downtrend-gate en de absolute cap hieronder.
-        // De gewone dosis telt mee in de ruimte, dus dit is geen dubbele dosis.
-        if (!sustainedRiseResult.fired &&
-            plateauHoldBoostThisCycle > 0.05 &&
-            ctx.iobRatio < HIGH_PLATEAU_MAX_IOB_RATIO
-        ) {
-            val holdRiseFrac = smooth01((ctx.recentDelta5m - 0.10) / 0.30)
-            val holdTargetIob = plateauHoldPeakIob *
-                (HOLD_TARGET_BASE_FRAC + HOLD_TARGET_RISE_EXTRA_FRAC * holdRiseFrac)
-            val holdRoom = holdTargetIob - ctx.input.currentIOB - commandedDose
-            if (holdRoom > 0.0) {
-                val holdDose = plateauHoldBoostThisCycle * minOf(holdRoom, HOLD_MAX_STEP_U)
-                if (holdDose >= 0.05) {
-                    val voorHold = commandedDose
-                    commandedDose += holdDose
-                    status.append(
-                        "PLATEAU-HOUDEN TOP-UP: +${"%.2f".format(holdDose)}U " +
-                            "(${"%.2f".format(voorHold)}→${"%.2f".format(commandedDose)}U) " +
-                            "IOB ${"%.2f".format(ctx.input.currentIOB)} doel ${"%.2f".format(holdTargetIob)} " +
-                            "gewicht=${"%.2f".format(plateauHoldBoostThisCycle)}\n"
-                    )
-                }
-            }
-        }
-
-        // ── Tekort-minimum (v147, 19/10/2026) ──
-        // Als de BG ver boven target nog stijgt en het model nog duidelijk meer insuline wil dan er
-        // actief is (energyTotal - IOB), dan is de minimale dosis niet 0,15 U maar een deel van dat tekort.
-        // Alleen een ondergrens: een grotere gewone dosis blijft zoals hij is. Niet bij een rem, hypo,
-        // lockout of piek-onderdrukking. Erft de downtrend-gate en de absolute cap hieronder.
-        // 24 dagen log: +0,5 U per dag, piek 10,8 -> 10,0, minuten boven 10 van 45 naar 27.
-        if (mealSignal.state == MealState.CONFIRMED &&
-            !postHypoBrakeActive && !logRow.hypoActive && !postPeak.lockout &&
-            !suppressForPeak && postPeak.peakBrake.reason == "NONE" &&
-            ctx.input.bgNow >= ctx.input.targetBG + SHORTFALL_MIN_ABOVE_TARGET &&
-            ctx.input.bgNow <= SHORTFALL_MAX_BG &&
-            ctx.recentDelta5m >= SHORTFALL_MIN_DELTA5M &&
-            ctx.iobRatio <= SHORTFALL_MAX_IOB_RATIO
-        ) {
-            val shortfallU = (energyTotal - ctx.input.currentIOB).coerceAtLeast(0.0)
-            val shortfallDose = (SHORTFALL_DOSE_FRAC * shortfallU)
-                .coerceIn(SHORTFALL_DOSE_MIN_U, SHORTFALL_DOSE_MAX_U)
-            if (commandedDose < shortfallDose) {
-                val voorTekort = commandedDose
-                commandedDose = shortfallDose
-                status.append(
-                    "TEKORT-MINIMUM (v147): ${"%.2f".format(voorTekort)}→${"%.2f".format(commandedDose)}U " +
-                        "(energie ${"%.2f".format(energyTotal)} - IOB ${"%.2f".format(ctx.input.currentIOB)} = " +
-                        "${"%.2f".format(shortfallU)}U tekort)\n"
-                )
-            }
-        }
 
         // ─────────────────────────────────────────────
         // 🎯 PRESET EXTRA-INSULINE PORTIES (24/09/2026, de gebruiker; HERZIEN
@@ -13174,9 +14292,7 @@ class FCLvNext(
         }
 
         val portionRequest = FclTempOverrideSettings.nextDuePortionRequest(context, now.millis)
-        var portionRequestBeforeDose = 0.0
-        var portionRequestAmount = 0.0
-        var portionRequestId: Int? = null
+        val portion = PortionState()
         // 04/10/2026 (de gebruiker): een "altijd geven"-portie wordt NIET hier opgeteld maar pas
         // NA de down-trend-gate hieronder, zodat die gate hem niet op 0 zet. De absolute cap en de
         // herstart-blokkade gelden nog wel (veiligheid); een restant blijft dan open voor de volgende cyclus.
@@ -13184,18 +14300,17 @@ class FCLvNext(
         // Het restant blijft openstaan en komt in een volgende cyclus opnieuw, als de lage BG ouder is.
         // Alleen een positieve portie; zie OverrideBrakeScale.
         val portionScale = OverrideBrakeScale.portionScale(overridePositive, overrideBrakeSeverity)
-        var ovrBrakePortionCutU = 0.0
         fun scaledPortion(requestU: Double): Double = if (requestU > 0.0) requestU * portionScale else requestU
         if (portionRequest != null && !portionRequest.alwaysGive) {
-            portionRequestBeforeDose = commandedDose
-            portionRequestAmount = scaledPortion(portionRequest.requestU)
-            ovrBrakePortionCutU = portionRequest.requestU - portionRequestAmount
-            portionRequestId = portionRequest.portionId
-            commandedDose = (commandedDose + portionRequestAmount).coerceAtLeast(0.0)
+            portion.beforeDose = commandedDose
+            portion.amount = scaledPortion(portionRequest.requestU)
+            portion.brakeCutU = portionRequest.requestU - portion.amount
+            portion.id = portionRequest.portionId
+            commandedDose = (commandedDose + portion.amount).coerceAtLeast(0.0)
             status.append(
-                "PRESET PORTIE AANVRAAG: ${"%+.2f".format(portionRequestAmount)}U " +
-                    "(${"%.2f".format(portionRequestBeforeDose)}→${"%.2f".format(commandedDose)}U, " +
-                    "portionId=$portionRequestId)\n"
+                "PRESET PORTIE AANVRAAG: ${"%+.2f".format(portion.amount)}U " +
+                    "(${"%.2f".format(portion.beforeDose)}→${"%.2f".format(commandedDose)}U, " +
+                    "portionId=${portion.id})\n"
             )
         }
 
@@ -13227,144 +14342,10 @@ class FCLvNext(
 
         // ─────────────────────────────────────────────
         // 🧯 DOWN-TREND FINAL DOSE GATE (last line of defense)
-        if (downGate.locked && mealSignal.state == MealState.NONE) {
-            // 9/11/2026: no longer a hard 0. A part of the dose passes when the BG is still well above target, the
-            // fall is mild and the IOB is low (see DowntrendPass). Close to target or with a steep fall it is still 0.
-            val downtrendPass = DowntrendPass.weight(ctx.deltaToTarget, ctx.recentSlope, ctx.iobRatio, downtrendPassStrength)
-            if (downtrendPass > 0.001 && commandedDose > 0.0) {
-                val beforeDowntrend = commandedDose
-                commandedDose *= downtrendPass
-                doseCutTrace.mark("DOWNTREND_GATE", commandedDose)
-                DowntrendPassLog.addEvent(context, DowntrendPassLog.Event(now.millis, commandedDose))
-                status.append(
-                    "DOWNTREND LOCKED (no-meal): ${"%.2f".format(beforeDowntrend)}→${"%.2f".format(commandedDose)}U " +
-                        "(doorlaat ${"%.0f".format(downtrendPass * 100)}%)\n"
-                )
-            } else {
-                status.append("DOWNTREND LOCKED (no-meal): commandedDose forced to 0\n")
-                commandedDose = 0.0
-                doseCutTrace.mark("DOWNTREND_GATE", commandedDose)
-                earlyConfirmDone = false
-            }
-        } else if (softHoldPass < 1.0 && commandedDose > 0.0) {
-            // SHORT-TERM DIP or LONG-SLOPE BLOCK that no longer stops the cycle (see softHoldPass above).
-            val beforeHold = commandedDose
-            commandedDose *= softHoldPass
-            doseCutTrace.mark("DOWNTREND_SOFT_HOLD", commandedDose)
-            DowntrendPassLog.addEvent(context, DowntrendPassLog.Event(now.millis, commandedDose))
-            status.append(
-                "DAAL-STOP GEDEMPT: ${"%.2f".format(beforeHold)}→${"%.2f".format(commandedDose)}U " +
-                    "(doorlaat ${"%.0f".format(softHoldPass * 100)}%)\n"
-            )
-        }
-
-        // "Altijd geven"-portie (04/10/2026): op het ingestelde tijdstip erbij, ook als de BG daalt of
-        // de down-trend-gate de basisdosis op 0 zette. Enige uitzondering: BG onder
-        // ALWAYS_GIVE_MIN_BG_MMOL — dan wacht de portie (blijft open) tot de BG weer hoger is.
-        // 06/10/2026 (de gebruiker): ook wachten als de BG echt aan het dalen is (down-trend-gate, geen
-        // maaltijd). De portie blijft dan open tot de BG weer stijgt of de override vervalt.
-        doseCutTrace.mark("DOWNTREND_PASS_END", commandedDose)
-        val alwaysGiveFalling = downGate.locked && mealSignal.state == MealState.NONE
-        if (portionRequest != null && portionRequest.alwaysGive) {
-            if (ctx.input.bgNow >= FclTempOverrideSettings.ALWAYS_GIVE_MIN_BG_MMOL && !alwaysGiveFalling) {
-                portionRequestBeforeDose = commandedDose
-                portionRequestAmount = scaledPortion(portionRequest.requestU)
-                ovrBrakePortionCutU = portionRequest.requestU - portionRequestAmount
-                portionRequestId = portionRequest.portionId
-                commandedDose = (commandedDose + portionRequestAmount).coerceAtLeast(0.0)
-                status.append(
-                    "PRESET PORTIE ALTIJD-GEVEN AANVRAAG: ${"%+.2f".format(portionRequestAmount)}U " +
-                        "(${"%.2f".format(portionRequestBeforeDose)}→${"%.2f".format(commandedDose)}U, " +
-                        "portionId=$portionRequestId)\n"
-                )
-            } else {
-                status.append(
-                    "PRESET PORTIE ALTIJD-GEVEN WACHT: BG ${"%.1f".format(ctx.input.bgNow)} " +
-                        "(onder ${"%.1f".format(FclTempOverrideSettings.ALWAYS_GIVE_MIN_BG_MMOL)} mmol of dalend) — portie blijft open\n"
-                )
-            }
-        }
-
-        // ─────────────────────────────────────────────
-
-
-
-        // ── Absolute veiligheidsvangrail (22/07/2026) ──────────────────
-        // Pure laatste-linie-check, vlak vóór executeDelivery — geen van de
-        // vele mechanismen hierboven zou dit ooit mogen laten gebeuren (er zit
-        // al een aparte, eerdere absoluteUcap=maxSMB*1.5 op een specifiek
-        // deelpad), maar mocht een combinatie van mechanismen toch een te hoge
-        // waarde laten doorglippen, is dit de allerlaatste stop vóórdat er
-        // daadwerkelijk insuline wordt afgegeven. Loggen bij ingrijpen — als dit
-        // ooit afgaat, is dat zelf het signaal dat er elders een bug zit.
-        // 06/10/2026 (de gebruiker): de override-portie komt BOVENOP de gewone dosis en mag niet door deze
-        // grens worden geknepen; de grens geldt dus voor de basisdosis alleen.
-        val absoluteVeiligheidsCap = config.maxSMB * 1.5 +
-            (if (portionRequestId != null && portionRequestAmount > 0.0) portionRequestAmount else 0.0)
-        if (commandedDose > absoluteVeiligheidsCap) {
-            status.append(
-                "⚠️ VEILIGHEIDSVANGRAIL: commandedDose ${"%.2f".format(commandedDose)}U " +
-                    "overschreed maxSMB×1,5 (${"%.2f".format(absoluteVeiligheidsCap)}U) — " +
-                    "afgekapt. Dit zou nooit mogen gebeuren; graag dit incident melden.\n"
-            )
-            commandedDose = absoluteVeiligheidsCap
-            doseCutTrace.mark("ABSOLUTE_SAFETY_CAP", commandedDose)
-        }
-
-        // ── Bevroren-BG-invoer-bewaking (05/10/2026) — zie kdoc bij FROZEN_BG_MIN_ABS_DELTA5M ──
-        run {
-            val prevBg = frozenBgPrevBgNow
-            val sameAsPrev = prevBg != null && kotlin.math.abs(ctx.input.bgNow - prevBg) <= FROZEN_BG_SAME_EPS
-            frozenBgStreak =
-                if (sameAsPrev && kotlin.math.abs(ctx.recentDelta5m) >= FROZEN_BG_MIN_ABS_DELTA5M) frozenBgStreak + 1 else 0
-            frozenBgPrevBgNow = ctx.input.bgNow
-            if (frozenBgStreak >= FROZEN_BG_MIN_STREAK && commandedDose > 0.0) {
-                status.append(
-                    "🧊 BEVROREN BG-INVOER: bg ${"%.1f".format(ctx.input.bgNow)} al ${frozenBgStreak + 1} cycli identiek terwijl " +
-                        "recentDelta5m=${"%.2f".format(ctx.recentDelta5m)} beweging meldt — commandedDose " +
-                        "(${"%.2f".format(commandedDose)}U) geblokkeerd tot de BG weer verandert\n"
-                )
-                commandedDose = 0.0
-                doseCutTrace.mark("FROZEN_BG", commandedDose)
-            }
-        }
-
-        // ── Herstart-blokkade, optie 2 (29/07/2026) ────────────────────
-        // Zie de uitgebreide kdoc bij hadOngoingEpisodeAtRestart (bij de
-        // episodePeakCommitU-declaratie hierboven) voor de volledige aanleiding
-        // (18:53-incident) en de afweging tussen optie 1 (reken met de
-        // herstart — nu opgelost door alsnog ALLE taper-/geheugen-state te
-        // persisteren, zie de fixes bij episodeBoostBudgetU/episodeHypoDebtU/
-        // lastKnownLateDecayMul/recentFrontloadDoseU/recentEpisodeCommits
-        // hierboven) en optie 2 (blunt, 100% veilig tegen hypo's: blokkeer de
-        // eerste commit na een herstart per definitie). de gebruikers instructie:
-        // "Bouw maar 1 en 2 samen" — dus dit blok is een EXTRA, onvoorwaardelijke
-        // vangrail bovenop de nu-complete persistentie, niet een vervanging
-        // ervoor. Bewust helemaal aan het eind, na de generieke
-        // absoluteVeiligheidsCap-check hierboven en vlak vóór executeDelivery:
-        // niets muteert commandedDose meer tussen dit punt en de daadwerkelijke
-        // afgifte.
-        //
-        // Vuurt UITSLUITEND op de allereerste cyclus na een (her)start van dit
-        // object (isFirstCycleSinceInit) ÉN alleen als die herstart middenin
-        // een al lopende episode bleek te zitten (hadOngoingEpisodeAtRestart,
-        // momentopname bij constructie — dus vóór dit object ooit iets kon
-        // resetten). Een herstart tussen twee maaltijden door (geen lopende
-        // episode) wordt dus NIET geraakt — daar is een blokkade niet nodig en
-        // zou hij alleen een terechte eerste dosis van een nieuwe maaltijd
-        // vertragen.
-        if (isFirstCycleSinceInit && hadOngoingEpisodeAtRestart && commandedDose > 0.0) {
-            status.append(
-                "🛑 HERSTART-BLOKKADE: eerste cyclus na app-herstart, midden in een " +
-                    "lopende episode (episodeCommitCount=$episodeCommitCount, " +
-                    "episodePeakCommitU=${"%.2f".format(episodePeakCommitU)}U) — " +
-                    "commandedDose (${"%.2f".format(commandedDose)}U) geblokkeerd deze " +
-                    "cyclus, ongeacht de formule hierboven. Vanaf de volgende cyclus " +
-                    "gelden de (nu herstelde) taper-remmen weer normaal.\n"
-            )
-            commandedDose = 0.0
-            doseCutTrace.mark("RESTART_BLOCK", commandedDose)
-        }
+        commandedDose = applyFinalSafetyGates(
+            ctx, config, mealSignal, downGate, downtrendPassStrength, softHoldPass, status, now,
+            commandedDose, portionRequest, portion, scaledPortion = { scaledPortion(it) }
+        )
 
         // ─────────────────────────────────────────────
         // 🎯 PRESET PORTIE-AFREKENING (24/09/2026, ronde 3 — retry + erosie)
@@ -13387,49 +14368,9 @@ class FCLvNext(
         // 5/11/2026: de override-rem (ernst, achtergehouden portie) voor de CSV. Alleen bij een positieve override
         // met een recente lage BG.
         // 6/12/2026: ook als de lage-BG blokkades zijn losgelaten (overrideGateWeight), kolom ovr_gate_weight.
-        if (overridePositive && (overrideBrakeSeverity > 0.01 || overrideGateWeight > 0.01)) {
-            OverrideBrakeScale.addEvent(
-                context,
-                OverrideBrakeScale.Event(now.millis, overrideBrakeSeverity, ovrBrakePortionCutU, overrideGateWeight)
-            )
-        }
-        var portionDeliveredThisCycle = 0.0
-        val settlePortionId = portionRequestId
-        if (settlePortionId != null) {
-            val rawDelta = commandedDose - portionRequestBeforeDose
-            portionDeliveredThisCycle = if (portionRequestAmount >= 0.0)
-                rawDelta.coerceIn(0.0, portionRequestAmount)
-            else
-                rawDelta.coerceIn(portionRequestAmount, 0.0)
-            FclTempOverrideSettings.applyPortionDelivery(context, settlePortionId, portionDeliveredThisCycle, now.millis)
-            // Telt mee voor de factor-afbouw (terugbetaling): alleen positieve porties.
-            if (portionDeliveredThisCycle > 0.0) ovrPortionDeliveredU += portionDeliveredThisCycle
-            if (kotlin.math.abs(portionDeliveredThisCycle - portionRequestAmount) > 0.001) {
-                status.append(
-                    "PRESET PORTIE AFREKENING: ${"%.2f".format(portionDeliveredThisCycle)}U geleverd van " +
-                        "${"%+.2f".format(portionRequestAmount)}U aangevraagd — restant blijft openstaan\n"
-                )
-            }
-        }
-
-        // Diagnostiek (11/09/2026, +portion/+pending/+preset 24/09/2026, herzien
-        // ronde 3): pas hier — ná de afrekening hierboven — is bekend hoeveel
-        // er DIT cyclus écht is afgeleverd, dus de logTempOverride()-aanroep
-        // staat bewust hier en niet bij de andere 4 *ThisCycle-velden
-        // verderop in deze functie — zie kdoc bij die velden.
-        tempOverridePortionAmountThisCycle = portionDeliveredThisCycle
-        tempOverridePendingExtraThisCycle = FclTempOverrideSettings.activePortionsSnapshot(context)
-            .sumOf { it.remainingU }
-        tempOverridePresetNameThisCycle = FclTempOverrideSettings.activePresetName(context)
-        cycleLogRepository.logTempOverride(
-            active = tempOverrideActiveThisCycle,
-            targetPct = tempOverrideTargetPctThisCycle,
-            effectiveMul = tempOverrideEffectiveMulThisCycle,
-            remainingMinutes = tempOverrideRemainingMinThisCycle,
-            timestampMs = now.millis,
-            portionAmountU = tempOverridePortionAmountThisCycle,
-            pendingExtraU = tempOverridePendingExtraThisCycle,
-            presetName = tempOverridePresetNameThisCycle
+        settleTempOverridePortion(
+            now, status, commandedDose, overridePositive, overrideBrakeSeverity, overrideGateWeight,
+            portion.beforeDose, portion.amount, portion.id, portion.brakeCutU
         )
 
         // ─────────────────────────────────────────────
@@ -13562,162 +14503,15 @@ class FCLvNext(
             logRow.riseSinceMealStart = 0.0
         }
 
-        logRow.effectiveISF = input.effectiveISF
-        logRow.gain = config.gain
-        logRow.energyBase = energy
-        logRow.energyTotal = energyTotal
-
-
-
-        logRow.stagnationActive = stagnationBoost > 0.0
-        logRow.stagnationBoost = stagnationBoost
-
-
-        logRow.rawDose = rawDose
-        logRow.iobFactor = iobFactor
-        logRow.normalDose = finalDose
-
-        logRow.earlyStage = earlyDose.stage
-        logRow.earlyConfidence = earlyDose.lastConfidence
-        logRow.earlyTargetU = early.targetU
-        // earlyBoost velden — waren altijd default (1.0/false/0) omdat ze niet werden gezet
-        logRow.earlyBoostActive  = early.boostActive
-        logRow.earlyBoostFactor  = early.effectiveBoostFactor
-        logRow.earlyBoostCount   = early.boostCommitNr
-
-        // Basisvelden die ook ontbraken
-        logRow.isNight  = input.isNight
-        logRow.bg       = ctx.input.bgNow
-        logRow.target   = ctx.input.targetBG
-
-        logRow.mealState = mealSignal.state.name
-        logRow.commitFraction = commitFraction
-
-        logRow.minutesSinceCommit = minutesSinceCommit
-
-        logRow.peakState = peak.state.name
-        logRow.predictedPeak = predictedPeak
-        logRow.peakIobBoost = peakIobBoost
-        logRow.effectiveIobRatio = boostedIobRatio
-
-        logRow.peakMaxSlope = peak.maxSlope
-        logRow.peakMomentum = peak.momentum
-        logRow.peakRiseSinceStart = peak.riseSinceStart
-        logRow.peakEpisodeActive = peakEstimator.active
-
-        logRow.lateDecayMul = lateDecayMul
-        // BUGFIX (11/07/2026): stond hier als episodeCommitCount (zonder
-        // +1), terwijl de beslissing zelf (cappedFinalDose, decayFloor) intern
-        // commitNr = episodeCommitCount + 1 gebruikt. Het gelogde getal liep
-        // dus structureel 1 achter op wat er echt gebeurde — verwarrend bij
-        // het terugkijken in de CSV (bijv. "commit_nr=4" terwijl er intern al
-        // met commit 5 werd gerekend). Puur een logging-correctie, geen
-        // gedragswijziging: de dosering zelf was hier nooit fout, alleen het
-        // getal dat ervan werd getoond.
-        logRow.episodeCommitNr = episodeCommitCount + 1
-        logRow.bgStijgtNogFors = lastBgStijgtNogFors
-        logRow.commitNrUsed = lastCommitNrUsed
-        logRow.suppressForPeak = suppressForPeak
-        logRow.absorptionActive = isInAbsorptionWindow(now, config)
-        logRow.peakIobBrakeActive = postPeak.peakBrake.reason != "NONE"
-        logRow.reentrySignal = reentry
-        logRow.decisionReason = decision.reason
-
-        // ── V5: suppress/lockout redenen ──
-        logRow.suppressReason = postPeak.suppressReason
-        logRow.lockoutReason = postPeak.lockoutReason
-        logRow.commitBlockReason = postPeak.commitBlockReason
-
-        // ── V5: marges tot drempels ──
-        val dynamicIobThresholdForLog = (0.30 + 0.07 * ctx.deltaToTarget).coerceIn(0.30, 0.70)
-        logRow.iobMarginToBrake = ctx.iobRatio - 0.62
-        logRow.iobMarginToLockout = ctx.iobRatio - dynamicIobThresholdForLog
-        logRow.predMarginToWatching = predictedPeak - 9.0
-        logRow.predMarginToTarget = predictedPeak - 10.0
-        logRow.slopeMarginToBrake = ctx.slope - 0.50
-
-        // ── V5: peak internals ──
-        logRow.predictedPeakBallistic = peak.predictedPeakBallistic
-        logRow.futureDrop60 = peak.futureDrop60
-        logRow.peakFloorActive = peak.peakFloorActive
-        logRow.peakFloorValue = peak.peakFloorValue
-        logRow.hEff = peak.hEff
-        logRow.iobScaleUsed = peak.iobScaleUsed
-        logRow.vUsed = peak.vUsed
-
-        // ── V5: doseerruimte ──
-        logRow.iobHeadroom = (input.maxIOB - input.currentIOB).coerceAtLeast(0.0)
-        logRow.doseSuppressedU = if (suppressForPeak && finalDose > commandedDose)
-            finalDose - commandedDose else 0.0
-        logRow.peakApproachActive = logRow.peakApproachFactor < 1.0 - 1e-9
-        logRow.earlyResetThisCycle = earlyResetThisCycle
-        logRow.downtrendLocked = downGate.locked
-        logRow.sensorBlipActive = postPeak.sensorBlip
-
-        logRow.doseAccess = accessLevel.name
-
-
-        logRow.pred60 = rescueSignal.pred60
-        logRow.rescueState = rescueSignal.state.name
-        logRow.rescueConfidence = rescueSignal.confidence
-        logRow.rescueReason = rescueSignal.reason
-
-
-        logRow.finalDose = finalDose
-        logRow.commandedDose = commandedDose
-        storeCoverDecayEvent(now.millis, commandedDose)
-        DoseCutLog.record(context, now.millis, doseCutTrace)
-        // 15/11/2026: one short sentence about why the dose is smaller than it could be. Text only.
-        DoseCutExplain.sentence(doseCutTrace.topLayer(), doseCutTrace.topCutU())?.let { status.append("WAAROM MINDER: $it\n") }
-        // 12/10/2026 — herstel-buffer (REBOUND_*): onthoud de uiteindelijke dosis van deze cyclus.
-        if (commandedDose > 0.0) {
-            ctx.input.bgHistory.maxOfOrNull { it.first.millis }?.let { reboundDoseLog.addLast(it to commandedDose) }
-        }
-        // 15/08/2026 — zie kdoc bij DOSE_RATIO_THRESHOLD/episodeCumulativeCommandedU
-        // hierboven. Bewust hier, ná alle guards (hypo-rechttrekking, topGuard,
-        // postpeak lockout, post-hypo-brake) die commandedDose nog konden
-        // wijzigen — dit IS de daadwerkelijk afgeleverde hoeveelheid deze cyclus.
-        episodeCumulativeCommandedU += commandedDose
-        episodeMaxDeltaTargetSoFar = maxOf(episodeMaxDeltaTargetSoFar, ctx.deltaToTarget)
-        logRow.deliveredTotal = effectiveDeliveredNow
-        logRow.externalBolusU = input.externalBolusU
-        // Update prevFclDose voor externe bolus detectie volgende cyclus
-        prevFclDoseForExternalDetect = effectiveDeliveredNow
-        logRow.bolus = effectiveBolus
-        logRow.basalRate = effectiveBasalRate
-
-        logRow.reserveU = reservedInsulinU
-        logRow.reserveAction = reserveActionThisCycle
-        logRow.reserveDeltaU = reserveDeltaThisCycle
-        logRow.reserveAgeMin =
-            if (reserveAddedAt != null)
-                org.joda.time.Minutes.minutesBetween(reserveAddedAt, now).minutes
-            else -1
-
-        logRow.shouldDeliver = shouldDeliver
-
-        // Diagnose-uitbreiding (16/07/2026) — zie FCL_CODE_VERSION/
-        // isFirstCycleSinceInit hierboven, en de kdoc bij AIGF/
-        // episodePeakCommitU elders in dit bestand. aigfPct is bewust de
-        // TOEGEPASTE (gladgestreken) waarde, niet aigfARawResult.aigf — dat is
-        // ook wat dosering/status daadwerkelijk gebruiken.
-        // 28/07/2026 (herzien): logRow/CSV heeft nog maar één AIGF-kolom
-        // (geen DB-migratie voor dit onderzoek) — die toont component A
-        // (continu, elke cyclus vers). Component B's bevroren waarde en de
-        // wakker-weging staan bij elk commit al volledig uitgeschreven in de
-        // status-tekst hierboven (→ decision_reason-kolom), dat was voor de
-        // analyse van dit incident al genoeg.
-        logRow.aigfPct = aigfSmoothedAPct
-        logRow.aigfActive = aigfEnabled
-        logRow.aigfReason = if (aigfARawResult.active) "" else aigfARawResult.reasonNl
-        // 16/08/2026: component B nu ook apart loggen — zie kdoc bij
-        // lastSmoothedAigfBPct/FCLvNextCsvLogRow.aigfBPct.
-        logRow.aigfBPct = episodeAigfBPct
-        logRow.aigfBActive = aigfEnabled
-        logRow.aigfBReason = if (aigfBRawResult.active) "" else aigfBRawResult.reasonNl
-        logRow.episodePeakCommitU = episodePeakCommitU
-
-        cycleLogRepository.insert(logRow.toEntity())
+        writeCycleLog(
+            input, ctx, config, mealSignal, peak, now,
+            status, logRow, decision, early, postPeak, downGate,
+            accessLevel, rescueSignal, aigfEnabled, aigfARawResult, aigfBRawResult, aigfSmoothedAPct,
+            energy, energyTotal, rawDose, stagnationBoost, iobFactor, peakIobBoost,
+            boostedIobRatio, predictedPeak, finalDose, commandedDose, commitFraction, lateDecayMul,
+            minutesSinceCommit, suppressForPeak, reentry, earlyResetThisCycle, effectiveBolus, effectiveBasalRate,
+            effectiveDeliveredNow, shouldDeliver
+        )
 
 
         // ─────────────────────────────────────────────

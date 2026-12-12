@@ -58,6 +58,13 @@ object InsulinTimingHistory {
     /** The first steps of the data are skipped: the insulin before them is not known. */
     private const val WARMUP_STEPS = 36
 
+    /** The BG "hangs" when it is more than this far above the target (mmol/L) after the peak. */
+    const val HANG_ABOVE_TARGET = 1.5
+
+    /** Steps (5 min) after the peak in which the hang is counted (3 hours) and the lowest BG is searched (4 hours). */
+    private const val HANG_STEPS = 36
+    private const val LOW_STEPS = 48
+
     /** Lag in minutes from which the insulin counts as late. */
     const val LATE_LAG_MIN = 20.0
 
@@ -92,7 +99,20 @@ object InsulinTimingHistory {
         /** Insulin above the basal, from just before the rise to a bit after the peak (U). */
         val insulinU: Double,
         /** Minutes from the BG peak to the insulin peak. Positive = the insulin peak is later. */
-        val lagMin: Int
+        val lagMin: Int,
+        /** Start of the rise (the lowest point before the peak). 0 when not known. */
+        val startMs: Long = 0L,
+        /** BG at the start of the rise (mmol/L). */
+        val bgStart: Double = Double.NaN,
+        /** Insulin above the basal in the first 30, 60, 120 and 240 minutes from the start of the rise (U). */
+        val u30: Double = 0.0,
+        val u60: Double = 0.0,
+        val u120: Double = 0.0,
+        val u240: Double = 0.0,
+        /** Minutes in the 3 hours after the peak with the BG above target + [HANG_ABOVE_TARGET]. -1 = not complete yet. */
+        val hangMin: Int = -1,
+        /** Lowest BG in the 4 hours after the peak (mmol/L). NaN = not complete yet. */
+        val lowAfter: Double = Double.NaN
     )
 
     data class FirstCommitWait(
@@ -173,16 +193,20 @@ object InsulinTimingHistory {
         val bgSum = DoubleArray(n)
         val bgCount = IntArray(n)
         val extra = DoubleArray(n)
+        val targetAt = DoubleArray(n) { Double.NaN }
         for (r in rows) {
             val i = ((r.timestampMs / stepMs) - t0).toInt()
             if (i < 0 || i >= n) continue
             bgSum[i] += r.bg
             bgCount[i]++
+            targetAt[i] = r.target
             val given = r.realDeliveredBolusU + r.realDeliveredBasalU
             val basal = r.profileBasalUH * STEP_MIN / 60.0
             extra[i] += (given - basal).coerceAtLeast(0.0)
         }
         val bg = DoubleArray(n) { if (bgCount[it] > 0) bgSum[it] / bgCount[it] else Double.NaN }
+        // A step without a cycle keeps the target of the step before it.
+        for (i in 1 until n) if (targetAt[i].isNaN()) targetAt[i] = targetAt[i - 1]
         fillGaps(bg)
         val sm = smooth(bg)
 
@@ -227,6 +251,31 @@ object InsulinTimingHistory {
             var insulin = 0.0
             for (k in from..minOf(n - 1, i + PEAK_HALF_WINDOW)) insulin += extra[k]
 
+            // The outcome after the peak is only known when the data is there for 3 hours (hang) and 4 hours (lowest BG).
+            var hangMin = -1
+            if (i + HANG_STEPS < n) {
+                var hang = 0
+                var seenHang = 0
+                for (k in i..i + HANG_STEPS) {
+                    if (sm[k].isNaN() || targetAt[k].isNaN()) continue
+                    seenHang++
+                    if (sm[k] > targetAt[k] + HANG_ABOVE_TARGET) hang++
+                }
+                if (seenHang >= HANG_STEPS * 8 / 10) hangMin = hang * STEP_MIN
+            }
+            var lowAfter = Double.NaN
+            if (i + LOW_STEPS < n) {
+                var low = Double.MAX_VALUE
+                var seenLow = 0
+                for (k in i..i + LOW_STEPS) if (!sm[k].isNaN()) { low = minOf(low, sm[k]); seenLow++ }
+                if (seenLow >= LOW_STEPS * 8 / 10) lowAfter = low
+            }
+            fun insulinFrom(startStep: Int, minutes: Int): Double {
+                var sum = 0.0
+                for (k in startStep until minOf(n, startStep + minutes / STEP_MIN)) sum += extra[k]
+                return sum
+            }
+
             episodes.add(
                 Episode(
                     peakMs = (t0 + i) * stepMs,
@@ -234,7 +283,15 @@ object InsulinTimingHistory {
                     rise = rise,
                     riseMin = riseMin,
                     insulinU = insulin,
-                    lagMin = (best - i) * STEP_MIN
+                    lagMin = (best - i) * STEP_MIN,
+                    startMs = (t0 + j0) * stepMs,
+                    bgStart = sm[j0],
+                    u30 = insulinFrom(j0, 30),
+                    u60 = insulinFrom(j0, 60),
+                    u120 = insulinFrom(j0, 120),
+                    u240 = insulinFrom(j0, 240),
+                    hangMin = hangMin,
+                    lowAfter = lowAfter
                 )
             )
         }

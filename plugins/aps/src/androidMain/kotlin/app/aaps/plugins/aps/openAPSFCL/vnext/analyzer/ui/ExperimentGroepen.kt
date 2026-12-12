@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.dp
 import app.aaps.plugins.aps.R
 import app.aaps.plugins.aps.openAPSFCL.vnext.BigRiseRelax
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyExperimentWeights
+import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyNeedFollow
 import app.aaps.plugins.aps.openAPSFCL.vnext.ExperimentStrengths
 import app.aaps.plugins.aps.openAPSFCL.vnext.ExperimentStrengths.Experiment
 import app.aaps.plugins.aps.openAPSFCL.vnext.NightPlateau
@@ -27,7 +28,8 @@ import kotlin.math.roundToInt
  * The tab "Experimenteel" is split in four categories (8/12/2026). Every card, now and in the future, belongs to exactly
  * one of them:
  *
- *  1. Maaltijd starten: more insulin early in a meal ([Experiment.T1_BOOST], [Experiment.BIG_RISE_RELAX]).
+ *  1. Maaltijd starten: the early insulin of a meal, earlier or smaller ([Experiment.T1_BOOST], [Experiment.BIG_RISE_RELAX],
+ *     [Experiment.EARLY_NEED_FOLLOW]).
  *  2. BG hangt boven target: the BG stays too high ([Experiment.NIGHT_PLATEAU]). The part for a slowly falling BG
  *     ([Experiment.DOWNTREND_PASS]) is fixed in the code and has no card.
  *  3. Veiligheid na een lage BG: less insulin after a low ([Experiment.REBOUND_BRAKE]).
@@ -102,6 +104,30 @@ fun GroteStijgingKaart(context: Context) {
     }
 }
 
+/** Category 1: the early dose gets smaller when the IOB already covers the peak. See [EarlyNeedFollow]. */
+@Composable
+fun VroegeDosisKaart(context: Context) {
+    val headColor = MaterialTheme.colorScheme.onSurfaceVariant
+    var strength by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.EARLY_NEED_FOLLOW)) }
+    ExperimentKaart(
+        title = stringResource(R.string.fcl_needfollow_title),
+        badge = stringResource(if (strength > 0) R.string.fcl_card_adjusts else R.string.fcl_card_off),
+        extraLine = stringResource(R.string.fcl_strength_state, strength)
+    ) {
+        Text(stringResource(R.string.fcl_needfollow_intro), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_needfollow_note), style = MaterialTheme.typography.labelSmall, color = headColor)
+        StrengthSectie(
+            context, Experiment.EARLY_NEED_FOLLOW, strength, { strength = it },
+            R.string.fcl_needfollow_title, R.string.fcl_strength_slider_intro, R.string.fcl_strength_slider_note,
+            showTitle = false,
+            belowSlider = {
+                val maxCut = EarlyNeedFollow.sliderCut(strength / 100.0) * 100.0
+                Text(stringResource(R.string.fcl_needfollow_effect, maxCut.roundToInt()), style = MaterialTheme.typography.bodySmall)
+            }
+        )
+    }
+}
+
 /**
  * Category 2: the BG stays above target at night. The slider is the largest share (0 to 25 percent) of the insulin that
  * was held back that may be released. The card also learns a trust level (0.3 to 1.0) itself. See [NightPlateau].
@@ -124,7 +150,7 @@ fun NightPlateauKaart(context: Context) {
             R.string.fcl_nightplateau_title, R.string.fcl_nightplateau_slider_intro, R.string.fcl_nightplateau_slider_note,
             showTitle = false,
             belowSlider = {
-                Text(stringResource(R.string.fcl_nightplateau_effect, (strength * quality).roundToInt()), style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.fcl_nightplateau_effect, (strength * NightPlateau.MAX_SHARE * quality).roundToInt()), style = MaterialTheme.typography.bodySmall)
             }
         ) {
             val released = events.filter { it.releasedU > 0.005 }
