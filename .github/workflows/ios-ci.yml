@@ -185,6 +185,11 @@ jobs:
         # bug in the NSTimeZone actual would sail straight through. Pin a zone that has both a
         # non-zero offset and daylight saving, so the whole-minutes, range and whole-hour-DST
         # assertions actually mean something. Foundation honours TZ on macOS, as does the JVM.
+        #
+        # One worker: most of this step is the Kotlin/Native link of each test program, and the
+        # runner has only 3 CPUs. gradle.properties allows 12 workers, so the links ran at the same
+        # time and slowed each other down. On 2026-12-12 the same step took 57 min with one worker
+        # and 70 to 80 min with more, and runs often stopped at the 90 min limit.
         env:
           TZ: Europe/Prague
         run: |
@@ -193,7 +198,7 @@ jobs:
           # Every module with a populated `commonTest` or `iosTest` belongs here. `:core:keys` is
           # deliberately NOT in the list: its only tests are `androidHostTest`, so its iOS task is
           # SKIPPED. It used to be listed, which read as Apple coverage it never had.
-          ./gradlew --console=plain --no-daemon \
+          ./gradlew --console=plain --no-daemon --max-workers=1 \
             :core:data:iosSimulatorArm64Test :core:nssdk:iosSimulatorArm64Test \
             :core:interfaces:iosSimulatorArm64Test :core:objects:iosSimulatorArm64Test \
             :core:ui:iosSimulatorArm64Test :core:utils:iosSimulatorArm64Test \
@@ -204,7 +209,8 @@ jobs:
             :plugins:source:eversense:iosSimulatorArm64Test \
             :pump:carelevo:iosSimulatorArm64Test :pump:carelevo:protocol:iosSimulatorArm64Test \
             :pump:dana:common:iosSimulatorArm64Test :pump:dana:danars:iosSimulatorArm64Test \
-            :pump:diaconn:iosSimulatorArm64Test \
+            :pump:diaconn:iosSimulatorArm64Test :pump:equil:iosSimulatorArm64Test \
+            :pump:equil:protocol:iosSimulatorArm64Test \
             :shared:clientbindings:iosSimulatorArm64Test :shared:impl:iosSimulatorArm64Test \
             :ui:iosSimulatorArm64Test :workflow:iosSimulatorArm64Test \
             | tee test.log
@@ -256,6 +262,8 @@ jobs:
           check ":pump:dana:common" pump/dana/common
           check ":pump:dana:danars" pump/dana/danars
           check ":pump:diaconn" pump/diaconn
+          check ":pump:equil" pump/equil
+          check ":pump:equil:protocol" pump/equil/protocol
           check ":shared:clientbindings" shared/clientbindings
           check ":shared:impl" shared/impl
           check ":ui" ui
@@ -314,6 +322,8 @@ jobs:
             pump/dana/common/build/test-results/iosSimulatorArm64Test/**
             pump/dana/danars/build/test-results/iosSimulatorArm64Test/**
             pump/diaconn/build/test-results/iosSimulatorArm64Test/**
+            pump/equil/build/test-results/iosSimulatorArm64Test/**
+            pump/equil/protocol/build/test-results/iosSimulatorArm64Test/**
             shared/*/build/test-results/iosSimulatorArm64Test/**
             ui/build/test-results/iosSimulatorArm64Test/**
             workflow/build/test-results/iosSimulatorArm64Test/**

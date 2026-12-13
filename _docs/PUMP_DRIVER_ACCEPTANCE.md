@@ -201,13 +201,18 @@ A requirement left out silently counts as not passed.
 
 Known exceptions in drivers that are in the tree now:
 
-- **Every driver but Diaconn G8, the link parts of D1 and D2, D10 and R15:** added on 2026-12-11, after a real Diaconn
+- **Every driver but Diaconn G8 and Equil, the link parts of D1 and D2, D10 and R15:** added on 2026-12-11, after a real Diaconn
   G8 stayed connected after its unpair and could not be found again. The other drivers are checked against them when
   they move next.
 - **Every driver but Carelevo, the Dana drivers, Diaconn G8 and Equil, A1-A10 and T4:** they still raise alarms on their
   own. They move to `Alerts` one at a time, each with a real-pump test (`PUMP_DESIGN.md`, section 4).
-- **Every driver but Carelevo, Dana RS, Diaconn G8 and the virtual pump, K1-K3:** Android only. Each moves when it is
-  next reworked.
+- **Every driver but Carelevo, Dana RS, Diaconn G8, Equil and the virtual pump, K1-K3:** Android only. Each moves when
+  it is next reworked.
+- **Equil, K2 and K3:** its code, its protocol, its emulator and its history database are shared code since
+  2026-12-13, and iOS registers it (`EquilIosRegistration`), but it has not run with a real pump on an iPhone. On the
+  iOS simulator, the iOS CI opens its history database (`EquilHistoryIosBindingsTest`) and runs the crypto golden
+  tests of its protocol (`EquilCryptoGoldenTest`). The driver's other tests use Mockito or Robolectric and run on the
+  JVM only.
 - **Diaconn G8, K2 and K3:** its code, its emulator, its history database and its cloud client are shared code since
   2026-12-07, and iOS registers it (`DiaconnIosRegistration`), but it has not run with a real pump on an iPhone, and
   its cloud client (`DiaconnHttpCloud`, Ktor, the same on every platform) has not reached the real Diaconn cloud from
@@ -248,6 +253,15 @@ Known exceptions in drivers that are in the tree now:
   On a real pump (2026-12-12, firmware 5.4) a 1 U bolus stopped after 13 s counted 0.35 U, and the log shows 13 s at
   0.025 U/s (0.325 U, but the whole seconds can be 1 s off). The log cannot tell it better, so this stays (decided
   2026-12-12).
+- **Equil, R15:** the unpair detaches the pump first, and the detach stops it. A real Equil (2026-12-12, firmware 5.4)
+  ran a temp basal before the unpair and none after the new pairing, so there is nothing to count again: AAPS ends the
+  temp basal at the detach, and after the new pairing neither has one (`EquilScenarioTest`,
+  `aTempBasalEndsWithTheUnpairOnThePumpAndInAaps`). Not known whether the detach or the pairing ends it, and not checked
+  with an extended bolus.
+- **Equil, T1 for the pairing and the unpair:** their messages carry the keys of the pump, so the driver does not log
+  their content and they have no test with real bytes. `CmdPairTest` and `CmdUnPairTest` use keys made for the test,
+  and `EquilCryptoGoldenTest` checks the encryption against values made with Node's crypto. Every other message of a
+  real Equil (firmware 5.4, 2026-12-11 to 2026-12-13) is in `EquilRealPacketsTest`.
 - **Carelevo, R14:** not run yet; the patch raised no alarm since the move to `Alerts`.
 - **Dana, R14:** run on the emulator, not on a real pump (decided 2026-12-04): an alarm that does no harm is hard to
   make on a Dana-i, and the AAPS side is the same (`DanaRSUiTest.aPumpAlarmRingsAndIsMutedOrAnswered`). When a real

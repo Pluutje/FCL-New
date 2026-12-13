@@ -423,7 +423,11 @@ just `Clock.System.now().toEpochMilliseconds()`.
 
 Smaller ones: `Throwable.localizedMessage` is JVM only (use `message`); `@Synchronized` becomes
 `AapsLock` + `withLock` from `:core:interfaces`; `@Volatile` needs `kotlin.concurrent.Volatile`;
-`Dispatchers.IO` needs `import kotlinx.coroutines.IO`.
+`Dispatchers.IO` needs `import kotlinx.coroutines.IO`; `javaClass.simpleName` becomes `this::class.simpleName`; Apache
+`StringUtils` is JVM only (`isEmpty()` and the other `String` functions of Kotlin do the same).
+
+Do not remove imports by a script that keeps only the names it finds in the code. It removes
+`androidx.compose.runtime.getValue` and `setValue`: a `by` delegate calls them, but their names are not in the code.
 
 `java.io.Serializable` with `ObjectOutputStream` becomes `@Serializable` with `Json` (the `kotlinx-serialization`
 plugin in the module). A plain class with `var`s in its body serializes as it is: properties with a backing field are
@@ -438,9 +442,22 @@ Threaded code, as in the Dana RS emulator (`:pump:dana:danars:emulator`):
   `SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { /* log */ }`, with `delay` and `ensureActive()`.
   Keep the handler: an uncaught exception there fails the next `runTest` of the module, not the test that caused it.
   A test's "wait for the threads" becomes `runBlocking { withTimeoutOrNull(ms) { job.children.toList().joinAll() } }`.
+- A `ScheduledExecutorService` timer becomes a job, `launch { delay(ms); ... }`, kept in a variable and cancelled with
+  `cancel()`. Put it on a scope of its own, not in the job that the tests wait for: else each wait lasts until the
+  timer ends (`EquilPumpSide.armIdleClose`, 9.5 s).
 - `Object.wait`/`notifyAll` on a counter becomes a `MutableStateFlow` and, in a suspend function,
   `withTimeoutOrNull(ms) { flow.first { it == 0 } }`. A callback that waited this way becomes a `suspend` function type;
   a lambda given to it needs no change.
+- A command that sets its answer and calls `notify` in one `synchronized(this)` block gets a `wake()` where `notify` was,
+  and the waiter waits for a counter that `wake()` raises (`BaseCmd.awaitAnswer` in `:pump:equil`). The monitor made
+  all the fields of the block one step for the waiter. Without it, a waiter that comes late sees the done flag at once,
+  so set the done flag **last**. `CmdPair` set `cmdSuccess` before `enacted = false`, and a late waiter would have
+  taken a wrong password for a success.
+- A `Handler` with delayed messages becomes a small interface (`LinkTimers` in `:pump:equil`) with a coroutine version
+  that keeps what the handler did: several messages of one kind can wait, a remove cancels all of that kind, and they
+  run one at a time (`limitedParallelism(1)`). A test that mocked the handler gets a fake of the interface.
+- Each `@Synchronized` method of one class shares one `AapsLock`, because they all locked the same object. An import
+  helper that puts the new import after the last import puts it above `package` in a file with no imports.
 - Each `synchronized(x)` gets its own `AapsLock`, never one on an object that is also saved or replaced.
 - `AtomicInteger` becomes `kotlin.concurrent.atomics.AtomicInt` (`@OptIn(ExperimentalAtomicApi::class)`);
   `incrementAndFetch` is an extension function and needs its own import.
@@ -459,6 +476,12 @@ A Room database moves in three parts, as `AppDatabase` in `:database:impl` and `
 - Every DAO function is `suspend` or returns a `Flow`: Room on iOS takes no blocking DAO function. A caller that is not
   suspend wraps the call in `runBlocking`, as the Dana history packets do, when it already runs off the main thread.
   The tests then stub with `stub { onBlocking { f(any()) } doAnswer { ... } }` and check with `verifyBlocking`.
+  A mock answers null for a suspend function, also for one that returns `Long`. A caller that keeps the id of an
+  insert then fails with a `NullPointerException`: stub the inserts of every test that reaches them
+  (`stubHistoryDaos` in the Equil tests).
+- A Gson `@TypeConverter` becomes kotlinx JSON that writes the same text, so the old rows stay readable. Build it
+  with `buildJsonArray` and read it with `parseToJsonElement`, in Gson's field order, and keep Gson in a host test
+  as the reference, with a row copied from a real phone (`ConvertersTest` in `:pump:equil`).
 
 Opening the file (`Room.databaseBuilder`) stays per platform. The entities and the schema do not change, so the
 Android file and its data are kept.
@@ -528,7 +551,19 @@ accepted unseen). What those tests found is worth knowing before the next move:
   (`CarelevoStoredJsonGoldenTest`). Two reads differ, and both are better: a missing field takes the
   Kotlin default (Gson gave 0 or null, also in a non-null field), and an enum name the build does not
   know throws, where Gson gave null - give such an enum a serializer that falls back to an "unknown"
-  entry, or one bad entry makes the whole stored list unreadable.
+  entry, or one bad entry makes the whole stored list unreadable. For an enum field that has a default,
+  `coerceInputValues = true` gives the default for an unknown name.
+- **On Android, Gson writes the fields in alphabetical order.** ART gives the declared fields sorted by
+  name. kotlinx writes them in the order of declaration. The keys and the values are the same, so the
+  golden test compares the parsed JSON, not the text (`EquilStateJsonTest` in `:pump:equil`). Take the
+  samples from a phone log, not from a JVM test: on the JVM, Gson writes the order of declaration.
+- **Gson writes a joda type that has no adapter as its private fields.** A joda `Duration` is
+  `{"iMillis":3600000}`. Read and write it with a serializer of a private class with that one field
+  (`JodaDurationSerializer` in `:pump:equil`), so an update reads the state the old build saved.
+- **One unreadable part makes the whole saved state unreadable**, in Gson and in kotlinx. For a pump
+  state that means "not paired" after an update. Give each nested record a serializer that reads it as
+  null when it fails (`OrNullSerializer` in `:pump:equil`). A check in the class's `init` runs in kotlinx
+  (Gson skipped the constructor), so a stored value that breaks the check is read as null too.
 - **`java.time.LocalDateTime` maths is clock maths.** `plusDays`, `plusHours` and
   `ChronoUnit.MINUTES.between` ignore clock changes. In kotlinx-datetime keep that in the move by doing
   the sum on the date, or through `TimeZone.UTC`, not with a `TimeZone` that has summer time. Pin it
@@ -655,6 +690,14 @@ How the Carelevo plugin, its 6 view models and 15 screens went to commonMain whi
 - **Images:** `painterResource(R.drawable.x)` cannot be common. Move the files to `src/commonMain/composeResources/drawable`
   and add `libs.jetbrains.compose.components.resources` with a `compose.resources { packageOfResClass = ... }` block;
   each accessor (`Res.drawable.x`) needs its own import. Android vector XML with `aapt:attr` gradients renders.
+- **Animations (GIF):** Compose resources do not play a GIF. Cut the GIF into full PNG frames: apply the offset and
+  the disposal of each frame, keep the frame order and delays, and write PNG with a palette when a frame has 256
+  colours or fewer. Java's ImageIO GIF reader can do this, and no other tool is needed. Play the frames in common
+  code (Equil's `EquilAnimationImage`).
+- **Large pictures: not with `painterResource`.** Its cache keeps each decoded bitmap until the app ends (no eviction).
+  A 1208x1080 frame is about 5 MB. Read the bytes with `getDrawableResourceBytes(rememberResourceEnvironment(), res)`
+  and decode them with `decodeToImageBitmap()` off the main thread. Then the bitmap is free when the screen goes away.
+  A drawable with no density folder counts as mdpi, and Compose resources only scales an image down, never up.
 - **The module also builds for `jvm()`**, so every `expect` needs a `jvmMain` actual, even though desktop links no pump.
 
 ### Lift the platform call out, keep the rule
