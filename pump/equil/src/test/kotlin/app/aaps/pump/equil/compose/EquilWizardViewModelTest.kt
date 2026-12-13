@@ -14,6 +14,7 @@ import app.aaps.core.interfaces.profile.ProfileRepository
 import app.aaps.core.interfaces.profile.ProfileStore
 import app.aaps.core.interfaces.pump.PumpEnactResult
 import app.aaps.core.interfaces.pump.PumpSync
+import app.aaps.core.interfaces.pump.ble.EmulatedBleCentral
 import app.aaps.core.interfaces.queue.CommandQueue
 import app.aaps.core.interfaces.resources.ResourceHelper
 import app.aaps.core.interfaces.rx.bus.RxBus
@@ -23,8 +24,13 @@ import app.aaps.core.interfaces.utils.HardLimits
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.pump.equil.EquilPumpPlugin
-import app.aaps.pump.equil.ble.EquilBleTransport
+import app.aaps.pump.equil.R
 import app.aaps.pump.equil.database.EquilHistoryRecordDao
+import app.aaps.pump.equil.emulator.EquilEmulatorPeripheral
+import app.aaps.pump.equil.emulator.EquilPumpEmulator
+import app.aaps.pump.equil.emulator.EquilPumpSide
+import app.aaps.pump.equil.emulator.EquilPumpState
+import app.aaps.pump.equil.emulator.HistoryEvent
 import app.aaps.pump.equil.manager.EquilManager
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +52,7 @@ import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyBlocking
+import org.mockito.kotlin.verifyNoInteractions
 import org.mockito.kotlin.whenever
 
 /**
@@ -79,7 +86,9 @@ internal class EquilWizardViewModelTest {
     private val equilPumpPlugin: EquilPumpPlugin = mock()
     private val equilManager: EquilManager = mock()
     private val equilHistoryRecordDao: EquilHistoryRecordDao = mock()
-    private val bleTransport: EquilBleTransport = mock()
+    // The emulated pump on an emulated central, as with the emulator option on
+    private val pumpState = EquilPumpState().apply { serialNumber = "A12345" }
+    private val central = EmulatedBleCentral().also { it.add(EquilEmulatorPeripheral(EquilPumpSide(EquilPumpEmulator(pumpState)))) }
 
     private lateinit var sut: EquilWizardViewModel
     private val mainDispatcher = StandardTestDispatcher()
@@ -94,12 +103,33 @@ internal class EquilWizardViewModelTest {
         sut = EquilWizardViewModel(
             context, rh, aapsLogger, preferences, commandQueue, equilPumpPlugin, equilManager,
             pumpSync, persistenceLayer, equilHistoryRecordDao, constraintsChecker, ch, profileFunction,
-            profileRepository, rxBus, insulinManager, bleTransport, hardLimits
+            profileRepository, rxBus, insulinManager, hardLimits, central
         )
     }
 
     @AfterEach
     fun tearDown() = Dispatchers.resetMain()
+
+    /**
+     * The scan finds the pump through the driver's central, and the selection takes the newest log record from the
+     * pump's state block. A real Equil sends a second block of the same company (its device info), which Android's map
+     * of blocks keeps in place of the state. The scan runs until it is stopped, so the time is moved on, not run idle.
+     */
+    @Test
+    fun `the scan lists the pump and the selection takes its newest log record`() {
+        pumpState.historyEvents.add(HistoryEvent.now(index = 1590, type = 0))
+        sut.startDeviceScan()
+        mainDispatcher.scheduler.advanceTimeBy(100)
+        mainDispatcher.scheduler.runCurrent()
+
+        val found = sut.scannedDevices.value.single()
+        assertThat(found.name).isEqualTo("Equil - A12345")
+        sut.onDeviceSelected(found)
+
+        verify(equilManager).setStartHistoryIndex(1590)
+        verify(equilManager).setHistoryIndex(1590)
+        assertThat(sut.deviceScanState.value.scanning).isFalse()
+    }
 
     /** The message of the one dialog the wizard sent. */
     private fun dialogMessage(): String {
@@ -176,6 +206,7 @@ internal class EquilWizardViewModelTest {
     fun `starting a reservoir change clears the battery level, the battery may be swapped (#4477)`() {
         val success = mock<PumpEnactResult> { on { success } doReturn true }
         runBlocking { whenever(commandQueue.customCommand(any())).thenReturn(success) }
+        whenever(equilManager.getResistanceThreshold()).thenReturn(500)
 
         sut.startChangeInsulin()
         mainDispatcher.scheduler.advanceUntilIdle()
@@ -183,6 +214,37 @@ internal class EquilWizardViewModelTest {
         // The old level would stay until the next advertisement; "unknown" is honest until then.
         verify(equilManager).setBattery(null)
         assertThat(sut.wizardStep.value).isEqualTo(EquilWizardStep.ASSEMBLE)
+    }
+
+    /**
+     * A pump AAPS does not support is told so before the reservoir change stops it. The fill that would follow could
+     * not tell when the reservoir is full, and the pump would stay stopped.
+     */
+    @Test
+    fun `a pump that is not supported is not stopped for a reservoir change`() {
+        whenever(equilManager.getResistanceThreshold()).thenReturn(null)
+        whenever(rh.gs(R.string.equil_not_supported)).thenReturn("not supported")
+
+        sut.startChangeInsulin()
+        mainDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(sut.errorMessage.value).isEqualTo("not supported")
+        assertThat(sut.isLoading.value).isFalse()
+        verifyNoInteractions(commandQueue)
+        assertThat(sut.wizardStep.value).isNull()
+    }
+
+    @Test
+    fun `a pump that is not supported is not filled`() {
+        whenever(equilManager.getResistanceThreshold()).thenReturn(null)
+        whenever(rh.gs(R.string.equil_not_supported)).thenReturn("not supported")
+
+        sut.startFill()
+        mainDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(sut.errorMessage.value).isEqualTo("not supported")
+        assertThat(sut.autoFilling.value).isFalse()
+        verifyNoInteractions(commandQueue)
     }
 
     @Test

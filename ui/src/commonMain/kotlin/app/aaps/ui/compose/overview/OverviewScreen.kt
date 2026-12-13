@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.aaps.core.data.model.ActiveSceneState
 import app.aaps.core.data.model.RM
+import app.aaps.core.data.model.SceneLifecycle
 import app.aaps.core.data.model.TT
 import app.aaps.core.interfaces.notifications.AapsNotification
 import app.aaps.core.interfaces.pump.BolusProgressState
@@ -51,15 +52,12 @@ private val SPLIT_LAYOUT_MIN_WIDTH: Dp = (2 * PHONE_COLUMN_MIN_WIDTH_DP).dp
 @Composable
 fun OverviewScreen(
     profileName: String,
-    profilePsId: Long = 0,
     isProfileModified: Boolean,
     profileProgress: Float,
     tempTargetText: String,
-    tempTargetShortText: String = "",
     tempTargetState: TempTargetChipState,
     tempTargetProgress: Float,
     tempTargetReason: TT.Reason?,
-    tempTargetRecordId: Long = 0,
     runningMode: RM.Mode?,
     runningModeText: String,
     runningModeRemaining: String,
@@ -82,9 +80,15 @@ fun OverviewScreen(
     autoShowNotificationSheet: Boolean,
     onAutoShowConsumed: () -> Unit,
     activeSceneState: ActiveSceneState? = null,
+    silentAlertKinds: Int = 0,
+    bgAlarmsPausedUntil: Long? = null,
+    onResumeBgAlarms: (() -> Unit)? = null,
+    onOpenAlertKinds: (() -> Unit)? = null,
     sceneExpired: Boolean = false,
     activeSceneChainTargetName: String? = null,
     onEndScene: () -> Unit = {},
+    /** Opens the scenes sheet: from the scene banner, and from the temp target and profile chips while a scene runs */
+    onOpenScenes: () -> Unit = {},
     onDismissScene: () -> Unit = {},
     endSceneEnabled: Boolean = true,
     // Disables the command chips' click (running mode / profile / temp target) on an unpaired client — same gate as nav/Manage.
@@ -110,49 +114,32 @@ fun OverviewScreen(
      */
     onStackedLayout: (Boolean) -> Unit = {},
     /**
-     * Opens the menu while the top bar is hidden, in every layout: then the menu button is left of the
+     * The menu and the settings buttons while the top bar is hidden, in every layout: left and right of the
      * profile pill. Null while the bar shows.
      */
-    onCompactMenuClick: (() -> Unit)? = null,
+    compactTopBar: CompactTopBar? = null,
     modifier: Modifier = Modifier,
     // 15/09/2026 (de gebruiker) — optional home-screen replacement contributed by the active APS
     // plugin (APS.overviewOverride, "alternatief hoofdscherm" toggle for FCLvNext). Typed `Any?`
     // for the same module-boundary reason as `PluginBase.getComposeContent()`: `core:interfaces`
     // (where APS lives) cannot depend on `core:ui` (where OverviewOverrideContent lives). Rendered
     // through CrashSafeContent so a bug in the override screen falls back to the standard content
-    // below instead of crashing the app — see CrashSafeContent's kdoc for what that does and does
-    // not guarantee.
+    // below instead of crashing the app.
     overviewOverride: Any? = null
 ) {
     val override = overviewOverride as? OverviewOverrideContent
     if (override != null) {
         CrashSafeContent(
             modifier = modifier.fillMaxSize(),
-            // Same top/bottom insets the standard screen's own branches apply internally (see
-            // OverviewScreenStacked/Tablet/Split) — without this, the override screen's content
-            // renders from y=0 and gets covered by the floating top search bar. Applied only to
-            // this slot (not to CrashSafeContent's own modifier above), so the fallback slot below
-            // keeps applying paddingValues exactly the way it already does when there's no override
-            // at all — it would otherwise get padded twice.
-            //
-            // 17/09/2026 (de gebruiker) — none of the override screen's buttons worked once it
-            // became the real home screen: LocalPluginNavigationRequest.current defaults to a no-op
-            // lambda everywhere except inside AppNavGraph's plugin-content route (see its kdoc),
-            // which this home-screen path never goes through. `onNavigate` below IS the same real,
-            // working navigation dispatcher the rest of this screen already uses (chip clicks,
-            // settings gear, ...), so provide it as the CompositionLocal's value here too.
+            // Same top/bottom insets the standard screen's own branches apply internally - without this, the override
+            // screen's content renders from y=0 and gets covered by the floating top search bar. Applied only to this
+            // slot, so the fallback slot keeps applying paddingValues once.
+            // `onNavigate` is the real navigation dispatcher of this screen: the override screen's buttons need it
+            // through the CompositionLocal, which defaults to a no-op outside the plugin route.
             content = {
                 CompositionLocalProvider(LocalPluginNavigationRequest provides onNavigate) {
-                    // 26/09/2026 (de gebruiker) — de override-tak tekende alléén override()
-                    // zelf: de bel/dismiss-UI (NotificationFab/NotificationBottomSheet) zat
-                    // uitsluitend in StandardOverviewScreenContent hieronder, dat nu alleen nog
-                    // de fallback is (zie CrashSafeContent-kdoc). Gevolg: op het alternatieve
-                    // overzichtsscherm was er GEEN manier meer om een notificatie (geen BG,
-                    // pompwaarschuwing, AI-adviseur, update) weg te tikken — de gebruiker moest
-                    // eerst terug naar het oude scherm. notifications/onDismissNotification
-                    // kwamen al binnen als parameter maar werden in deze tak nergens gebruikt.
-                    // Zelfde overlay-patroon als StandardOverviewScreenContent (regels
-                    // 468-497 verderop in dit bestand): FAB rechtsonder, blad bij een tik erop.
+                    // The bell and the dismiss UI are drawn here too: the override replaces the standard screen, so
+                    // without this a notification could not be dismissed on the alternative home screen.
                     var showNotificationSheet by remember { mutableStateOf(false) }
                     LaunchedEffect(autoShowNotificationSheet) {
                         if (autoShowNotificationSheet) {
@@ -184,15 +171,12 @@ fun OverviewScreen(
             fallback = {
                 StandardOverviewScreenContent(
                     profileName = profileName,
-                    profilePsId = profilePsId,
                     isProfileModified = isProfileModified,
                     profileProgress = profileProgress,
                     tempTargetText = tempTargetText,
-                    tempTargetShortText = tempTargetShortText,
                     tempTargetState = tempTargetState,
                     tempTargetProgress = tempTargetProgress,
                     tempTargetReason = tempTargetReason,
-                    tempTargetRecordId = tempTargetRecordId,
                     runningMode = runningMode,
                     runningModeText = runningModeText,
                     runningModeRemaining = runningModeRemaining,
@@ -215,24 +199,29 @@ fun OverviewScreen(
                     autoShowNotificationSheet = autoShowNotificationSheet,
                     onAutoShowConsumed = onAutoShowConsumed,
                     activeSceneState = activeSceneState,
+                    silentAlertKinds = silentAlertKinds,
+                    bgAlarmsPausedUntil = bgAlarmsPausedUntil,
+                    onResumeBgAlarms = onResumeBgAlarms,
+                    onOpenAlertKinds = onOpenAlertKinds,
                     sceneExpired = sceneExpired,
                     activeSceneChainTargetName = activeSceneChainTargetName,
                     onEndScene = onEndScene,
+                    onOpenScenes = onOpenScenes,
                     onDismissScene = onDismissScene,
                     endSceneEnabled = endSceneEnabled,
                     commandsAllowed = commandsAllowed,
                     formatDuration = formatDuration,
+                    eatReminderBanner = eatReminderBanner,
                     paddingValues = paddingValues,
                     fabBottomOffset = fabBottomOffset,
                     overlaidBarsHeight = overlaidBarsHeight,
-                    eatReminderBanner = eatReminderBanner,
                     bolusState = bolusState,
                     pumpStatusText = pumpStatusText,
                     queueStatusText = queueStatusText,
                     isPumpCommunicating = isPumpCommunicating,
                     onStopBolus = onStopBolus,
                     onStackedLayout = onStackedLayout,
-                    onCompactMenuClick = onCompactMenuClick,
+                    compactTopBar = compactTopBar,
                     modifier = modifier
                 )
             }
@@ -240,15 +229,12 @@ fun OverviewScreen(
     } else {
         StandardOverviewScreenContent(
             profileName = profileName,
-            profilePsId = profilePsId,
             isProfileModified = isProfileModified,
             profileProgress = profileProgress,
             tempTargetText = tempTargetText,
-            tempTargetShortText = tempTargetShortText,
             tempTargetState = tempTargetState,
             tempTargetProgress = tempTargetProgress,
             tempTargetReason = tempTargetReason,
-            tempTargetRecordId = tempTargetRecordId,
             runningMode = runningMode,
             runningModeText = runningModeText,
             runningModeRemaining = runningModeRemaining,
@@ -271,41 +257,44 @@ fun OverviewScreen(
             autoShowNotificationSheet = autoShowNotificationSheet,
             onAutoShowConsumed = onAutoShowConsumed,
             activeSceneState = activeSceneState,
+            silentAlertKinds = silentAlertKinds,
+            bgAlarmsPausedUntil = bgAlarmsPausedUntil,
+            onResumeBgAlarms = onResumeBgAlarms,
+            onOpenAlertKinds = onOpenAlertKinds,
             sceneExpired = sceneExpired,
+            activeSceneChainTargetName = activeSceneChainTargetName,
             onEndScene = onEndScene,
+            onOpenScenes = onOpenScenes,
             onDismissScene = onDismissScene,
             endSceneEnabled = endSceneEnabled,
             commandsAllowed = commandsAllowed,
             formatDuration = formatDuration,
+            eatReminderBanner = eatReminderBanner,
             paddingValues = paddingValues,
             fabBottomOffset = fabBottomOffset,
             overlaidBarsHeight = overlaidBarsHeight,
-            eatReminderBanner = eatReminderBanner,
             bolusState = bolusState,
             pumpStatusText = pumpStatusText,
             queueStatusText = queueStatusText,
             isPumpCommunicating = isPumpCommunicating,
             onStopBolus = onStopBolus,
             onStackedLayout = onStackedLayout,
-            onCompactMenuClick = onCompactMenuClick,
+            compactTopBar = compactTopBar,
             modifier = modifier
         )
     }
 }
 
-/** The standard overview (home) screen content — unchanged, just factored out of [OverviewScreen] so it can also serve as [CrashSafeContent]'s fallback slot. */
+/** The standard overview (home) screen content, also the fallback of [CrashSafeContent] for the override screen. */
 @Composable
 private fun StandardOverviewScreenContent(
     profileName: String,
-    profilePsId: Long = 0,
     isProfileModified: Boolean,
     profileProgress: Float,
     tempTargetText: String,
-    tempTargetShortText: String = "",
     tempTargetState: TempTargetChipState,
     tempTargetProgress: Float,
     tempTargetReason: TT.Reason?,
-    tempTargetRecordId: Long = 0,
     runningMode: RM.Mode?,
     runningModeText: String,
     runningModeRemaining: String,
@@ -328,17 +317,29 @@ private fun StandardOverviewScreenContent(
     autoShowNotificationSheet: Boolean,
     onAutoShowConsumed: () -> Unit,
     activeSceneState: ActiveSceneState? = null,
+    silentAlertKinds: Int = 0,
+    bgAlarmsPausedUntil: Long? = null,
+    onResumeBgAlarms: (() -> Unit)? = null,
+    onOpenAlertKinds: (() -> Unit)? = null,
     sceneExpired: Boolean = false,
     activeSceneChainTargetName: String? = null,
     onEndScene: () -> Unit = {},
+    /** Opens the scenes sheet: from the scene banner, and from the temp target and profile chips while a scene runs */
+    onOpenScenes: () -> Unit = {},
     onDismissScene: () -> Unit = {},
     endSceneEnabled: Boolean = true,
+    // Disables the command chips' click (running mode / profile / temp target) on an unpaired client — same gate as nav/Manage.
     commandsAllowed: Boolean = true,
     formatDuration: (Long) -> String = { ms -> "${(ms / 60000L).toInt()}m" },
+    /** The "time to eat" bar, shown under the scene bar in every layout. */
+    eatReminderBanner: @Composable () -> Unit = {},
     paddingValues: PaddingValues,
     fabBottomOffset: Dp = 0.dp,
+    /**
+     * Height of the bars drawn over the content instead of beside it (preview mode). The columns add it to the
+     * space at their end, so their last row can be scrolled clear of the bars and the toolbar while these show.
+     */
     overlaidBarsHeight: Dp = 0.dp,
-    eatReminderBanner: @Composable () -> Unit = {},
     bolusState: BolusProgressState? = null,
     pumpStatusText: String = "",
     queueStatusText: AnnotatedString? = null,
@@ -349,8 +350,11 @@ private fun StandardOverviewScreenContent(
      * calculation progress in the BG circle, and the main screen can hide the top bar over it.
      */
     onStackedLayout: (Boolean) -> Unit = {},
-    /** Opens the menu while the top bar is hidden over the one-column layout, null while it shows. */
-    onCompactMenuClick: (() -> Unit)? = null,
+    /**
+     * The menu and the settings buttons while the top bar is hidden, in every layout: left and right of the
+     * profile pill. Null while the bar shows.
+     */
+    compactTopBar: CompactTopBar? = null,
     modifier: Modifier = Modifier
 ) {
     var showNotificationSheet by remember { mutableStateOf(false) }
@@ -384,10 +388,8 @@ private fun StandardOverviewScreenContent(
 
     val runningModeSceneManaged = activeSceneState?.scopedRecords?.rmId
         ?.let { it == runningModeRecordId && it > 0 } == true
-    val tempTargetSceneManaged = activeSceneState?.scopedRecords?.ttId
-        ?.let { it == tempTargetRecordId && it > 0 } == true
-    val profileSceneManaged = activeSceneState?.scopedRecords?.psId
-        ?.let { it == profilePsId && it > 0 } == true
+    // While a scene runs it owns the temp target and the profile: their chips open the scenes sheet
+    val sceneRunning = activeSceneState?.lifecycle == SceneLifecycle.ACTIVE
 
     val isLandscape = isLandscape()
     val isTablet = smallestScreenWidthDp() >= TABLET_MIN_SW_DP
@@ -407,13 +409,12 @@ private fun StandardOverviewScreenContent(
                     profileName = profileName,
                     isProfileModified = isProfileModified,
                     profileProgress = profileProgress,
-                    profileSceneManaged = profileSceneManaged,
+                    sceneRunning = sceneRunning,
                     tempTargetText = tempTargetText,
-                    tempTargetShortText = tempTargetShortText,
                     tempTargetState = tempTargetState,
                     tempTargetProgress = tempTargetProgress,
                     tempTargetReason = tempTargetReason,
-                    tempTargetSceneManaged = tempTargetSceneManaged,
+                    onOpenScenes = onOpenScenes,
                     runningMode = runningMode,
                     runningModeText = runningModeText,
                     runningModeRemaining = runningModeRemaining,
@@ -441,20 +442,19 @@ private fun StandardOverviewScreenContent(
                     eatReminderBanner = eatReminderBanner,
                     overlaidBarsHeight = overlaidBarsHeight,
                     calcProgress = calcProgress,
-                    onCompactMenuClick = onCompactMenuClick
+                    compactTopBar = compactTopBar
                 )
             } else if (twoColumns) {
                 OverviewScreenSplit(
                     profileName = profileName,
                     isProfileModified = isProfileModified,
                     profileProgress = profileProgress,
-                    profileSceneManaged = profileSceneManaged,
+                    sceneRunning = sceneRunning,
                     tempTargetText = tempTargetText,
-                    tempTargetShortText = tempTargetShortText,
                     tempTargetState = tempTargetState,
                     tempTargetProgress = tempTargetProgress,
                     tempTargetReason = tempTargetReason,
-                    tempTargetSceneManaged = tempTargetSceneManaged,
+                    onOpenScenes = onOpenScenes,
                     runningMode = runningMode,
                     runningModeText = runningModeText,
                     runningModeRemaining = runningModeRemaining,
@@ -482,20 +482,19 @@ private fun StandardOverviewScreenContent(
                     eatReminderBanner = eatReminderBanner,
                     overlaidBarsHeight = overlaidBarsHeight,
                     calcProgress = calcProgress,
-                    onCompactMenuClick = onCompactMenuClick
+                    compactTopBar = compactTopBar
                 )
             } else {
                 OverviewScreenStacked(
                     profileName = profileName,
                     isProfileModified = isProfileModified,
                     profileProgress = profileProgress,
-                    profileSceneManaged = profileSceneManaged,
+                    sceneRunning = sceneRunning,
                     tempTargetText = tempTargetText,
-                    tempTargetShortText = tempTargetShortText,
                     tempTargetState = tempTargetState,
                     tempTargetProgress = tempTargetProgress,
                     tempTargetReason = tempTargetReason,
-                    tempTargetSceneManaged = tempTargetSceneManaged,
+                    onOpenScenes = onOpenScenes,
                     runningMode = runningMode,
                     runningModeText = runningModeText,
                     runningModeRemaining = runningModeRemaining,
@@ -523,7 +522,7 @@ private fun StandardOverviewScreenContent(
                     eatReminderBanner = eatReminderBanner,
                     overlaidBarsHeight = overlaidBarsHeight,
                     calcProgress = calcProgress,
-                    onCompactMenuClick = onCompactMenuClick
+                    compactTopBar = compactTopBar
                 )
             }
         }
@@ -565,7 +564,11 @@ private fun StandardOverviewScreenContent(
             notifications = notifications,
             onDismissSheet = { showNotificationSheet = false },
             onDismissNotification = onDismissNotification,
-            onNotificationActionClick = onNotificationActionClick
+            onNotificationActionClick = onNotificationActionClick,
+            silentAlertKinds = silentAlertKinds,
+            bgAlarmsPausedUntil = bgAlarmsPausedUntil,
+            onResumeBgAlarms = onResumeBgAlarms,
+            onOpenAlertKinds = onOpenAlertKinds
         )
     }
 }

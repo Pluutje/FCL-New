@@ -89,8 +89,8 @@ Useful commands on the Mac:
 
 **A real body of tests runs on the simulator** - `iosTest` and `commonTest` source sets both execute
 under `iosSimulatorArm64Test`, so a change to shared code is genuinely run on Apple, not merely
-cross-compiled to a klib. Last full run on the Mac: 2026-09-21 at `7e303d9bb5`, **714 tests, 0
-failures** (4m 11s), in the 14 modules that had tests then.
+cross-compiled to a klib. Last full run on the Mac: 2026-12-04 at `5f117feba8`, **1450 tests, 0
+failures**, in the 23 modules that had tests then.
 
 On 2026-11-19 there were 21 populated test source sets in 17 modules:
 
@@ -142,6 +142,15 @@ reported `NO-SOURCE`. That was wrong by the time anyone read it, and it caused w
 
 ## Verify Before You Push
 
+- **When to run what** (decided 2026-12-12; the full gate before every local commit took too long):
+    - **Each local commit:** the tests of the modules you changed and of the modules that use them.
+      For a pump driver that is its own modules plus `:app:testFullDebugUnitTest`, which holds the
+      golden lists below. When DI bindings change, also compile the instrumented tests
+      (`:app:assembleFullDebugAndroidTest`).
+    - **Each push:** the full gate below. Push in batches, so it runs once for several commits.
+    - Run the full gate in the background while you test on a device: a real-pump test needs no
+      gradle once the app is installed. Do not edit files while it runs (`PreferenceKeySnapshotTest`
+      rewrites `prefs-schema.txt` when it differs).
 - **A rename or a signature change is never local.** Run the suite **CI** runs, not the modules you
   edited. The command is in `.github/workflows/unit-tests.yml`:
   ```
@@ -403,6 +412,8 @@ Rules that follow from that:
 
 - **For migrations**: Follow procedures in `.claude/procedures/migration.md`
 - **For flipping a module to Kotlin Multiplatform**: use the `kmp-module-flip` skill.
+- **For bringing a pump driver to the current acceptance (alerts, Bluetooth version 2, shared code)**: use the
+  `pump-driver-v2` skill.
 
 ### Kotlin Multiplatform migration rules
 

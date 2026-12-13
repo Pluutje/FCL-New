@@ -23,7 +23,7 @@ internal fun TreatmentBottomSheetPreview() {
             showCarbs = true,
             showCalculator = true,
             showTempOverride = true,
-            isDexcomSource = false,
+            cgmIcon = null,
             showSettingsIcon = true,
             onSettingsClick = {}
         )

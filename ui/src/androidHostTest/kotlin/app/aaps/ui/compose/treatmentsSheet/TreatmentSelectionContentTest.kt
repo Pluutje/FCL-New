@@ -60,7 +60,7 @@ class TreatmentSelectionContentTest {
                     showCarbs = true,
                     showCalculator = true,
                     showTempOverride = true,
-                    isDexcomSource = false,
+                    cgmIcon = null,
                     showSettingsIcon = true,
                     onSettingsClick = { settingsClicked = true }
                 )

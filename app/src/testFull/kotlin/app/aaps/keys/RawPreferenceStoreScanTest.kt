@@ -53,6 +53,9 @@ class RawPreferenceStoreScanTest {
         "implementation/src/commonMain/kotlin/app/aaps/implementation/sharedPreferences/PreferencesImpl.kt" to "Preferences itself, which is what everything else is supposed to use",
         "shared/tests/src/androidMain/kotlin/app/aaps/shared/tests/SharedPreferencesMock.kt" to "the test double for the store; it lives in a main source set so tests in other modules can use it",
 
+        "plugins/source/eversense/src/androidMain/kotlin/app/aaps/plugins/eversense/di/EversenseAndroidRegistration.kt" to
+            "reads the whole legacy Eversense device store, which EversenseStateStore imports once; new state is a registered, non-exported preference",
+
         // --- Moves the whole store, not a setting ---
         // These are the import, the export and the cloud copies of them. They are SUPPOSED to see every
         // key, including ones they have never heard of, so going through `Preferences` would defeat
@@ -82,6 +85,11 @@ class RawPreferenceStoreScanTest {
             "reads the v3 insulin and DIA names this build no longer registers, to stamp records that predate ICfg",
         "implementation/src/commonMain/kotlin/app/aaps/implementation/maintenance/migration/FileKeyValueStore.kt" to
             "an in-memory store over an import file, so the migrations above run on it without touching the device",
+        // The app start, which `MainApp` did before every platform shared it. `MainApp` reached the store
+        // too, but through a graph accessor, so it never named the type and this scan never saw it.
+        "appshell/src/commonMain/kotlin/app/aaps/appshell/start/AppStartSequence.kt" to
+            "hands the device's store to the migrations above, removes the old DIA names once they are migrated, " +
+            "and writes the vacuum flag with edit(commit = true) before a VACUUM that can end the process",
         "implementation/src/commonMain/kotlin/app/aaps/implementation/maintenance/cloud/CloudStorageManager.kt" to "moves export files to and from cloud storage",
         "implementation/src/commonMain/kotlin/app/aaps/implementation/maintenance/cloud/GoogleDriveProvider.kt" to "cloud export, shared part",
         "implementation/src/androidMain/kotlin/app/aaps/implementation/maintenance/cloud/AndroidGoogleDriveProvider.kt" to "cloud export, Android part",
@@ -116,12 +124,22 @@ class RawPreferenceStoreScanTest {
             "Insight pump pairing. Open question 6.2: moving it into registered keys would make 'restore pump configuration' work after a reinstall, but it would also put a pump secret in the export file. Needs an answer before it moves.",
     )
 
+    /**
+     * The FCLvNext fork. Its settings, learners and logs keep their state in their own stores through `SP`, and its export
+     * (`FclSettingsExport`) writes them out, so the app import/export is not used for them. Entries are a path part
+     * (not a file), because the fork has dozens of files. This is a known difference from upstream, not a debt to pay off.
+     */
+    private val fclFork: Map<String, String> = mapOf(
+        "plugins/aps/src/androidMain/kotlin/app/aaps/plugins/aps/openAPSFCL/" to "FCLvNext: own settings and learner stores, exported by FclSettingsExport",
+        "plugins/sync/src/androidMain/kotlin/app/aaps/plugins/sync/garmin/GarminPlugin.kt" to "FCLvNext: day total for the Garmin watch, kept in `SP`",
+    )
+
     @Test
     fun `production code does not reach the preference store directly`() {
         val hits = scan()
 
         val unexpected = hits.filterNot { hit ->
-            allowed.keys.any { hit.endsWith(it) } || toDo.keys.any { hit.endsWith(it) }
+            allowed.keys.any { hit.endsWith(it) } || toDo.keys.any { hit.endsWith(it) } || fclFork.keys.any { hit.contains(it) }
         }
 
         assertThat(unexpected).isEmpty()
@@ -145,6 +163,8 @@ class RawPreferenceStoreScanTest {
         val skip = listOf("/build/", "/src/test", "/src/androidTest", "/src/androidHostTest", "/src/commonTest", "/src/iosTest", "/wear/")
         val root = repoRoot()
         val files = root.walkTopDown()
+            // Apply the same exclusions before entering directories, so build output is not walked.
+            .onEnter { dir -> skip.none { (dir.invariantSeparatorsPath + "/").contains(it) } }
             .filter { it.isFile && it.extension == "kt" }
             .map { it to it.invariantSeparatorsPath }
             .filterNot { (_, path) -> skip.any { path.contains(it) } }

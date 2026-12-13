@@ -3,6 +3,8 @@ package app.aaps.pump.equil.manager
 import app.aaps.core.data.model.BS
 import app.aaps.core.data.model.TE
 import app.aaps.core.data.pump.defs.PumpType
+import app.aaps.core.interfaces.alerts.Alert
+import app.aaps.core.interfaces.alerts.AlertSeverity
 import app.aaps.core.interfaces.pump.BolusProgressData
 import app.aaps.core.interfaces.pump.DetailedBolusInfo
 import app.aaps.core.interfaces.pump.PumpInsulin
@@ -12,11 +14,14 @@ import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.pump.equil.R
 import app.aaps.pump.equil.ble.EquilBLE
 import app.aaps.pump.equil.data.RunMode
+import app.aaps.pump.equil.database.EquilHistoryPump
 import app.aaps.pump.equil.database.EquilHistoryPumpDao
 import app.aaps.pump.equil.database.EquilHistoryRecord
 import app.aaps.pump.equil.database.EquilHistoryRecordDao
 import app.aaps.pump.equil.database.EquilTempBasalRecord
-import app.aaps.pump.equil.events.EventEquilAlarm
+import app.aaps.pump.equil.alerts.EquilAlertKind
+import app.aaps.pump.equil.alerts.EquilAlerts
+import app.aaps.pump.equil.alerts.RecordingAlerts
 import app.aaps.pump.equil.events.EventEquilResumed
 import app.aaps.pump.equil.data.BolusProfile
 import app.aaps.pump.equil.manager.command.BaseCmd
@@ -28,11 +33,14 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import java.util.Calendar
 import kotlin.math.abs
+import kotlin.time.Instant
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.number
+import kotlinx.datetime.toLocalDateTime
 import app.aaps.core.utils.notifyAll
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -63,16 +71,10 @@ class EquilManagerTest : TestBaseWithProfile() {
     @Mock lateinit var bolusProgressData: BolusProgressData
 
     private lateinit var equilManager: EquilManager
+    private val alerts = RecordingAlerts()
 
     @BeforeEach
     fun setUp() {
-        whenever(rh.gs(R.string.equil_history_item3)).thenReturn("Error 1")
-        whenever(rh.gs(R.string.equil_history_item4)).thenReturn("Error 2")
-        whenever(rh.gs(R.string.equil_history_item5)).thenReturn("Error 3")
-        whenever(rh.gs(R.string.equil_shutdown_be)).thenReturn("Shutdown BE")
-        whenever(rh.gs(R.string.equil_shutdown)).thenReturn("Shutdown")
-        whenever(rh.gs(R.string.equil_history_item18)).thenReturn("Error 6")
-
         equilManager = EquilManager(
             aapsLogger,
             rxBus,
@@ -86,8 +88,17 @@ class EquilManagerTest : TestBaseWithProfile() {
             dateUtil,
             ch,
             bolusProgressData,
+            EquilAlerts(alerts, preferences, rh, dateUtil, aapsLogger),
             CoroutineScope(UnconfinedTestDispatcher())
         )
+    }
+
+    /** The pump log showed less for a bolus than AAPS counted: one information alert with [textRes]. */
+    private fun assertBolusCorrected(textRes: Int) {
+        val alert = alerts.raised.single()
+        assertEquals(EquilAlertKind.BOLUS_CORRECTED, alert.kind)
+        assertEquals(AlertSeverity.INFO, alert.severity)
+        assertEquals(textRes, (alert.text as TextRef.AndroidRes).id)
     }
 
     // --- pump suspend keeps IOB right (#3830) ---
@@ -288,42 +299,37 @@ class EquilManagerTest : TestBaseWithProfile() {
 
     private val minute = 60_000L
 
-    private fun TestScope.collectAlarms(): MutableList<EventEquilAlarm> {
-        val alarms = mutableListOf<EventEquilAlarm>()
-        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { rxBus.toFlow(EventEquilAlarm::class).toList(alarms) }
-        return alarms
-    }
-
     private fun prepareHistory() {
         prepareRunMode(RunMode.RUN)
         whenever(rh.gs(R.string.equil_history_item3)).thenReturn("Blockage")
     }
 
     @Test
-    fun `a new blockage record alarms once with sound`() = runTest {
+    fun `a new blockage record is a critical alert`() = runTest {
         prepareHistory()
-        val alarms = collectAlarms()
 
         equilManager.decodeHistory(historyRecord(1700, now - 2 * minute, 4, 2, 2))
 
-        assertEquals(listOf(EventEquilAlarm("Blockage", sound = true)), alarms)
+        assertEquals(listOf(EquilAlertKind.BLOCKAGE to AlertSeverity.CRITICAL), alerts.raised.map { it.kind to it.severity })
         verify(equilHistoryRecordDao).insert(argThat<EquilHistoryRecord> { type == EquilHistoryRecord.EventType.EQUIL_ALARM && note == "Blockage" })
+        // It rings, so Alerts writes it to the careportal, not the driver.
+        verify(pumpSync, never()).insertTherapyEventIfNewWithTimestamp(any(), any(), anyOrNull(), anyOrNull(), any(), any())
     }
 
     @Test
-    fun `a blockage read 2 hours late is shown without sound`() = runTest {
+    fun `a blockage read 2 hours late is information, and the driver writes it to the careportal`() = runTest {
         prepareHistory()
-        val alarms = collectAlarms()
 
         equilManager.decodeHistory(historyRecord(1700, now - 120 * minute, 4, 2, 2))
 
-        assertEquals(listOf(EventEquilAlarm("Blockage", sound = false)), alarms)
+        assertEquals(listOf(EquilAlertKind.BLOCKAGE to AlertSeverity.INFO), alerts.raised.map { it.kind to it.severity })
+        // Alerts writes no announcement of an INFO alert, so the driver does (#4132).
+        verify(pumpSync).insertTherapyEventIfNewWithTimestamp(eq(now - 120 * minute), eq(TE.Type.ANNOUNCEMENT), eq("Blockage"), anyOrNull(), eq(PumpType.EQUIL), eq("7000F3"))
     }
 
     @Test
     fun `a reservoir change with battery swap raises no alarm and no gap (real records 1690-1696)`() = runTest {
         prepareHistory()
-        val alarms = collectAlarms()
         val stop = now - 10 * minute
         val powerOn = stop + 4 * minute
 
@@ -338,7 +344,7 @@ class EquilManagerTest : TestBaseWithProfile() {
         ).forEach { equilManager.decodeHistory(it) }
 
         // The rewinds used to raise "auto off" twice per reservoir change.
-        assertEquals(emptyList<EventEquilAlarm>(), alarms)
+        assertEquals(emptyList<Alert>(), alerts.raised)
         verify(pumpSync, never()).syncTemporaryBasalWithPumpId(any(), any(), any(), any(), any(), any(), any(), any())
         // Nothing for the careportal either: a reservoir change is recorded by the wizard.
         verify(pumpSync, never()).insertTherapyEventIfNewWithTimestamp(any(), any(), anyOrNull(), anyOrNull(), any(), any())
@@ -348,7 +354,6 @@ class EquilManagerTest : TestBaseWithProfile() {
     fun `a dead battery gets a 0 U per hour gap until delivery starts again (real records 1561-1568)`() = runTest {
         prepareHistory()
         whenever(rh.gs(R.string.equil_history_item16)).thenReturn("Battery empty!")
-        val alarms = collectAlarms()
         val empty = now - 300 * minute
         val powerOn = now - 10 * minute
         val delivering = powerOn + 5000
@@ -371,7 +376,7 @@ class EquilManagerTest : TestBaseWithProfile() {
         )
         assertEquals(listOf(4800 * minute, delivering - empty), durations.allValues)
         assertEquals(null, equilManager.equilState?.deliveryStoppedAt)
-        assertEquals(emptyList<EventEquilAlarm>(), alarms)
+        assertEquals(emptyList<Alert>(), alerts.raised)
         // No alarm (the pump was dead), but the careportal shows when and why it stopped (#4132).
         verify(pumpSync).insertTherapyEventIfNewWithTimestamp(eq(empty), eq(TE.Type.ANNOUNCEMENT), eq("Battery empty!"), anyOrNull(), eq(PumpType.EQUIL), eq("7000F3"))
         verify(pumpSync, times(1)).insertTherapyEventIfNewWithTimestamp(any(), any(), anyOrNull(), anyOrNull(), any(), any())
@@ -413,19 +418,19 @@ class EquilManagerTest : TestBaseWithProfile() {
     fun `an empty reservoir alarms and opens a 0 U per hour gap`() = runTest {
         prepareHistory()
         whenever(rh.gs(R.string.equil_history_item2)).thenReturn("Reservoir empty")
-        val alarms = collectAlarms()
 
         readEmptyReservoirHistory()
 
-        assertEquals(listOf("Reservoir empty"), alarms.map { it.tips })
+        assertEquals(listOf(EquilAlertKind.RESERVOIR to AlertSeverity.CRITICAL), alerts.raised.map { it.kind to it.severity })
         // The pump stops basal too: no delivery until the refill.
         verify(pumpSync).syncTemporaryBasalWithPumpId(
             eq(empty), argThat<PumpRate> { cU == 0.0 }, eq(4800 * minute), eq(true), eq(PumpSync.TemporaryBasalType.PUMP_SUSPEND), eq(empty), eq(PumpType.EQUIL), eq("7000F3")
         )
         assertEquals(empty, equilManager.equilState?.deliveryStoppedAt)
-        // In the careportal at the pump's time; "reservoir low" (4, 1, 1) is not recorded.
-        verify(pumpSync).insertTherapyEventIfNewWithTimestamp(eq(empty), eq(TE.Type.ANNOUNCEMENT), eq("Reservoir empty"), anyOrNull(), eq(PumpType.EQUIL), eq("7000F3"))
-        verify(pumpSync, times(1)).insertTherapyEventIfNewWithTimestamp(any(), any(), anyOrNull(), anyOrNull(), any(), any())
+        // The alert rings, so Alerts writes it to the careportal at the pump's time; "reservoir low" (4, 1, 1) is no alert
+        // and not recorded either.
+        assertEquals(empty, alerts.raised.single().raisedAt)
+        verify(pumpSync, never()).insertTherapyEventIfNewWithTimestamp(any(), any(), anyOrNull(), anyOrNull(), any(), any())
     }
 
     @Test
@@ -505,8 +510,7 @@ class EquilManagerTest : TestBaseWithProfile() {
     fun `a bolus that ran into an empty reservoir records only what was given`() = runTest {
         prepareHistory()
         whenever(rh.gs(R.string.equil_history_item2)).thenReturn("Reservoir empty")
-        whenever(rh.gs(eq(R.string.equil_bolus_stopped), anyOrNull(), anyOrNull())).thenReturn("Bolus stopped")
-        val alarms = collectAlarms()
+        whenever(rh.gs(any<TextRef>())).thenReturn("Bolus stopped")
         val bolus = DetailedBolusInfo().apply { insulin = 12.0; timestamp = bolusStart - 3000 }
         val result = pumpEnactResultProvider().success(true).enacted(true).bolusDelivered(12.0)
         readEmptyReservoirHistory() // read right after the bolus
@@ -521,7 +525,8 @@ class EquilManagerTest : TestBaseWithProfile() {
         verify(pumpSync).syncBolusWithPumpId(
             eq(bolusEnd), argThat<PumpInsulin> { abs(cU - 11.95) < 0.0001 }, anyOrNull(), eq(bolus.timestamp), eq(PumpType.EQUIL), eq("7000F3")
         )
-        assertEquals(listOf("Reservoir empty", "Bolus stopped"), alarms.map { it.tips })
+        assertEquals(listOf(EquilAlertKind.RESERVOIR, EquilAlertKind.BOLUS_CORRECTED), alerts.raised.map { it.kind })
+        assertEquals(R.string.equil_bolus_stopped, (alerts.raised.last().text as TextRef.AndroidRes).id)
         // The progress dialog said "delivered successfully"; it now shows what was given.
         verify(bolusProgressData).updateProgress(eq(99), eq(TextRef.Literal("Bolus stopped")), argThat<PumpInsulin> { abs(cU - 11.95) < 0.0001 })
     }
@@ -544,8 +549,7 @@ class EquilManagerTest : TestBaseWithProfile() {
     fun `a bolus the pump stopped as abnormal records what was given (real records 1741-1743)`() = runTest {
         prepareHistory()
         whenever(rh.gs(R.string.equil_history_item18)).thenReturn("Abnormal infusion stopped")
-        whenever(rh.gs(eq(R.string.equil_bolus_stopped), anyOrNull(), anyOrNull())).thenReturn("Bolus stopped")
-        val alarms = collectAlarms()
+        whenever(rh.gs(any<TextRef>())).thenReturn("Bolus stopped")
         // 1 U sent with 2 s (30 U/min): the pump stopped it in the same second and rewound.
         val bolus = DetailedBolusInfo().apply { insulin = 1.0; timestamp = bolusStart }
         val result = pumpEnactResultProvider().success(true).enacted(true).bolusDelivered(1.0)
@@ -560,7 +564,7 @@ class EquilManagerTest : TestBaseWithProfile() {
         // Nothing was given; it used to be recorded as 1 U. The pump also stopped basal.
         assertEquals(0.0, result.bolusDelivered, 0.0001)
         assertFalse(result.success)
-        assertEquals(listOf("Abnormal infusion stopped", "Bolus stopped"), alarms.map { it.tips })
+        assertEquals(listOf(EquilAlertKind.INFUSION_STOPPED, EquilAlertKind.BOLUS_CORRECTED), alerts.raised.map { it.kind })
         verify(pumpSync).syncTemporaryBasalWithPumpId(
             eq(bolusStart), any(), eq(4800 * minute), any(), eq(PumpSync.TemporaryBasalType.PUMP_SUSPEND), eq(bolusStart), any(), any()
         )
@@ -578,17 +582,15 @@ class EquilManagerTest : TestBaseWithProfile() {
 
     /** A connection: the advertisement with the newest log index. */
     private fun advertise(newestIndex: Int) {
-        val data = ByteArray(28)
-        data[23] = (newestIndex and 0xff).toByte()
-        data[24] = (newestIndex shr 8).toByte()
-        equilManager.decodeData(data)
+        val status = ByteArray(20)
+        status[12] = (newestIndex and 0xff).toByte()
+        status[13] = (newestIndex shr 8).toByte()
+        equilManager.decodeStatus(status)
     }
 
     @Test
     fun `a bolus that is not in the pump log is recorded as 0 U`() = runTest {
         prepareHistory()
-        whenever(rh.gs(eq(R.string.equil_bolus_not_given), anyOrNull())).thenReturn("Not given")
-        val alarms = collectAlarms()
         equilManager.uncertainBolus = uncertainBolus()
         advertise(1502)
         // A temp basal after the command, and no bolus.
@@ -600,15 +602,14 @@ class EquilManagerTest : TestBaseWithProfile() {
         verify(pumpSync).syncBolusWithPumpId(
             eq(sent + 1000), argThat<PumpInsulin> { cU == 0.0 }, anyOrNull(), eq(sent - 1000), eq(PumpType.EQUIL), eq("7000F3")
         )
-        assertEquals(listOf(EventEquilAlarm("Not given", sound = false)), alarms)
+        assertBolusCorrected(R.string.equil_bolus_not_given)
         assertEquals(null, equilManager.uncertainBolus)
     }
 
     @Test
     fun `a stop without an answer counts what the pump log shows`() = runTest {
         prepareHistory()
-        whenever(rh.gs(eq(R.string.equil_bolus_stopped), anyOrNull(), anyOrNull())).thenReturn("Bolus stopped")
-        val alarms = collectAlarms()
+        whenever(rh.gs(any<TextRef>())).thenReturn("Bolus stopped")
         equilManager.uncertainBolus = uncertainBolus()
         advertise(1502)
         equilManager.decodeHistory(historyRecord(1501, sent, 4, 0, 0, rate = 160, largeRate = 14400))
@@ -620,7 +621,7 @@ class EquilManagerTest : TestBaseWithProfile() {
         verify(pumpSync).syncBolusWithPumpId(
             eq(sent + 1000), argThat<PumpInsulin> { abs(cU - 0.55) < 0.0001 }, anyOrNull(), eq(sent - 1000), eq(PumpType.EQUIL), eq("7000F3")
         )
-        assertEquals(listOf(EventEquilAlarm("Bolus stopped", sound = false)), alarms)
+        assertBolusCorrected(R.string.equil_bolus_stopped)
     }
 
     @Test
@@ -709,13 +710,6 @@ class EquilManagerTest : TestBaseWithProfile() {
         verify(pumpSync, never()).syncTemporaryBasalWithPumpId(any(), any(), any(), any(), any(), any(), any(), any())
     }
 
-    @Test
-    fun `getEquilError should return correct error for valid event`() {
-        assertEquals("Error 1", equilManager.getEquilError(4, 2, 2))
-        assertEquals("Error 2", equilManager.getEquilError(4, 3, 0))
-        assertEquals("Error 3", equilManager.getEquilError(4, 3, 2))
-    }
-
     // The pump closes the link about 10 s after a command, so after every bolus the history request
     // finds no open link. It used to wait its full 22 s timeout for an answer that could not come.
     @Test
@@ -788,34 +782,80 @@ class EquilManagerTest : TestBaseWithProfile() {
         assertEquals(2, equilManager.getStartHistoryIndex())
     }
 
+    /**
+     * A real pump right after its pairing (2026-12-11): no advertisement had given the newest record, and the read went
+     * on past it, into 20 old records of the pump from March 2026.
+     */
     @Test
-    fun `getEquilError should return empty string for unknown event`() {
-        assertEquals("", equilManager.getEquilError(99, 99, 99))
+    fun `with the newest record not known the log is not read`() {
+        prepareRunMode(RunMode.RUN)
+        answerHistoryReads()
+        equilManager.setStartHistoryIndex(1590)
+        equilManager.setHistoryIndex(0)
+
+        equilManager.loadEquilHistory()
+
+        verify(equilBLE, never()).readHistory(any())
+        assertEquals(1590, equilManager.getStartHistoryIndex())
     }
 
-    @Test
-    fun `getEquilError should handle shutdown events`() {
-        assertEquals("Shutdown BE", equilManager.getEquilError(4, 6, 1))
-        assertEquals("Shutdown", equilManager.getEquilError(4, 6, 2))
+    /** The last real record read, as the database gives it: logged by the pump 5 minutes ago. */
+    private fun lastRealRecordRead(index: Int) {
+        whenever(equilHistoryPumpDao.newestLoggedSince(eq("7000F3"), eq(now - 24 * 3600_000L)))
+            .thenReturn(EquilHistoryPump().apply { eventIndex = index; eventTimestamp = now - 5 * 60_000 })
     }
 
+    /**
+     * The same pump after that read: the last real record was 1592, it went on to 1628 with old records, and meanwhile the
+     * pump logged up to 1600. The read goes on from 1592, so the new records are not skipped.
+     */
     @Test
-    fun `a pump rewind is not an alarm (#5077)`() {
-        // (4, 8, 0) is "Pump rewind", logged twice at every reservoir change.
-        assertEquals("", equilManager.getEquilError(4, 8, 0))
+    fun `a read that ran past the newest record reads on from the last real one`() {
+        prepareRunMode(RunMode.RUN)
+        answerHistoryReads()
+        equilManager.setStartHistoryIndex(1628)
+        equilManager.setHistoryIndex(1600)
+        lastRealRecordRead(1592)
+
+        equilManager.loadEquilHistory()
+
+        // 1593 to 1600.
+        verify(equilBLE, times(8)).readHistory(any())
+        assertEquals(1600, equilManager.getStartHistoryIndex())
     }
 
+    /** A normal read that goes round the end of the log is not taken for one that ran past the newest record. */
     @Test
-    fun `getEquilError should handle port 5 events`() {
-        assertEquals("Error 6", equilManager.getEquilError(5, 1, 2))
+    fun `a read round the end of the log is not taken for one that ran past`() {
+        prepareRunMode(RunMode.RUN)
+        answerHistoryReads()
+        equilManager.setStartHistoryIndex(1999)
+        equilManager.setHistoryIndex(2)
+        lastRealRecordRead(1999)
+
+        equilManager.loadEquilHistory()
+
+        // 2000, then 1 and 2.
+        verify(equilBLE, times(3)).readHistory(any())
+        assertEquals(2, equilManager.getStartHistoryIndex())
     }
 
+    /**
+     * The same pump paired again: the pairing starts at the newest record (1550), and the last record read before it
+     * (1500) is behind that. The records between them are from before the pairing and stay unread.
+     */
     @Test
-    fun `getEquilError should distinguish port type level combinations`() {
-        assertEquals("Error 1", equilManager.getEquilError(4, 2, 2))
-        assertEquals("", equilManager.getEquilError(4, 2, 1))
-        assertEquals("", equilManager.getEquilError(4, 1, 2))
-        assertEquals("", equilManager.getEquilError(3, 2, 2))
+    fun `a pump paired again reads on from the pairing`() {
+        prepareRunMode(RunMode.RUN)
+        answerHistoryReads()
+        equilManager.setStartHistoryIndex(1550)
+        equilManager.setHistoryIndex(1555)
+        lastRealRecordRead(1500)
+
+        equilManager.loadEquilHistory()
+
+        verify(equilBLE, times(5)).readHistory(any())
+        assertEquals(1555, equilManager.getStartHistoryIndex())
     }
 
     @Test
@@ -823,4 +863,85 @@ class EquilManagerTest : TestBaseWithProfile() {
         assertEquals(null, equilManager.equilState)
     }
 
+    // --- the pump clock from the advertisement ---
+
+    /** An advertisement whose pump clock is [offsetMs] off the phone clock. */
+    private fun advertiseClock(offsetMs: Long) {
+        val clock = Instant.fromEpochMilliseconds(System.currentTimeMillis() + offsetMs).toLocalDateTime(TimeZone.currentSystemDefault())
+        val status = ByteArray(20)
+        status[0] = (clock.year - 2000).toByte()
+        status[1] = clock.month.number.toByte()
+        status[2] = clock.day.toByte()
+        status[3] = clock.hour.toByte()
+        status[4] = clock.minute.toByte()
+        status[5] = clock.second.toByte()
+        equilManager.decodeStatus(status)
+    }
+
+    @Test
+    fun `a pump clock 5 minutes behind is set once`() {
+        advertiseClock(-5 * minute)
+        val off = equilManager.pumpClockToSet(System.currentTimeMillis())
+
+        assertTrue(off != null && abs(off + 5 * minute) < 2_000, "off by $off")
+        // Asked once: a pump that does not take the time is not asked again at the next connection.
+        advertiseClock(-5 * minute)
+        assertEquals(null, equilManager.pumpClockToSet(System.currentTimeMillis()))
+    }
+
+    @Test
+    fun `a pump clock 5 minutes ahead is set`() {
+        advertiseClock(5 * minute)
+
+        val off = equilManager.pumpClockToSet(System.currentTimeMillis())
+
+        assertTrue(off != null && abs(off - 5 * minute) < 2_000, "off by $off")
+    }
+
+    @Test
+    fun `a pump clock off by less than the limit is not set`() {
+        // The advertised clock of a real pump was up to 14 s behind the phone right after a set.
+        advertiseClock(-30_000)
+
+        assertEquals(null, equilManager.pumpClockToSet(System.currentTimeMillis()))
+    }
+
+    @Test
+    fun `an old advertisement does not set the clock`() {
+        advertiseClock(-5 * minute)
+
+        assertEquals(null, equilManager.pumpClockToSet(System.currentTimeMillis() + 11 * minute))
+    }
+
+    @Test
+    fun `a time set shortly before means no new set`() {
+        advertiseClock(-5 * minute)
+        equilManager.clockWasSet(System.currentTimeMillis())
+
+        assertEquals(null, equilManager.pumpClockToSet(System.currentTimeMillis()))
+    }
+
+    @Test
+    fun `an advertisement read well after a set can set the clock again`() {
+        // The pairing set the clock: that must not stop the check for long.
+        equilManager.clockWasSet(System.currentTimeMillis() - 2 * minute)
+        advertiseClock(-5 * minute)
+
+        assertTrue(equilManager.pumpClockToSet(System.currentTimeMillis()) != null)
+    }
+
+    @Test
+    fun `the clock is not set while the log must decide a bolus`() {
+        equilManager.uncertainBolus = uncertainBolus()
+        advertiseClock(-5 * minute)
+
+        assertEquals(null, equilManager.pumpClockToSet(System.currentTimeMillis()))
+    }
+
+    @Test
+    fun `an advertisement without a date does not set the clock`() {
+        equilManager.decodeStatus(ByteArray(20))
+
+        assertEquals(null, equilManager.pumpClockToSet(System.currentTimeMillis()))
+    }
 }

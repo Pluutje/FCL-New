@@ -37,7 +37,9 @@ class ManifestComponentsTest {
             val nodes = document.getElementsByTagName(tag)
             for (i in 0 until nodes.length) {
                 val element = nodes.item(i) as? Element ?: continue
-                val name = element.getAttribute("android:name").takeIf { it.isNotBlank() } ?: continue
+                // An activity-alias name is a new, virtual name and not a class: what has to exist is its target activity.
+                val nameAttribute = if (tag == "activity-alias") "android:targetActivity" else "android:name"
+                val name = element.getAttribute(nameAttribute).takeIf { it.isNotBlank() } ?: continue
                 // A leading dot is relative to the manifest package; the merger resolves it. Nothing in
                 // this manifest uses that form, and resolving it here would just duplicate the merger.
                 if (name.startsWith(".")) continue

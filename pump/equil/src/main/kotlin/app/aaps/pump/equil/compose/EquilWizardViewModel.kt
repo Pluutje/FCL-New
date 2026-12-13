@@ -1,8 +1,6 @@
 package app.aaps.pump.equil.compose
 
 import android.content.Context
-import android.os.Handler
-import android.os.HandlerThread
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.aaps.core.data.model.ICfg
@@ -20,6 +18,11 @@ import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.interfaces.profile.ProfileRepository
 import app.aaps.core.interfaces.pump.PumpSync
+import app.aaps.core.interfaces.pump.ble.BleCentral
+import app.aaps.core.interfaces.pump.ble.BleException
+import app.aaps.core.interfaces.pump.ble.EmulatedBleCentral
+import app.aaps.core.interfaces.pump.ble.ScanFilter
+import app.aaps.core.interfaces.pump.ble.ScannedDevice
 import app.aaps.core.interfaces.queue.CommandQueue
 import app.aaps.core.interfaces.resources.ResourceHelper
 import app.aaps.core.interfaces.rx.bus.RxBus
@@ -27,6 +30,7 @@ import app.aaps.core.interfaces.utils.HardLimits
 import app.aaps.core.keys.BooleanKey
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.ui.compose.pump.ProfileGateStepHost
+import app.aaps.core.ui.compose.pump.WizardScan
 import app.aaps.core.ui.compose.pump.activateProfileFromGate
 import app.aaps.core.ui.compose.pump.switchToWizardInsulin
 import app.aaps.core.ui.compose.siteRotation.BodyType
@@ -34,11 +38,13 @@ import app.aaps.core.ui.compose.siteRotation.SiteLocationStepHost
 import app.aaps.pump.equil.EquilConst
 import app.aaps.pump.equil.EquilPumpPlugin
 import app.aaps.pump.equil.R
-import app.aaps.pump.equil.ble.EquilBleTransport
+import app.aaps.pump.equil.ble.EquilAdvertisement
+import app.aaps.pump.equil.ble.GattAttributes
 import app.aaps.pump.equil.data.RunMode
 import app.aaps.pump.equil.database.EquilHistoryRecord
 import app.aaps.pump.equil.database.EquilHistoryRecordDao
 import app.aaps.pump.equil.database.ResolvedResult
+import app.aaps.pump.equil.di.EquilCentral
 import app.aaps.pump.equil.driver.definition.ActivationProgress
 import app.aaps.pump.equil.driver.definition.BasalSchedule
 import app.aaps.pump.equil.driver.definition.BluetoothConnectionState
@@ -66,6 +72,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.binding
 import dev.zacsweers.metrox.viewmodel.ViewModelKey
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -97,11 +104,25 @@ class EquilWizardViewModel(
     private val profileRepository: ProfileRepository,
     private val rxBus: RxBus,
     private val insulinManager: InsulinManager,
-    private val bleTransport: EquilBleTransport,
-    private val hardLimits: HardLimits
+    private val hardLimits: HardLimits,
+    /** The driver's central: the phone's, or the emulated one of the in-tree emulator. */
+    @param:EquilCentral val central: BleCentral
 ) : ViewModel(), SiteLocationStepHost, ProfileGateStepHost {
 
+    /** The pump is the in-tree emulator: there is no radio of the phone to check before a scan. */
+    val isEmulating: Boolean get() = central is EmulatedBleCentral
+
     // region State
+
+    private val deviceScan = WizardScan(
+        scope = viewModelScope,
+        adapterState = central.adapterState,
+        onStart = ::beginDeviceScan,
+        onStop = ::endDeviceScan
+    )
+
+    /** The scan step's scan: whether it runs, and why it found nothing when it has ended */
+    val deviceScanState: StateFlow<WizardScan.State> = deviceScan.state
 
     private val _wizardStep = MutableStateFlow<EquilWizardStep?>(null)
     val wizardStep: StateFlow<EquilWizardStep?> = _wizardStep.asStateFlow()
@@ -193,15 +214,16 @@ class EquilWizardViewModel(
     // endregion
 
     // region BLE scan internals
-    private var isScanActive = false
-    private var scanJob: kotlinx.coroutines.Job? = null
-    private val scanHandler = Handler(HandlerThread("EquilScanHandler").also { it.start() }.looper)
+    private var scanJob: Job? = null
     private var serialNumber = ""
     private var password = ""
 
+    /** The newest state block each pump of the scan advertised, by address. Only on the main thread. */
+    private val advertisedStatus = mutableMapOf<String, ByteArray>()
+
     // Device scan step state
-    private val _scannedDevices = MutableStateFlow<List<app.aaps.core.interfaces.pump.ble.ScannedDevice>>(emptyList())
-    val scannedDevices: StateFlow<List<app.aaps.core.interfaces.pump.ble.ScannedDevice>> = _scannedDevices.asStateFlow()
+    private val _scannedDevices = MutableStateFlow<List<ScannedDevice>>(emptyList())
+    val scannedDevices: StateFlow<List<ScannedDevice>> = _scannedDevices.asStateFlow()
     private val _selectedDeviceName = MutableStateFlow("")
     val selectedDeviceName: StateFlow<String> = _selectedDeviceName.asStateFlow()
     private var selectedDeviceAddress = ""
@@ -358,7 +380,7 @@ class EquilWizardViewModel(
     }
 
     fun handleCancel() {
-        stopBLEScan()
+        deviceScan.stop()
         autoFillActive = false
         _autoFilling.value = false
         viewModelScope.launch { _events.emit(EquilWizardEvent.Finish) }
@@ -393,106 +415,61 @@ class EquilWizardViewModel(
 
     // endregion
 
-    // region Serial Number / BLE Scan step
+    // region BLE Scan step
 
-    fun prepareBLEScan(): Boolean {
-        bleTransport.adapter.enable()
-        return true
-    }
+    fun startDeviceScan() = deviceScan.start()
 
-    fun startBLEScan(serial: String, pwd: String) {
-        serialNumber = serial
-        password = pwd
-        preferences.put(EquilStringKey.PairPassword, password)
-        equilManager.setAddress("")
-        equilManager.setSerialNumber("")
+    fun stopDeviceScan() = deviceScan.stop()
 
-        isScanActive = true
-        _scanning.value = true
-        _scanError.value = null
-
-        scanHandler.postDelayed(scanTimeoutRunnable, SCAN_PERIOD_MILLIS)
-
-        bleTransport.scanAddress = null // scan for all Equil devices
-        scanJob = viewModelScope.launch {
-            bleTransport.scanner.scannedDevices.collect { device ->
-                aapsLogger.debug(LTag.PUMPBTCOMM, "BLE scan result: ${device.name} / ${device.address}")
-                if (device.name.contains(serialNumber)) {
-                    device.scanRecordBytes?.let {
-                        if (it.size > 24) {
-                            val historyIndex = Utils.bytesToInt(it[24], it[23])
-                            equilManager.setStartHistoryIndex(historyIndex)
-                            aapsLogger.debug(LTag.PUMPCOMM, "historyIndex $historyIndex")
-                        }
-                    }
-                    scanHandler.removeCallbacks(scanTimeoutRunnable)
-                    stopBLEScan()
-                    // Launch a new coroutine: stopBLEScan() cancels this scanJob, so the
-                    // pair chain must run outside it to survive cancellation.
-                    viewModelScope.launch { getVersion(device.name, device.address) }
-                }
-            }
-        }
-
-        bleTransport.scanner.startScan()
-        aapsLogger.debug(LTag.PUMPCOMM, "startBLEScan: Scanning Start for $serial")
-    }
-
-    fun stopBLEScan() {
-        if (isScanActive) {
-            isScanActive = false
-            _scanning.value = false
-            scanHandler.removeCallbacks(scanTimeoutRunnable)
-            scanJob?.cancel()
-            scanJob = null
-            bleTransport.scanner.stopScan()
-            aapsLogger.debug(LTag.PUMPBTCOMM, "stopBLEScan: Scanning Stop")
-        }
-    }
-
-    private val scanTimeoutRunnable = Runnable {
-        if (isScanActive) {
-            stopBLEScan()
-            _scanError.value = rh.gs(R.string.equil_pair_error)
-            _scanning.value = false
-        }
-    }
-
-    // --- New scan-first flow ---
-
-    fun startDeviceScan() {
+    private fun beginDeviceScan() {
         _scannedDevices.value = emptyList()
-        bleTransport.scanAddress = null
-        scanJob = viewModelScope.launch {
-            bleTransport.scanner.scannedDevices.collect { device ->
-                aapsLogger.debug(LTag.PUMPBTCOMM, "Device scan result: ${device.name} / ${device.address}")
-                val current = _scannedDevices.value
-                if (current.none { it.address == device.address }) {
-                    _scannedDevices.value = current + device
-                }
-            }
-        }
-        bleTransport.scanner.startScan()
+        advertisedStatus.clear()
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch { scanForPumps() }
     }
 
-    fun stopDeviceScan() {
+    private fun endDeviceScan() {
         scanJob?.cancel()
         scanJob = null
-        bleTransport.scanner.stopScan()
     }
 
-    fun onDeviceSelected(device: app.aaps.core.interfaces.pump.ble.ScannedDevice) {
+    /**
+     * Lists each pump the central finds, until the scan stops, and keeps the newest state each one advertised. Only an
+     * Equil advertises its service. A device with no name is not listed, as before. A scan that cannot run ends here,
+     * see [WizardScan].
+     */
+    private suspend fun scanForPumps() {
+        try {
+            central.scan(ScanFilter(services = listOf(GattAttributes.SERVICE))).collect { advertisement ->
+                val name = advertisement.name
+                if (name.isNullOrEmpty()) return@collect
+                val address = advertisement.device.value
+                EquilAdvertisement.statusOf(advertisement)?.let { advertisedStatus[address] = it }
+                if (_scannedDevices.value.none { it.address == address }) {
+                    aapsLogger.debug(LTag.PUMPBTCOMM, "Device scan result: $name / $address")
+                    _scannedDevices.value += ScannedDevice(name = name, address = address, rssi = advertisement.rssi)
+                }
+            }
+        } catch (e: BleException) {
+            aapsLogger.warn(LTag.PUMPBTCOMM, "EquilWizard: the scan cannot run: ${e.failure}")
+        }
+    }
+
+    fun onDeviceSelected(device: ScannedDevice) {
         stopDeviceScan()
         _selectedDeviceName.value = device.name
         selectedDeviceAddress = device.address
         // Extract serial from BLE name (e.g. "Equil - A12345" → "A12345")
         serialNumber = device.name.replace("Equil - ", "").trim()
-        device.scanRecordBytes?.let {
-            if (it.size > 24) {
-                val historyIndex = Utils.bytesToInt(it[24], it[23])
-                equilManager.setStartHistoryIndex(historyIndex)
-                aapsLogger.debug(LTag.PUMPCOMM, "historyIndex $historyIndex")
-            }
+        val status = advertisedStatus[device.address]
+        aapsLogger.debug(LTag.PUMPBTCOMM, "selected ${device.name} / ${device.address}: state ${status?.let { Utils.bytesToHex(it) }}")
+        if (status != null) {
+            val historyIndex = EquilAdvertisement.historyIndex(status)
+            equilManager.setStartHistoryIndex(historyIndex)
+            // Also the newest record: without it the first read after the pairing read past it, into old records of this
+            // pump (a real pump, 2026-12-11)
+            equilManager.setHistoryIndex(historyIndex)
+            aapsLogger.debug(LTag.PUMPCOMM, "historyIndex $historyIndex")
         }
         moveStep(EquilWizardStep.PASSWORD)
     }
@@ -509,7 +486,6 @@ class EquilWizardViewModel(
         viewModelScope.launch { getVersion(_selectedDeviceName.value, selectedDeviceAddress) }
     }
 
-    // --- End new scan-first flow ---
 
     private suspend fun getVersion(deviceName: String, deviceAddress: String) {
         val cmdDevicesOldGet = CmdDevicesOldGet(deviceAddress, aapsLogger, preferences, equilManager)
@@ -521,7 +497,7 @@ class EquilWizardViewModel(
                 pair(deviceName, deviceAddress)
             } else {
                 _scanning.value = false
-                _scanError.value = rh.gs(R.string.equil_support_error)
+                _scanError.value = rh.gs(R.string.equil_not_supported)
             }
         } else {
             _scanning.value = false
@@ -579,6 +555,11 @@ class EquilWizardViewModel(
     // region Fill step
 
     fun startFill() {
+        // Without the threshold of this pump the fill cannot tell when the reservoir is full
+        if (equilManager.getResistanceThreshold() == null) {
+            _errorMessage.value = rh.gs(R.string.equil_not_supported)
+            return
+        }
         autoFillActive = true
         _autoFilling.value = true
         _fillComplete.value = false
@@ -925,6 +906,12 @@ class EquilWizardViewModel(
     // region Change Insulin step
 
     fun startChangeInsulin() {
+        // Checked before the pump is stopped: a pump AAPS does not support keeps running, and the fill that would
+        // follow could not tell when the reservoir is full.
+        if (equilManager.getResistanceThreshold() == null) {
+            _errorMessage.value = rh.gs(R.string.equil_not_supported)
+            return
+        }
         _isLoading.value = true
         _errorMessage.value = null
         viewModelScope.launch {
@@ -1001,14 +988,6 @@ class EquilWizardViewModel(
 
     override fun onCleared() {
         super.onCleared()
-        stopBLEScan()
-        scanHandler.removeCallbacksAndMessages(null)
-        scanHandler.looper.quitSafely()
         equilPumpPlugin.tempActivationProgress = ActivationProgress.NONE
-    }
-
-    companion object {
-
-        private const val SCAN_PERIOD_MILLIS: Long = 15000
     }
 }

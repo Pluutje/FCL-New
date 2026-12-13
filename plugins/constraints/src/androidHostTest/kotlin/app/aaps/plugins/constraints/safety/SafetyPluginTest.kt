@@ -83,7 +83,7 @@ class SafetyPluginTest : TestBaseWithProfile() {
                 aapsLogger, rxBus, constraintChecker, text, profileFunction, profileUtil, config, activePlugin, iobCobCalculator,
                 hardLimits, preferences, dateUtil, processedTbrEbData, persistenceLayer, glucoseStatusProvider, tddCalculator, bgQualityCheck,
                 notificationManager, determineBasalSMB, profiler, GlucoseStatusCalculatorSMB(aapsLogger, iobCobCalculator, dateUtil, decimalFormatter, deltaCalculator), { apsResultProvider() }, ch,
-                fabricPrivacy
+                fabricPrivacy, smbSwitch
             )
         openAPSAMAPlugin =
             OpenAPSAMAPlugin(
@@ -102,12 +102,13 @@ class SafetyPluginTest : TestBaseWithProfile() {
     }
 
     @Test
-    fun disabledEngineeringModeShouldLimitClosedLoop() = runTest {
+    fun devVersionDoesNotLimitClosedLoop() = runTest {
+        // FCLvNext runs as a dev build, so the dev version check of upstream is switched off.
         whenever(loop.runningMode()).thenReturn(RM.Mode.CLOSED_LOOP)
         whenever(config.isEngineeringModeOrRelease()).thenReturn(false)
         val c = safetyPlugin.isClosedLoopAllowed(ConstraintObject(true, aapsLogger))
-        assertThat(c.getReasons()).contains("Running dev version. Closed loop is disabled.")
-        assertThat(c.value()).isFalse()
+        assertThat(c.getReasons()).doesNotContain("Running dev version. Closed loop is disabled.")
+        assertThat(c.value()).isTrue()
     }
 
     @Test
