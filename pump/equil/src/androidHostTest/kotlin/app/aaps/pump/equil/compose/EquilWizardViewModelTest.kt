@@ -12,8 +12,11 @@ import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.interfaces.profile.ProfileRepository
 import app.aaps.core.interfaces.profile.ProfileStore
 import app.aaps.core.interfaces.pump.PumpEnactResult
+import app.aaps.core.interfaces.pump.PumpInsulin
+import app.aaps.core.interfaces.pump.PumpRate
 import app.aaps.core.interfaces.pump.PumpSync
 import app.aaps.core.interfaces.pump.ble.EmulatedBleCentral
+import app.aaps.core.interfaces.pump.ble.ScannedDevice
 import app.aaps.core.interfaces.queue.CommandQueue
 import app.aaps.core.interfaces.resources.ResourceHelper
 import app.aaps.core.interfaces.rx.bus.RxBus
@@ -22,6 +25,7 @@ import app.aaps.core.interfaces.rx.events.EventShowDialog
 import app.aaps.core.interfaces.utils.HardLimits
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.keys.interfaces.TextRef
+import app.aaps.core.objects.constraints.ConstraintObject
 import app.aaps.pump.equil.EquilPumpPlugin
 import app.aaps.pump.equil.EquilStrings
 import app.aaps.pump.equil.database.EquilHistoryRecordDao
@@ -31,6 +35,11 @@ import app.aaps.pump.equil.emulator.EquilPumpSide
 import app.aaps.pump.equil.emulator.EquilPumpState
 import app.aaps.pump.equil.emulator.HistoryEvent
 import app.aaps.pump.equil.manager.EquilManager
+import app.aaps.pump.equil.manager.command.CmdInsulinChange
+import app.aaps.pump.equil.manager.command.CmdDevicesOldGet
+import app.aaps.pump.equil.manager.command.CmdStepSet
+import app.aaps.pump.equil.manager.command.CmdPair
+import app.aaps.pump.equil.manager.command.CmdSettingSet
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -46,6 +55,7 @@ import org.mockito.Mock
 import org.mockito.MockitoAnnotations
 import org.mockito.kotlin.any
 import org.mockito.kotlin.argumentCaptor
+import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
@@ -215,6 +225,24 @@ internal class EquilWizardViewModelTest {
     }
 
     /**
+     * A detach that does not reach the pump (out of range, 2026-12-13) goes on to the unpair step and says so there.
+     * The move to that step cleared the error, so the user never saw that the pump was not reached.
+     */
+    @Test
+    fun `a detach that fails goes on to the unpair step with the error`() {
+        val failed = mock<PumpEnactResult> { on { success } doReturn false }
+        runBlocking { whenever(commandQueue.customCommand(any())).thenReturn(failed) }
+        doReturn("Connection error").whenever(rh).gs(EquilStrings.equil_error)
+
+        sut.startUnpairDetach()
+        mainDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(sut.wizardStep.value).isEqualTo(EquilWizardStep.UNPAIR_CONFIRM)
+        assertThat(sut.errorMessage.value).isEqualTo("Connection error")
+        assertThat(sut.isLoading.value).isFalse()
+    }
+
+    /**
      * A pump AAPS does not support is told so before the reservoir change stops it. The fill that would follow could
      * not tell when the reservoir is full, and the pump would stay stopped.
      */
@@ -243,6 +271,188 @@ internal class EquilWizardViewModelTest {
         assertThat(sut.errorMessage.value).isEqualTo("not supported")
         assertThat(sut.autoFilling.value).isFalse()
         verifyNoInteractions(commandQueue)
+    }
+
+    /**
+     * The pairing stores the address of the pump before it sends the settings, not after.
+     *
+     * CmdSettingSet does not carry an address of its own: the driver reads it from the state to open the link. On
+     * Android the link of the pair step before it was still open, so the empty address was never used. On iOS the
+     * command queue closes the link at once, this command had to connect again, found no address, connected to
+     * nothing and failed after the full connect timeout (a real pump on a real iPhone, 2026-12-13).
+     */
+    @Test
+    fun `the pairing stores the address before it sends the settings`() {
+        val events = mutableListOf<String>()
+        doAnswer { events += "address=${it.getArgument<String>(0)}"; Unit }.whenever(equilManager).setAddress(any())
+        doAnswer { events += "serial=${it.getArgument<String>(0)}"; Unit }.whenever(equilManager).setSerialNumber(any())
+        whenever(hardLimits.maxBasal()).thenReturn(10.0)
+        whenever(constraintsChecker.getMaxBolusAllowed()).thenReturn(ConstraintObject(3.0, aapsLogger))
+        whenever(ch.toPump(any<Double>())).thenAnswer { PumpInsulin(it.getArgument<Double>(0)) }
+        whenever(ch.toPumpRate(any())).thenAnswer { PumpRate(it.getArgument<Double>(0)) }
+        runBlocking {
+            whenever(pumpSync.expectedPumpState()).thenReturn(PumpSync.PumpState(null, null, null, null, "A12345"))
+            whenever(commandQueue.customCommand(any())).thenAnswer { invocation ->
+                when (val cmd = invocation.arguments[0]) {
+                    // The pump answers with firmware 5.4, which AAPS supports for a serial that starts with "A".
+                    is CmdDevicesOldGet -> {
+                        events += "version"
+                        cmd.decodeConfirmData(ByteArray(20).also { it[18] = 5; it[19] = 4 })
+                    }
+
+                    is CmdPair          -> events += "pair"
+                    is CmdSettingSet    -> events += "settings"
+                }
+                mock<PumpEnactResult> {
+                    on { success } doReturn true
+                    on { enacted } doReturn true
+                }
+            }
+        }
+
+        sut.onDeviceSelected(ScannedDevice(name = "Equil - A12345", address = "AA:BB:CC:DD:EE:FF", rssi = -50))
+        sut.startPairing("1234")
+        mainDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(events).containsExactly(
+            "address=", "serial=", "version", "pair", "address=AA:BB:CC:DD:EE:FF", "serial=Equil - A12345", "settings"
+        ).inOrder()
+        assertThat(sut.wizardStep.value).isEqualTo(EquilWizardStep.FILL)
+        assertThat(sut.scanError.value).isNull()
+    }
+
+    /** The fill commands the queue got, in order: "rewind", "step" or "read". */
+    private val fillCommands = mutableListOf<String>()
+
+    /** The test time of the first pin move after the last rewind, and of that rewind. */
+    private var rewindAt = -1L
+    private var firstStepAfterRewindAt = -1L
+
+    /**
+     * Answers the fill commands. [stepFails] is asked for each pin move with its number (from 1, counted over the
+     * whole test). [rewindWorks] is asked for each rewind. The pin never reaches the piston, so a fill that does not
+     * fail runs until the step limit.
+     */
+    private fun answerFill(stepFails: (Int) -> Boolean = { false }, rewindWorks: () -> Boolean = { true }, onStep: (Int) -> Unit = {}) {
+        whenever(equilManager.getResistanceThreshold()).thenReturn(500)
+        doReturn("interrupted").whenever(rh).gs(EquilStrings.equil_fill_interrupted)
+        doReturn("empty").whenever(rh).gs(EquilStrings.equil_replace_reservoir)
+        var steps = 0
+        runBlocking {
+            whenever(commandQueue.customCommand(any())).thenAnswer { invocation ->
+                val ok = when (invocation.arguments[0]) {
+                    is CmdInsulinChange -> {
+                        fillCommands += "rewind"
+                        rewindAt = mainDispatcher.scheduler.currentTime
+                        firstStepAfterRewindAt = -1L
+                        rewindWorks()
+                    }
+
+                    is CmdStepSet       -> {
+                        if (firstStepAfterRewindAt < 0) firstStepAfterRewindAt = mainDispatcher.scheduler.currentTime
+                        fillCommands += "step"
+                        steps++
+                        onStep(steps)
+                        !stepFails(steps)
+                    }
+
+                    else                -> {
+                        fillCommands += "read"
+                        true
+                    }
+                }
+                mock<PumpEnactResult> {
+                    on { success } doReturn ok
+                    on { enacted } doReturn false
+                }
+            }
+        }
+    }
+
+    private fun fill() {
+        sut.startFill()
+        mainDispatcher.scheduler.advanceUntilIdle()
+    }
+
+    /** The number of pin moves the last fill made, after its rewind if it had one. */
+    private fun stepsOfLastFill(): Int = fillCommands.takeLastWhile { it != "rewind" }.count { it == "step" }
+
+    /**
+     * A weak battery reset a real pump during the fill (2026-12-13): the pump moved the pin back to the start, but the
+     * count went on from step 18240, and after 14080 more steps the wizard said that the reservoir was empty. After a
+     * failed step the next fill now moves the pin back first and counts from 0.
+     */
+    @Test
+    fun `a fill step that fails makes the next fill move the pin back and count from the start`() {
+        answerFill(stepFails = { it == 4 })
+
+        fill()
+        assertThat(sut.errorMessage.value).isEqualTo("interrupted")
+        assertThat(sut.autoFilling.value).isFalse()
+
+        fillCommands.clear()
+        fill()
+        assertThat(fillCommands.first()).isEqualTo("rewind")
+        // The pump drops the moves it gets while the pin goes back. 3 moves were made, so the pin is at most at step 1280:
+        // 2.56 s at 500 steps per second, and 1 s more.
+        assertThat(firstStepAfterRewindAt - rewindAt).isAtLeast(3560L)
+        // 32000 steps is the limit, checked after each move of 320: the 101st move goes past it.
+        assertThat(stepsOfLastFill()).isEqualTo(101)
+        assertThat(sut.errorMessage.value).isEqualTo("empty")
+    }
+
+    /** A fill the user stops while the pin goes back makes no move, and the next fill moves the pin back again. */
+    @Test
+    fun `a fill stopped while the pin goes back moves it back again the next time`() {
+        answerFill(stepFails = { it == 1 })
+        fill()
+
+        fillCommands.clear()
+        sut.startFill()
+        mainDispatcher.scheduler.advanceTimeBy(500)
+        sut.stopFill()
+        mainDispatcher.scheduler.advanceUntilIdle()
+        assertThat(fillCommands).containsExactly("rewind")
+        assertThat(sut.autoFilling.value).isFalse()
+
+        fillCommands.clear()
+        fill()
+        assertThat(fillCommands.first()).isEqualTo("rewind")
+        assertThat(stepsOfLastFill()).isEqualTo(101)
+    }
+
+    /** A fill the user stopped has its pin where the count says: the next fill goes on without a rewind. */
+    @Test
+    fun `a fill the user stopped goes on from its count`() {
+        answerFill(onStep = { if (it == 3) sut.stopFill() })
+
+        fill()
+        assertThat(sut.errorMessage.value).isNull()
+
+        fillCommands.clear()
+        fill()
+        assertThat(fillCommands).doesNotContain("rewind")
+        assertThat(stepsOfLastFill()).isEqualTo(98)
+    }
+
+    /** A rewind that gets no answer leaves the pin position unknown, so the fill after it tries the rewind again. */
+    @Test
+    fun `a rewind that fails moves no pin and is tried again`() {
+        var rewindAnswers = false
+        answerFill(stepFails = { it == 1 }, rewindWorks = { rewindAnswers })
+
+        fill()
+        fillCommands.clear()
+        fill()
+        assertThat(fillCommands).containsExactly("rewind")
+        assertThat(sut.errorMessage.value).isEqualTo("interrupted")
+        assertThat(sut.autoFilling.value).isFalse()
+
+        rewindAnswers = true
+        fillCommands.clear()
+        fill()
+        assertThat(fillCommands.first()).isEqualTo("rewind")
+        assertThat(stepsOfLastFill()).isEqualTo(101)
     }
 
     @Test

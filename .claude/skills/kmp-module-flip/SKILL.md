@@ -190,9 +190,10 @@ module's plugin. Only a new task name or source-set name needs a change there.
 **The iOS CI does not find modules by itself.** A module's first `commonTest` or `iosTest` file
 needs its `iosSimulatorArm64Test` in the run step of `.github/workflows/ios-ci.yml`, a `check()`
 line, and a path in the upload step. Without them, the job's guard fails the iOS CI. The module's
-folder must also match the `paths` filter at the top of that file, for `push` and for
-`pull_request`: `pump/**` was missing until 2026-12-04, so a push that changed only Dana RS files
-did not start the iOS CI at all.
+folder must also be in the `paths` lists at the top of that file, for `push` and for `pull_request`,
+in the same commit. A commit that changes only a folder that is not in the lists gets no iOS check.
+For a pump, add its own folder (`pump/<name>/**`), not `pump/**`: with `pump/**`, each commit to a
+pump that only Android builds starts a macOS run of 35-45 minutes.
 
 On Windows, `:module:compileTestKotlinIosSimulatorArm64` compiles the shared tests for iOS. It
 catches Native-only errors, such as a comma in a test name, before the Mac or CI runs them. A
@@ -210,6 +211,30 @@ Truth's `isEmpty()`, `hasSize()` and `isEqualTo()` accept maps and arrays; `asse
 `assertEquals` compares in a different direction per platform: on the JVM `expected.equals(actual)`,
 on Native `actual.equals(expected)`. So a hand-written collection fake without `equals` passes on the
 JVM and fails only on iOS (`Expected <{}>, actual <{}>`). Give such a fake `equals` and `hashCode`.
+
+The JVM test run hides more. Compile `compileTestKotlinIosSimulatorArm64` after a move; the Equil tests
+(2026-12-13) needed these changes:
+
+- A plain `assert(x)` needs an opt-in on Native. Write `assertTrue(x)`, which also checks when the JVM
+  runs without `-ea`.
+- `String.toByteArray()` is `encodeToByteArray()` (both UTF-8), `Integer.MAX_VALUE` is `Int.MAX_VALUE`, and
+  `MutableList.addFirst`/`addLast` (Java 21) are `add(0, x)`/`add(x)`.
+- Truth's `containsExactly(...)` without `inOrder()` does not check the order: compare sorted lists, not
+  `listOf(...)` as it is.
+- A test that extends `TestBase` and uses nothing from it can drop the base and move.
+
+The Carelevo and Dana tests (2026-12-13) needed these changes too:
+
+- Truth's `isTrue()` takes a `Boolean?`. `assertTrue(x)` does not: write `assertEquals(true, x)`.
+- Truth's `isEqualTo` compares arrays by content. `assertEquals` compares them by reference and fails, and
+  `assertNotEquals` on two arrays always passes. Use `assertContentEquals`.
+- `assertNotEquals(a, b)` with two different types needs `assertNotEquals<Any?>(a, b)`. `assertIs` of a generic
+  class needs a star: `assertIs<BleResponse.RspResponse<*>>(x)`.
+- `Assertions.assertTrue(...)` written with the class name stays unresolved: drop `Assertions.`.
+- JUnit's `@ParameterizedTest` with `@CsvSource` becomes one `@Test` with a list of pairs and a loop. Give each
+  check the case as its message: `assertEquals(kind, f(code), "code $code")`.
+- A fake that only a moved test uses moves with it. A JVM test can still use it, because `androidHostTest` and
+  `jvmTest` include `commonTest`.
 
 ## The Metro construction trap
 
@@ -318,10 +343,10 @@ overload in the interface, as `PumpEnactResult.comment(TextRef)` and
 `HardLimits.verifyHardLimits(..., valueName: TextRef, ...)` have now. Until such an overload exists,
 the caller cannot move.
 
-### Kotlin/Native rejects a comma in a backticked test name
+### Kotlin/Native rejects a comma or a bracket in a backticked test name
 
 `fun \`the tag is appended, making it longer\`()` compiles on JVM and fails Native with
-`Name contains illegal characters: ","`. It only shows up once a test reaches commonTest, so a
+`Name contains illegal characters: ","`. Brackets fail the same way (`"()"`). It only shows up once a test reaches commonTest, so a
 JVM-only test can carry one for years. Rewrite the name; do not rename the test's meaning.
 
 ### Moving crypto: the provider is stricter than javax was
@@ -732,7 +757,11 @@ instead.
 
 JUnit 5, Mockito and RxJava have no Kotlin/Native artifacts. Anything built on them is Android by
 nature, not by accident, and no amount of work moves it. In `:shared:tests` almost everything stays
-in androidMain; only `AAPSLoggerTest` is in commonMain:
+in androidMain. In commonMain are `AAPSLoggerTest` and `CommonTestBase`, which gives a shared test the real
+`DateUtil` (its clock on a `now` the test can change) and `DecimalFormatter`, with no Mockito. A test that extends
+`TestBaseWithProfile` only for these moves to `commonTest` on `CommonTestBase`: 66 Diaconn packet tests did
+(2026-12-13). A test that needs `Preferences`, `PumpSync` or another big interface still needs Mockito and stays.
+
 
 | stays on Android | why |
 |---|---|

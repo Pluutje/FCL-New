@@ -317,6 +317,7 @@ lower_ISFrange_weight|DoubleKey|true
 maintenance_logs_amount|IntKey|true
 maintenance_logs_email|StringKey|true
 master_password|StringKey|true
+master_reads_sensor|BooleanNonKey|false
 max_bolus_day|DoubleKey|true
 max_bolus_night|DoubleKey|true
 medtronic_first_pump_use|MedtronicLongNonKey|true
