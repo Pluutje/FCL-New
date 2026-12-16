@@ -188,7 +188,7 @@ open class OpenAPSFCLPlugin @Inject constructor(
         .pluginName(ApsStrings.openaps_fcl)
         .preferencesVisibleInSimpleMode(false)
         .showInList(showInList = { config.APS })
-        .description(ApsStrings.description_smb)
+        .description(ApsStrings.description_fcl)
         .setDefault(),
     ownPreferences = emptyList(),
     aapsLogger, rh, preferences, notificationManager

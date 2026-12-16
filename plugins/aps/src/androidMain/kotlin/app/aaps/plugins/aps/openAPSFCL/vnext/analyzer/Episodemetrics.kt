@@ -36,7 +36,7 @@ data class EpisodeMetrics(
     val maxIobRatio: Double,
 
     // FIX 3: iobRatioAtPeak toegevoegd als expliciet veld zodat EpisodeMetricsBuilder
-    // en FclPatternAdvisor het kunnen gebruiken voor kwaliteitsweging
+    // het kan gebruiken voor kwaliteitsweging
     val iobRatioAtPeak: Double,
 
     val totalInsulinDelivered: Double,   // FCLvNext eigen doses

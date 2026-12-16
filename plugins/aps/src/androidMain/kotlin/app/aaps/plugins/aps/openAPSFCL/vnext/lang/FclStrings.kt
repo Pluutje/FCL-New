@@ -162,13 +162,7 @@ interface FclStrings {
     val nachtNLabel: String
     val tddLabel: String
     fun experimentsOn(count: Int): String
-    val analyse: String
     val confidence: String
-    val gebruikt: String
-    val uitgesloten: String
-    val avgPeak: String
-    val avgInsuline: String
-    val avgDuur: String
     val hyper: String
     val hypo: String
     val actuelParams: String

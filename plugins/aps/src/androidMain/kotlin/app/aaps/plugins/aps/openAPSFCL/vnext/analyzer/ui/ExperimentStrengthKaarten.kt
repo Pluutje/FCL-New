@@ -46,6 +46,7 @@ internal fun StrengthSectie(
     introRes: Int,
     noteRes: Int,
     showTitle: Boolean = true,
+    chooseRes: Int = R.string.fcl_strength_choose,
     belowSlider: @Composable () -> Unit = {},
     results: (@Composable () -> Unit)? = null
 ) {
@@ -61,7 +62,7 @@ internal fun StrengthSectie(
     Text(stringResource(introRes), style = MaterialTheme.typography.bodySmall)
     Text(stringResource(noteRes), style = MaterialTheme.typography.labelSmall, color = headColor)
 
-    Text(stringResource(R.string.fcl_strength_choose, shown.roundToInt()),
+    Text(stringResource(chooseRes, shown.roundToInt()),
          style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold,
          modifier = Modifier.padding(top = 6.dp))
     Slider(
@@ -69,7 +70,7 @@ internal fun StrengthSectie(
         onValueChange = { shown = it },
         onValueChangeFinished = {
             val step = experiment.stepPercent
-            val target = ((shown / step).roundToInt() * step).coerceIn(0, experiment.maxPercent)
+            val target = ((shown / step).roundToInt() * step).coerceIn(experiment.minPercent, experiment.maxPercent)
             shown = target.toFloat()
             if (target == saved) return@Slider
             if (ExperimentStrengths.needsPin(experiment, saved, target)) {
@@ -79,8 +80,8 @@ internal fun StrengthSectie(
                 onSaved(target)
             }
         },
-        valueRange = 0f..experiment.maxPercent.toFloat(),
-        steps = experiment.maxPercent / experiment.stepPercent - 1
+        valueRange = experiment.minPercent.toFloat()..experiment.maxPercent.toFloat(),
+        steps = (experiment.maxPercent - experiment.minPercent) / experiment.stepPercent - 1
     )
 
     belowSlider()

@@ -20,6 +20,7 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyExperimentWeights
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyNeedFollow
 import app.aaps.plugins.aps.openAPSFCL.vnext.ExperimentStrengths
 import app.aaps.plugins.aps.openAPSFCL.vnext.ExperimentStrengths.Experiment
+import app.aaps.plugins.aps.openAPSFCL.vnext.FirstCommitExtra
 import app.aaps.plugins.aps.openAPSFCL.vnext.NightPlateau
 import app.aaps.plugins.aps.openAPSFCL.vnext.ReboundBrake
 import kotlin.math.roundToInt
@@ -29,7 +30,7 @@ import kotlin.math.roundToInt
  * one of them:
  *
  *  1. Maaltijd starten: the early insulin of a meal, earlier or smaller ([Experiment.T1_BOOST], [Experiment.BIG_RISE_RELAX],
- *     [Experiment.EARLY_NEED_FOLLOW]).
+ *     [Experiment.EARLY_NEED_FOLLOW], [Experiment.FIRST_COMMIT_EXTRA]).
  *  2. BG hangt boven target: the BG stays too high ([Experiment.NIGHT_PLATEAU]). The part for a slowly falling BG
  *     ([Experiment.DOWNTREND_PASS]) is fixed in the code and has no card.
  *  3. Veiligheid na een lage BG: less insulin after a low ([Experiment.REBOUND_BRAKE]).
@@ -125,6 +126,59 @@ fun VroegeDosisKaart(context: Context) {
                 Text(stringResource(R.string.fcl_needfollow_effect, maxCut.roundToInt()), style = MaterialTheme.typography.bodySmall)
             }
         )
+    }
+}
+
+/**
+ * Category 1: the first commit of a meal gets a fixed extra dose (a share of the max SMB, 0 to 50 percent). Half of the extra
+ * dose is taken back from the next doses. See [FirstCommitExtra].
+ */
+@Composable
+fun EersteCommitKaart(context: Context) {
+    val headColor = MaterialTheme.colorScheme.onSurfaceVariant
+    var strength by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.FIRST_COMMIT_EXTRA)) }
+    var payback by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.FIRST_COMMIT_PAYBACK)) }
+    val events = remember { FirstCommitExtra.loadEvents(context).filter { it.timestampMs >= sinceMs() } }
+    ExperimentKaart(
+        title = stringResource(R.string.fcl_firstextra_title),
+        badge = stringResource(if (strength > 0) R.string.fcl_card_adjusts else R.string.fcl_card_off),
+        extraLine = stringResource(R.string.fcl_strength_state, strength)
+    ) {
+        Text(stringResource(R.string.fcl_firstextra_intro), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_firstextra_note), style = MaterialTheme.typography.labelSmall, color = headColor)
+        StrengthSectie(
+            context, Experiment.FIRST_COMMIT_EXTRA, strength, { strength = it },
+            R.string.fcl_firstextra_title, R.string.fcl_strength_slider_intro, R.string.fcl_strength_slider_note,
+            showTitle = false,
+            belowSlider = {
+                Text(stringResource(R.string.fcl_firstextra_effect, strength), style = MaterialTheme.typography.bodySmall)
+                StrengthSectie(
+                    context, Experiment.FIRST_COMMIT_PAYBACK, payback, { payback = it },
+                    R.string.fcl_firstextra_title, R.string.fcl_firstpay_intro, R.string.fcl_firstpay_note,
+                    showTitle = false,
+                    chooseRes = R.string.fcl_firstpay_choose,
+                    belowSlider = {
+                        Text(
+                            stringResource(R.string.fcl_firstpay_effect, payback, strength * (100 - payback) / 100),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                )
+            }
+        ) {
+            val given = events.filter { it.extraU > FirstCommitExtra.MIN_STORE_U }
+            if (given.isEmpty()) {
+                Text(stringResource(R.string.fcl_strength_results_none), style = MaterialTheme.typography.bodySmall)
+            } else {
+                Text(
+                    stringResource(
+                        R.string.fcl_firstextra_results, STRENGTH_WINDOW_DAYS, given.size, given.sumOf { it.extraU }.toFloat(),
+                        events.sumOf { it.paybackU }.toFloat()
+                    ),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
     }
 }
 

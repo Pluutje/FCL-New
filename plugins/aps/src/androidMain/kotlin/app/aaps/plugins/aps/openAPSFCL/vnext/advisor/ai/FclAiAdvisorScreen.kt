@@ -286,27 +286,8 @@ fun FclAiAdvisorScreen(
             )
         }
 
-        // ── Proeven: placeholder. A separate advisor for the experimental sliders will come here.
-        val proevenPage = app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.ui.InfoTabPage(
-            stringResource(R.string.fcl_ai_experiments_tab)
-        ) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        stringResource(R.string.fcl_ai_experiments_title),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        stringResource(R.string.fcl_ai_experiments_in_development),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
-            }
-        }
-
         app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.ui.InfoTabPager(
-            pages = listOf(dagPage, nachtPage, proevenPage),
+            pages = listOf(dagPage, nachtPage),
             initialTab = initialTab
         )
 

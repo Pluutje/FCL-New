@@ -163,13 +163,7 @@ object FclStrings_NL : FclStrings {
     override val tddLabel           = "TDD"
     override fun experimentsOn(count: Int) =
         if (count == 1) "Er staat 1 experiment aan." else "Er staan $count experimenten aan."
-    override val analyse            = "Patroonanalyse"
     override val confidence         = "Confidence"
-    override val gebruikt           = "Gebruikt"
-    override val uitgesloten        = "Uitgesloten"
-    override val avgPeak            = "Avg peak"
-    override val avgInsuline        = "Avg insuline"
-    override val avgDuur            = "Avg duur"
     override val hyper              = "Hyper"
     override val hypo               = "Hypo"
     override val actuelParams       = "Actuele parameters"

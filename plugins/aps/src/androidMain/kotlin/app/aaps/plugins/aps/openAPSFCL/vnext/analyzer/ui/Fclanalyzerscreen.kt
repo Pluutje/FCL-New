@@ -70,10 +70,10 @@ fun FclAnalyzerScreen(
     //
     // BUGFIX (10/07/2026): startOnLearner sprong voorheen DIRECT naar
     // Screen.ADVISOR — maar dat scherm rendert uitsluitend als
-    // advisorResultState.value niet-null is (advisorResultState.value?.let{}),
+    // advisorReady waar is,
     // en die waarde wordt normaal ALLEEN gezet via de Dashboard-knop
     // "onOpenAdvisor", die eerst refreshData() + runAdvisorFlow() doorloopt.
-    // Bij een directe sprong bleef advisorResultState.value voor altijd null
+    // Bij een directe sprong bleef advisorReady voor altijd false
     // → permanent leeg scherm (geen laad-flikkering, gewoon blijvend blanco).
     // Fix: start op DASHBOARD, en laat een LaunchedEffect hieronder exact
     // dezelfde pijplijn als die knop doorlopen zodra de data geladen is —
@@ -95,7 +95,7 @@ fun FclAnalyzerScreen(
     var classifications by remember { mutableStateOf<List<EpisodeClassifier.EpisodeClassification>?>(null) }
     var nightWindows by remember { mutableStateOf<List<NightWindowEntity>?>(null) }
     var currentAxisState by remember { mutableStateOf<FclAxisState?>(null) }
-    val advisorResultState = remember { mutableStateOf<FclAdvisorRecommendation?>(null) }
+    var advisorReady by remember { mutableStateOf(false) }
     var episodeEntities by remember { mutableStateOf<List<app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.database.EpisodeEntity>>(emptyList()) }
 
     // Klikbare kruisverwijzing tussen Automaat en AI Advisor (24/07/2026)
@@ -375,14 +375,10 @@ fun FclAnalyzerScreen(
                 scope.launch {
                     runAdvisorFlow(
                         context = context,
-                        episodes = episodes!!,
                         episodeMetrics = episodeMetrics!!,
-                        classifications = classifications!!,
-                        currentAxisState = currentAxisState!!,
-                        allRows = allRows ?: emptyList(),
-                        onMetricsUpdated = { episodeMetrics = it },
-                        onResult = {
-                            advisorResultState.value = it
+                        episodes = episodes!!,
+                        onDone = {
+                            advisorReady = true
                             currentScreen = Screen.ADVISOR
                         }
                     )
@@ -434,14 +430,10 @@ fun FclAnalyzerScreen(
                             scope.launch {
                                 runAdvisorFlow(
                                     context = context,
-                                    episodes = episodes!!,
                                     episodeMetrics = episodeMetrics!!,
-                                    classifications = classifications!!,
-                                    currentAxisState = currentAxisState!!,
-                                    allRows = allRows ?: emptyList(),
-                                    onMetricsUpdated = { episodeMetrics = it },
-                                    onResult = {
-                                        advisorResultState.value = it
+                                    episodes = episodes!!,
+                                    onDone = {
+                                        advisorReady = true
                                         currentScreen = Screen.ADVISOR
                                     }
                                 )
@@ -471,7 +463,7 @@ fun FclAnalyzerScreen(
                 // Klikbare kruisverwijzing (24/07/2026): repliceert exact
                 // dezelfde pijplijn als de Dashboard-knop "onOpenAdvisor" hieronder
                 // (en LaunchedEffect(startOnLearner) hierboven) — Screen.ADVISOR
-                // rendert alleen als advisorResultState.value niet-null is, dus een
+                // rendert alleen als advisorReady waar is, dus een
                 // directe currentScreen-sprong zonder deze pijplijn zou een blijvend
                 // leeg scherm geven.
                 onJumpToAutomaatNacht = {
@@ -481,14 +473,10 @@ fun FclAnalyzerScreen(
                             scope.launch {
                                 runAdvisorFlow(
                                     context = context,
-                                    episodes = episodes!!,
                                     episodeMetrics = episodeMetrics!!,
-                                    classifications = classifications!!,
-                                    currentAxisState = currentAxisState!!,
-                                    allRows = allRows ?: emptyList(),
-                                    onMetricsUpdated = { episodeMetrics = it },
-                                    onResult = {
-                                        advisorResultState.value = it
+                                    episodes = episodes!!,
+                                    onDone = {
+                                        advisorReady = true
                                         currentScreen = Screen.ADVISOR
                                     }
                                 )
@@ -536,8 +524,8 @@ fun FclAnalyzerScreen(
             )
 
             Screen.ADVISOR -> {
-                advisorResultState.value?.let { result ->
-                    var activeParams by remember(result) {
+                if (advisorReady) {
+                    var activeParams by remember(advisorReady) {
                         mutableStateOf(ConfigOverrideWriter.readActiveParams())
                     }
 
@@ -558,35 +546,8 @@ fun FclAnalyzerScreen(
                     }
 
                     AdvisorScreen(
-                        recommendation = result,
-                        current = currentAxisState ?: StvState(100, 100, 100),
-                        episodeCount = episodes?.size ?: 0,
-                        episodes = episodes ?: emptyList(),
-                        metrics = episodeMetrics ?: emptyList(),
                         nightWindows = nightWindows ?: emptyList(),
                         onBack = { currentScreen = Screen.DASHBOARD },
-                        onApplyToAaps = { stvMap ->
-                            val d = DFLearner.getD(context)
-                            val f = DFLearner.getF(context)
-                            // BUGFIX (20/06/2026): gaf voorheen alleen d/f/aggLevel door —
-                            // refWmd/refWff/refEb/refPeakBias/refLcd vielen daardoor terug
-                            // op hun DEFAULT i.p.v. de geleerde waarden, telkens als deze
-                            // knop werd ingedrukt. Ontdekt bij het toevoegen van refLcd.
-                            ConfigOverrideWriter.writeWithStvAndParams(
-                                stvMap = stvMap,
-                                paramOverrides = DFMapping.toParamOverrides(d, f,
-                                                                            refWmd = DFLearner.getRefWmd(context),
-                                                                            refWff = DFLearner.getRefWff(context),
-                                                                            refEb = DFLearner.getRefEb(context),
-                                                                            refPeakBias = DFLearner.getRefPeakBias(context),
-                                                                            refLcd = DFLearner.getRefLcd(context),
-                                                                            agg = DFLearner.getAggLevels(context)),
-                                reason = result.summary,
-                                context      = context,
-                                episodeCount = episodes?.size ?: 0
-                            )
-                        },
-                        allRows = allRows ?: emptyList(),
                         nfLevel = DFLearner.getNfLevel(context),
                         startOnNacht = jumpToAdvisorNacht,
                         // Klikbare kruisverwijzing (24/07/2026): AI_ADVISOR is,
@@ -598,7 +559,7 @@ fun FclAnalyzerScreen(
                             currentScreen = Screen.AI_ADVISOR
                         }
                     )
-                } ?: run {
+                } else {
                     currentScreen = Screen.DASHBOARD
                 }
             }
@@ -905,191 +866,63 @@ private fun NavTile(
 
 // ── Advisor flow helper ───────────────────────────────────────────────────
 
+/**
+ * Runs the learners on the finished episodes. Calls [onDone] when it is ready.
+ * (The Pattern analysis tab and its advice are removed. Only the learning is left.)
+ */
 private suspend fun runAdvisorFlow(
     context: android.content.Context,
-    episodes: List<Episode>,
     episodeMetrics: List<EpisodeMetrics>,
-    classifications: List<EpisodeClassifier.EpisodeClassification>,
-    currentAxisState: FclAxisState,
-    allRows: List<LogRow> = emptyList(),
-    onMetricsUpdated: (List<EpisodeMetrics>) -> Unit,
-    onResult: (FclAdvisorRecommendation) -> Unit
+    episodes: List<Episode>,
+    onDone: () -> Unit
 ) {
-    val db = FCLAnalyzerDatabase.getInstance(context)
-
-    val storedEpisodesByStart = withContext(Dispatchers.IO) {
-        db.episodeDao().getAllEpisodes().associateBy { it.startTs }
-    }
-
-    val selections = episodeMetrics.indices.map { index ->
-        val episode = episodes[index]
-        val metric = episodeMetrics[index]
-        val classification = classifications[index]
-        val stored = storedEpisodesByStart[episode.start.toString()]
-
-        val matchesCurrentSettings = CurrentAxisStateResolver.matchesEpisodeSettings(
-            episodeSterkte = episode.sterktePct,
-            episodeTiming = episode.timingPct,
-            episodeVolhoudendheid = episode.volhoudendheidPct,
-            current = currentAxisState
-        )
-
-        val exclusionReason = when {
-            !episode.isComplete -> AdvisorExclusionReason.INCOMPLETE
-            !matchesCurrentSettings -> AdvisorExclusionReason.OTHER_SETTINGS
-            stored?.adviceStatus == AdviceLifecycleStore.STATE_CONSUMED -> AdvisorExclusionReason.CONSUMED
-            metric.advisorWeight <= 0.0 -> AdvisorExclusionReason.LOW_INSULIN
-            else -> null
-        }
-
-        AdvisorEpisodeSelection(
-            startTs = episode.start.toString(),
-            metric = metric.copy(
-                includedInAdvice = exclusionReason == null,
-                adviceStatus = stored?.adviceStatus ?: metric.adviceStatus
-            ),
-            classification = classification,
-            isEligible = exclusionReason == null,
-            exclusionReason = exclusionReason
-        )
-    }
-
-    val selectionInfo = FclAdvisorSelectionInfo(
-        totalEpisodesSeen = selections.size,
-        usedEpisodeCount = selections.count { it.isEligible },
-        excludedOtherSettings = selections.count { it.exclusionReason == AdvisorExclusionReason.OTHER_SETTINGS },
-        excludedLowInsulin = selections.count { it.exclusionReason == AdvisorExclusionReason.LOW_INSULIN },
-        excludedConsumed = selections.count { it.exclusionReason == AdvisorExclusionReason.CONSUMED },
-        excludedIncomplete = selections.count { it.exclusionReason == AdvisorExclusionReason.INCOMPLETE }
-    )
-
-    onMetricsUpdated(selections.map { it.metric })
-
-    val filteredMetrics = selections.filter { it.isEligible }.map { it.metric }
-    val filteredClasses = selections.filter { it.isEligible }.map { it.classification }
-
-    if (filteredMetrics.isEmpty()) {
-        onResult(FclAdvisorRecommendation(
-            dominantPattern = FclPattern.MIXED_UNCLEAR,
-            confidence = 0.0,
-            patternScores = emptyList(),
-            adjustment = StvAdjustment(),
-            vector = FclAdjustmentVector(),
-            transitions = emptyList(),
-            stats = FclAdvisorStats(
-                usedEpisodeCount = 0, avgTirPercent = 0,
-                avgPeakBg = 0.0, avgRiseMagnitude = 0.0,
-                avgDurationMinutes = 0, avgInsulinDelivered = 0.0,
-                hyperPercent = 0, hypoPercent = 0, meetsGoalPercent = 0
-            ),
-            summary = "Geen episodes beschikbaar voor analyse onder de huidige selectie.",
-            selectionInfo = selectionInfo
-        ))
-        return
-    }
-
-    val aggregate = EpisodeAggregateBuilder.build(filteredMetrics, filteredClasses)
-    val recommendation = FclPatternAdvisor.analyzeAggregate(
-        aggregate = aggregate,
-        metrics = filteredMetrics,
-        classes = filteredClasses,
-        current = currentAxisState
-    )
-
-    // D/F leer-stap
-    // BELANGRIJK: gebruik ALLE afgesloten episodes voor het leerproces,
-    // NIET alleen de advisor-eligible episodes (filteredMetrics).
-    // CONSUMED betekent "niet meer bruikbaar voor advisor aanbeveling"
-    // maar de leerdata is nog steeds geldig voor D/F optimalisatie.
-    // Als we alleen filteredMetrics gebruiken stopt het leren zodra de automaat
-    // een aanpassing heeft gedaan (want dan worden alle vorige episodes CONSUMED).
+    // BELANGRIJK: gebruik ALLE afgesloten episodes voor het leerproces.
     // 26/07/2026 — dag/nacht-splitsing: latestMetrics moet EERST bekend
-    // zijn voordat de modus-gate kan bepalen welke as (dag/nacht) geldt —
-    // was voorheen een vaste DFLearner.isAutoEnabled(context) zonder as.
+    // zijn voordat de modus-gate kan bepalen welke as (dag/nacht) geldt.
     val allCompletedMetrics = episodeMetrics.filterIndexed { i, _ ->
         episodes.getOrNull(i)?.isComplete == true
     }
-    val latestMetricsForLearn = allCompletedMetrics.lastOrNull()
+    val latestMetrics = allCompletedMetrics.lastOrNull()
 
-    if (latestMetricsForLearn != null && DFLearner.isAutoEnabled(context, latestMetricsForLearn.isNight)) {
-        val latestMetrics = latestMetricsForLearn
+    if (latestMetrics != null && DFLearner.isAutoEnabled(context, latestMetrics.isNight)) {
+        // manualMaxSmb hier opnieuw opgehaald — zie controlevraag de gebruiker 20/06/2026.
+        val manualMaxSmbForEval = FclActiveConfigBridge.get()?.manualMaxBolus ?: 1.25
+        val step = DFLearner.evaluate(context, latestMetrics, manualMaxSmb = manualMaxSmbForEval)
+        // MaxSmbLearner.evaluate verwijderd — maxSMB volgt S%
 
-        // Gebruik de laatste AFGESLOTEN episode voor type-detectie
-        // Een lopende episode heeft mogelijk een afwijkend slopepatroon
-        val latestCompletedEpisode = episodes.lastOrNull { it.isComplete }
-            ?: episodes.lastOrNull()
+        // Frontload timing leren — alle bruikbare episodes meegeven
+        FrontloadLearner.evaluate(context, episodeMetrics)
+        val dfChanged = step != null && step.hasChange
 
-        if (latestMetrics != null) {
-            // Type-specifieke leer-stap
-            // manualMaxSmb hier opnieuw opgehaald (niet in scope vanuit de
-            // LaunchedEffect hierboven) — zie controlevraag de gebruiker 20/06/2026.
-            val manualMaxSmbForEval = FclActiveConfigBridge.get()?.manualMaxBolus ?: 1.25
-            val step = DFLearner.evaluate(context, latestMetrics, manualMaxSmb = manualMaxSmbForEval)
-            // MaxSmbLearner.evaluate verwijderd — maxSMB volgt S%
-
-            // Frontload timing leren — alle bruikbare episodes meegeven
-            val frontloadResult = FrontloadLearner.evaluate(context, episodeMetrics)
-            val dfChanged = step != null && step.hasChange
-
-            if (dfChanged) {
-                // Gebruik type-specifieke D/F als er een type-aanpassing was,
-                // anders de algemene D/F.
-                val newD = DFLearner.getD(context)
-                val newF = DFLearner.getF(context)
-                val nfLevel = DFLearner.getNfLevel(context)
-                ConfigOverrideWriter.writeWithStvAndParams(
-                    stvMap         = DFMapping.toStvMap(newD, newF, nfLevel,
-                                                        agg = DFLearner.getAggLevels(context)),
-                    paramOverrides = DFMapping.toParamOverrides(
-                        d = newD, f = newF,
-                        refWmd = DFLearner.getRefWmd(context),
-                        refWff = DFLearner.getRefWff(context),
-                        refEb = DFLearner.getRefEb(context),
-                        refPeakBias = DFLearner.getRefPeakBias(context),
-                        refLcd = DFLearner.getRefLcd(context),
-                        agg = DFLearner.getAggLevels(context)
-                    ),
-                    reason         = "D/F: ${step!!.reason}",
-                    context        = context,
-                    episodeCount   = filteredMetrics.size
-                )
-            }
-        }
-    }
-
-    // Lifecycle: markeer episodes in huidig advies
-    val hasActionableAdvice = recommendation.transitions.isNotEmpty()
-    val includedStartTs = selections.filter { it.isEligible }.map { it.startTs }
-    withContext(Dispatchers.IO) {
-        val episodeDao = db.episodeDao()
-        episodeDao.replaceAdviceState(
-            oldState = AdviceLifecycleStore.STATE_IN_LAST_RECOMMENDATION,
-            newState = AdviceLifecycleStore.STATE_NEW
-        )
-        if (hasActionableAdvice && includedStartTs.isNotEmpty()) {
-            episodeDao.updateAdviceStateForStarts(
-                startTsList = includedStartTs,
-                state = AdviceLifecycleStore.STATE_IN_LAST_RECOMMENDATION
+        if (dfChanged) {
+            // Gebruik type-specifieke D/F als er een type-aanpassing was,
+            // anders de algemene D/F.
+            val newD = DFLearner.getD(context)
+            val newF = DFLearner.getF(context)
+            val nfLevel = DFLearner.getNfLevel(context)
+            ConfigOverrideWriter.writeWithStvAndParams(
+                stvMap         = DFMapping.toStvMap(newD, newF, nfLevel,
+                                                    agg = DFLearner.getAggLevels(context)),
+                paramOverrides = DFMapping.toParamOverrides(
+                    d = newD, f = newF,
+                    refWmd = DFLearner.getRefWmd(context),
+                    refWff = DFLearner.getRefWff(context),
+                    refEb = DFLearner.getRefEb(context),
+                    refPeakBias = DFLearner.getRefPeakBias(context),
+                    refLcd = DFLearner.getRefLcd(context),
+                    agg = DFLearner.getAggLevels(context)
+                ),
+                reason         = "D/F: ${step!!.reason}",
+                context        = context,
+                episodeCount   = allCompletedMetrics.size
             )
         }
     }
 
-    onResult(recommendation.copy(selectionInfo = selectionInfo))
+    onDone()
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
-
-private enum class AdvisorExclusionReason {
-    OTHER_SETTINGS, LOW_INSULIN, CONSUMED, INCOMPLETE
-}
-
-private data class AdvisorEpisodeSelection(
-    val startTs: String,
-    val metric: EpisodeMetrics,
-    val classification: EpisodeClassifier.EpisodeClassification,
-    val isEligible: Boolean,
-    val exclusionReason: AdvisorExclusionReason?
-)
 
 private suspend fun enrichMetricsWithAdviceState(
     context: android.content.Context,

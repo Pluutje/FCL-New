@@ -1,6 +1,5 @@
 package app.aaps.plugins.aps.openAPSFCL.vnext.analyzer
 
-import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.advisor.StvAdjustment
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.advisor.StvState
 
 /**
@@ -175,16 +174,6 @@ object ConfigOverrideWriter {
         // null is — die kant van de keten was altijd al goed.
         return postToBridge(stv, reason, episodeCount, paramOverrides = null, nfLevel = clamped)
     }
-
-    /**
-     * Conversie: StvState + StvAdjustment → Int map voor writeWithStvAndParams.
-     */
-    fun buildStvMap(current: StvState, adjustment: StvAdjustment): Map<String, Int> =
-        mapOf(
-            "sterkte"        to (current.sterkte        + adjustment.dSterkte).coerceIn(80, 125),
-            "timing"         to (current.timing         + adjustment.dTiming).coerceIn(80, 120),
-            "volhoudendheid" to (current.volhoudendheid + adjustment.dVolhoudendheid).coerceIn(70, 130)
-        )
 
     // ── Interne bridge-aanroep ────────────────────────────────────────────
 

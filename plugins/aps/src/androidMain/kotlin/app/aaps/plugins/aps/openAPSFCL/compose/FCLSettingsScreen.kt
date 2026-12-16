@@ -36,10 +36,14 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.DFLearner
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.GvpCalculator
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.LongTermHistory
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.TddStats
+import java.text.SimpleDateFormat
 import java.time.LocalDate
+import java.util.Date
+import java.util.Locale
 import app.aaps.plugins.aps.openAPSFCL.vnext.database.FCLCycleLogRepository
 import app.aaps.plugins.aps.openAPSFCL.vnext.healthconnect.FclHealthConnectPermissions
 import app.aaps.plugins.aps.openAPSFCL.vnext.lang.FclStrings
+import app.aaps.plugins.aps.openAPSFCL.update.FclAutoUpload
 import app.aaps.plugins.aps.openAPSFCL.update.FclCsvUploader
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.FclSettingsExport
 import app.aaps.plugins.aps.openAPSFCL.update.FclTrustedBuild
@@ -1195,6 +1199,41 @@ fun FCLSettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                // 13/12/2026 (de gebruiker): automatic upload every 4 days, ON by default.
+                // Sends the same files as the button below (log of the last 7 days and the settings file).
+                var autoUploadOn by remember { mutableStateOf(FclAutoUpload.isEnabled(ctx)) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "Automatisch om de 4 dagen uploaden",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = autoUploadOn,
+                        onCheckedChange = {
+                            autoUploadOn = it
+                            FclAutoUpload.setEnabled(ctx, it)
+                        }
+                    )
+                }
+                val lastOk = FclAutoUpload.lastOkMs(ctx)
+                val lastAutoText = when {
+                    FclAutoUpload.lastFailed(ctx) ->
+                        "Laatste poging mislukt: ${FclAutoUpload.lastText(ctx) ?: ""}. Volgende poging over enkele uren."
+                    lastOk != null ->
+                        "Laatste upload: " + SimpleDateFormat("d MMM HH:mm", Locale("nl", "NL")).format(Date(lastOk))
+                    else -> "Nog niet geüpload."
+                }
+                Text(
+                    lastAutoText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (FclAutoUpload.lastFailed(ctx)) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 if (uploadResultText != null) {
                     Text(
                         uploadResultText ?: "",
@@ -1227,6 +1266,7 @@ fun FCLSettingsScreen(
                                 is FclCsvUploader.Result.Success -> {
                                     uploadIsError = false
                                     uploadResultText = "Geüpload als ${result.fileName}"
+                                    FclAutoUpload.recordManualSuccess(ctx, result.fileName)
                                 }
                                 is FclCsvUploader.Result.NotConfigured -> {
                                     uploadIsError = true

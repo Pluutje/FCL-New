@@ -64,7 +64,21 @@ interface FCLCycleLogDao {
             "ORDER BY timestampMs ASC"
     )
     suspend fun getTimingRows(fromMs: Long, toMs: Long): List<CycleTimingRow>
+
+    // Time, BG and IOB only, to measure the low BG after a meal (LowBurden).
+    @Query(
+        "SELECT timestampMs, bg, iob FROM fcl_cycle_log WHERE timestampMs >= :fromMs AND timestampMs < :toMs " +
+            "ORDER BY timestampMs ASC"
+    )
+    suspend fun getLowRows(fromMs: Long, toMs: Long): List<CycleLowRow>
 }
+
+/** Columns of [FCLCycleLogEntity] used to measure the low BG after a meal. Names match the columns. */
+data class CycleLowRow(
+    val timestampMs: Long,
+    val bg: Double,
+    val iob: Double
+)
 
 /** Columns of [FCLCycleLogEntity] used to measure the insulin timing. Names match the columns. */
 data class CycleTimingRow(

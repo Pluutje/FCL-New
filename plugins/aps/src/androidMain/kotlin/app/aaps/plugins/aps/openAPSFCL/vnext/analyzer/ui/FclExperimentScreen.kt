@@ -29,14 +29,18 @@ fun FclExperimentScreen() {
     ) {
         CategorieKop(R.string.fcl_cat_start_title, R.string.fcl_cat_start_intro)
         MaaltijdStartKaart(context)
+        MaaltijdStartAdviesKaart(context)
         GroteStijgingKaart(context)
         VroegeDosisKaart(context)
+        EersteCommitKaart(context)
+        EersteCommitAdviesKaart(context)
 
         CategorieKop(R.string.fcl_cat_hang_title, R.string.fcl_cat_hang_intro)
         NightPlateauKaart(context)
 
         CategorieKop(R.string.fcl_cat_low_title, R.string.fcl_cat_low_intro)
         NaLageBgKaart(context)
+        NaLageBgAdviesKaart(context)
 
         CategorieKop(R.string.fcl_cat_watch_title, R.string.fcl_cat_watch_intro)
         InsulinTimingKaart(context)

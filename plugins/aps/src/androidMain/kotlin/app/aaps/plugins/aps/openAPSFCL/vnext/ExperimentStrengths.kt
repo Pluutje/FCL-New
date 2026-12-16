@@ -22,7 +22,9 @@ object ExperimentStrengths {
         val stepPercent: Int = STEP_PERCENT,
         val lowerIsRisky: Boolean = false,
         /** Not null = the strength is fixed in the code (no card, no slider). The saved value is ignored. */
-        val fixedPercent: Int? = null
+        val fixedPercent: Int? = null,
+        /** The lowest value of the slider. Most experiments start at 0 (off). */
+        val minPercent: Int = 0
     ) {
         /**
          * Gentle steady extra dose when the BG rises slowly but keeps rising. See [SlowRiseSupport].
@@ -31,7 +33,7 @@ object ExperimentStrengths {
         SLOW_RISE("slow_rise", fixedPercent = 100),
 
         /** Extra part of the early dose when the rise keeps going. See [EarlyExperimentWeights.extraDoseBonus]. */
-        T1_BOOST("t1_boost"),
+        T1_BOOST("t1_boost", stepPercent = 5),
 
         /**
          * Lower predicted peak needed to watch a meal early. See [EarlyExperimentWeights.peakStartThreshold].
@@ -52,7 +54,7 @@ object ExperimentStrengths {
         COVER_DECAY("cover_decay", fixedPercent = 35),
 
         /** A part of the dose is held back in the first hour after a low BG, while the BG rises again. See [ReboundBrake]. */
-        REBOUND_BRAKE("rebound_brake"),
+        REBOUND_BRAKE("rebound_brake", stepPercent = 5),
 
         /**
          * The IOB brakes may be looser when the relative IOB cover is low. See [IobRelax].
@@ -85,7 +87,21 @@ object ExperimentStrengths {
          * The early dose gets smaller when the IOB already covers the predicted peak (0 to 100 percent, off by default).
          * See [EarlyNeedFollow].
          */
-        EARLY_NEED_FOLLOW("early_need_follow", maxPercent = 100)
+        EARLY_NEED_FOLLOW("early_need_follow", maxPercent = 100),
+
+        /**
+         * The first commit of a meal gets a fixed extra dose: this share (0 to 50 percent, off by default) of the max SMB.
+         * Half of the extra dose is taken back from the next cycles. See [FirstCommitExtra].
+         */
+        FIRST_COMMIT_EXTRA("first_commit_extra", maxPercent = 50, stepPercent = 5),
+
+        /**
+         * The share of the extra dose of [FIRST_COMMIT_EXTRA] that is taken back from the next doses (25 to 75 percent,
+         * 50 by default). A lower share gives more insulin, so lowering it needs the PIN. See [FirstCommitExtra].
+         */
+        FIRST_COMMIT_PAYBACK(
+            "first_commit_payback", maxPercent = 75, defaultPercent = 50, stepPercent = 5, lowerIsRisky = true, minPercent = 25
+        )
     }
 
     /** Old settings from before 8/11/2026. They are read once, until the user saves a new strength. */
@@ -119,7 +135,7 @@ object ExperimentStrengths {
         if (experiment == Experiment.NIGHT_PLATEAU && !saved.getBoolean(NIGHT_PLATEAU_SCALE_V2, false)) {
             return (value * 2).coerceIn(0, experiment.maxPercent)
         }
-        return value.coerceIn(0, experiment.maxPercent)
+        return value.coerceIn(experiment.minPercent, experiment.maxPercent)
     }
 
     private const val NIGHT_PLATEAU_SCALE_V2 = "night_plateau_scale_v2"
@@ -139,9 +155,53 @@ object ExperimentStrengths {
     fun activeCount(context: Context): Int =
         Experiment.entries.count { it.fixedPercent == null && percent(context, it) != it.defaultPercent }
 
+    /** When the strength was last changed (ms), or null when it is not known. Used by the advisors of the tab Experimenteel. */
+    fun changedAtMs(context: Context, experiment: Experiment): Long? =
+        prefs(context).getLong(experiment.key + CHANGED_AT_SUFFIX, -1L).takeIf { it > 0 }
+
+    private const val CHANGED_AT_SUFFIX = "_changed_at_ms"
+    private const val HISTORY_SUFFIX = "_history"
+    private const val HISTORY_KEEP = 20
+
+    /** One change of a strength. [fromPercent] is -1 when the old value is not known. */
+    data class Change(val atMs: Long, val fromPercent: Int, val toPercent: Int)
+
+    /** The text for the history: "time:from:to" per change, separated by ";", the newest last. */
+    internal fun appendHistory(raw: String, change: Change, keep: Int = HISTORY_KEEP): String =
+        (raw.split(";").filter { it.isNotBlank() } + "${change.atMs}:${change.fromPercent}:${change.toPercent}").takeLast(keep).joinToString(";")
+
+    /** The changes in the history text, the newest first. Lines that cannot be read are skipped. */
+    internal fun parseHistory(raw: String): List<Change> = raw.split(";").mapNotNull { part ->
+        val p = part.split(":")
+        if (p.size != 3) return@mapNotNull null
+        val at = p[0].toLongOrNull()
+        val from = p[1].toIntOrNull()
+        val to = p[2].toIntOrNull()
+        if (at == null || from == null || to == null) null else Change(at, from, to)
+    }.sortedByDescending { it.atMs }
+
+    /**
+     * The last [limit] changes of a strength, the newest first. The history is kept from the version that introduced it. For a
+     * change from before that, only the time of the last change is known: then one line without the old value is returned.
+     */
+    fun history(context: Context, experiment: Experiment, limit: Int = 5): List<Change> {
+        val saved = parseHistory(prefs(context).getString(experiment.key + HISTORY_SUFFIX, "") ?: "").take(limit)
+        if (saved.isNotEmpty()) return saved
+        val at = changedAtMs(context, experiment) ?: return emptyList()
+        return listOf(Change(at, -1, percent(context, experiment)))
+    }
+
     fun setPercent(context: Context, experiment: Experiment, percent: Int) {
         if (experiment.fixedPercent != null) return
-        val editor = prefs(context).edit().putInt(experiment.key, percent.coerceIn(0, experiment.maxPercent))
+        val newPercent = percent.coerceIn(experiment.minPercent, experiment.maxPercent)
+        val oldPercent = ExperimentStrengths.percent(context, experiment)
+        val editor = prefs(context).edit().putInt(experiment.key, newPercent)
+        if (newPercent != oldPercent) {
+            val now = System.currentTimeMillis()
+            editor.putLong(experiment.key + CHANGED_AT_SUFFIX, now)
+            val raw = prefs(context).getString(experiment.key + HISTORY_SUFFIX, "") ?: ""
+            editor.putString(experiment.key + HISTORY_SUFFIX, appendHistory(raw, Change(now, oldPercent, newPercent)))
+        }
         if (experiment == Experiment.NIGHT_PLATEAU) editor.putBoolean(NIGHT_PLATEAU_SCALE_V2, true)
         editor.apply()
     }

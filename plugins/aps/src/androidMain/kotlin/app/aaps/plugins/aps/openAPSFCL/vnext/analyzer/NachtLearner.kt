@@ -102,6 +102,16 @@ object NachtLearner {
     const val LOW_BG_START = 3.9
     const val LOW_BG_FULL = 3.4
 
+    // 13/12/2026: a low BG only counts against NF when the night itself gave the insulin that caused it.
+    // A low early in the night often comes from insulin given BEFORE the night (BG and IOB still falling).
+    /** Only insulin given before the lowest BG can cause it. Insulin after the low is not counted. */
+    const val LOW_INSULIN_WINDOW_MIN = 180
+    /** Night insulin before the low: no weight at [LOW_INSULIN_NONE_U] or less, full weight at [LOW_INSULIN_FULL_U] or more (gradual). */
+    const val LOW_INSULIN_NONE_U = 0.5
+    const val LOW_INSULIN_FULL_U = 2.0
+    /** The IOB is compared with the IOB this many minutes before the lowest BG. */
+    const val LOW_IOB_LOOKBACK_MIN = 60
+
     private fun smooth01(x: Double): Double {
         val t = x.coerceIn(0.0, 1.0)
         return t * t * (3.0 - 2.0 * t)
@@ -110,11 +120,22 @@ object NachtLearner {
     private fun roundToQuarter(x: Double): Double = Math.round(x * 4.0) / 4.0
 
     /**
+     * Weight (0..1) of a low BG for the NF step down.
+     * The weight is 1 when the IOB was not falling at the low (or is not known): the low counts fully, as before.
+     * When the IOB was falling, the weight grows with the insulin that the night gave in the 3 hours BEFORE the low.
+     */
+    fun lowWeight(nightInsulinBeforeLowU: Double, iobFallingAtLow: Boolean): Double {
+        if (!iobFallingAtLow) return 1.0
+        return smooth01((nightInsulinBeforeLowU - LOW_INSULIN_NONE_U) / (LOW_INSULIN_FULL_U - LOW_INSULIN_NONE_U))
+    }
+
+    /**
      * NF step for one night, from the whole night: share of cycles above target+1 and the lowest BG.
      * Positive = more active at night. The result is a multiple of 0.25, 0 when the effect is too small.
+     * [lowWeight] (0..1) scales the step down: see [lowWeight].
      */
-    fun nightStep(shareAbove: Double, minBg: Double): Double {
-        val low = NF_STAP * smooth01((LOW_BG_START - minBg) / (LOW_BG_START - LOW_BG_FULL))
+    fun nightStep(shareAbove: Double, minBg: Double, lowWeight: Double = 1.0): Double {
+        val low = NF_STAP * smooth01((LOW_BG_START - minBg) / (LOW_BG_START - LOW_BG_FULL)) * lowWeight.coerceIn(0.0, 1.0)
         // Near the low limit: no raise, and no step down yet (0.0 and not -0.0)
         if (low > 0.0) return roundToQuarter(low).let { if (it == 0.0) 0.0 else -it }
         val up = NF_STAP *
@@ -201,8 +222,23 @@ object NachtLearner {
 
         // Whole-night measures (12/12/2026)
         val shareAbove = rows.count { it.glucoseIob.bg > it.glucoseIob.target + HOOG_DREMPEL }.toDouble() / rows.size
-        val minBg = rows.minOf { it.glucoseIob.bg }
-        val step = nightStep(shareAbove, minBg)
+        val lowRow = rows.minByOrNull { it.glucoseIob.bg }!!
+        val minBg = lowRow.glucoseIob.bg
+
+        // 13/12/2026: count only the night insulin given BEFORE the lowest BG (insulin after it cannot cause it).
+        val lowTs = lowRow.timestampMs
+        val insulinBeforeLow = rows
+            .filter { it.timestampMs < lowTs && it.timestampMs >= lowTs - LOW_INSULIN_WINDOW_MIN * 60_000L }
+            .sumOf { it.delivery.deliveredTotal }
+        // IOB falling at the low? Compare with the IOB about 60 minutes earlier (also before the night start).
+        // When that value is not known, the low counts fully (the old behaviour).
+        val lookbackTs = lowTs - LOW_IOB_LOOKBACK_MIN * 60_000L
+        val earlierIob = runBlocking { repository.getRowsInRange(lookbackTs - 10 * 60_000L, lookbackTs + 10 * 60_000L) }
+            .minByOrNull { abs(it.timestampMs - lookbackTs) }
+            ?.glucoseIob?.iob
+        val iobFalling = earlierIob != null && lowRow.glucoseIob.iob < earlierIob
+        val lowW = lowWeight(insulinBeforeLow, iobFalling)
+        val step = nightStep(shareAbove, minBg, lowW)
 
         // Aanpassing
         val huidigeNf = DFLearner.getNfLevel(context)
@@ -252,7 +288,9 @@ object NachtLearner {
         // als de Dag-Learner, nu ook voor de NACHT-as). OFF is hierboven al
         // afgevangen (isEvaluationEnabled), dus hier alleen nog AUTO/MANUAL.
         val effectieveNf = DFLearner.effectiveNfLevel(context)
-        val reason = "above=${"%.0f".format(shareAbove * 100)}% minBg=${"%.1f".format(minBg)} step=${"%.2f".format(step)} " +
+        val reason = "above=${"%.0f".format(shareAbove * 100)}% minBg=${"%.1f".format(minBg)} " +
+            "insulinBeforeLow=${"%.1f".format(insulinBeforeLow)}U iobFalling=$iobFalling lowWeight=${"%.2f".format(lowW)} " +
+            "step=${"%.2f".format(step)} " +
             "delta=${"%.2f".format(delta)} " +
             "vereist=${"%.2f".format(vereist)} persistentHoog=$persistentHoog " +
             "NF(geleerd) ${"%.1f".format(huidigeNf)}→${"%.1f".format(nieuweNf)} " +

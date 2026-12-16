@@ -5814,7 +5814,7 @@ class FCLvNext(
     // "vNN-jjjj-mm-dd-uumm" (aanmaaktijdstip, geen omschrijving; die van
     // eerdere versies raakten toch achter). Alleen als het écht relevant
     // is een korte omschrijving toevoegen.
-    private val FCL_CODE_VERSION = "v173-v12-2026-12-09-2300"
+    private val FCL_CODE_VERSION = "v174-v12-2026-12-14-2200"
 
     // ── Restart-detectie (16/07/2026) ─────────────────────────────────
     // true op precies de EERSTE cyclus na het (her)starten van dit class-
@@ -7443,6 +7443,17 @@ class FCLvNext(
         )
         return relaxed
     }
+    /** Stores the extra insulin of card 2 for the CSV log. Does nothing when the brake was not relaxed. */
+    private fun logBigRiseRelax(nowMs: Long, decidedDose: Double, originalBrake: Double, relaxedBrake: Double, doseStrengthMul: Double) {
+        if (relaxedBrake <= originalBrake) return
+        val u = BigRiseRelaxLog.givenU(decidedDose, originalBrake, relaxedBrake, doseStrengthMul)
+        if (u < BigRiseRelaxLog.MIN_STORE_U) return
+        try {
+            BigRiseRelaxLog.addEvent(context, BigRiseRelaxLog.Event(nowMs, relaxedBrake - originalBrake, u))
+        } catch (_: Exception) {
+        }
+    }
+
     private class CommitGateResult(
         val finalDose: Double,
         val allowCommitPath: Boolean,
@@ -7943,8 +7954,10 @@ class FCLvNext(
 
         if (suppressForPeak) {
             // 07/11/2026: bij reden ABSORPTION schaalt de factor glijdend van absorptionDoseFactor naar 1,0
-            // met de release (hoge BG, weinig IOB, niet dalend). Andere redenen blijven ongewijzigd.
-            val suppressFactor = if (postPeak.suppressReason == "ABSORPTION")
+            // met de release (hoge BG, weinig IOB, niet dalend). 13/12/2026: ook bij PEAK_IOB_BRAKE
+            // (Rick 10/12: BG 12,2 vlak, IOB-ratio 0,3, 3 uur lang dosis ~8%). Andere redenen blijven ongewijzigd.
+            val suppressFactor = if (postPeak.suppressReason == "ABSORPTION" ||
+                (postPeak.suppressReason == "PEAK_IOB_BRAKE" && !postPeak.sensorBlip))
                 AbsorptionSuppressRelease.doseFactor(config.absorptionDoseFactor, postPeak.absorptionRelease)
             else config.absorptionDoseFactor
             val reduced = (finalDose * suppressFactor).coerceAtLeast(0.0)
@@ -10073,6 +10086,7 @@ class FCLvNext(
         doseCutTrace.mark("START", decidedDose)
         // 8/12/2026, experiment BIG_RISE_RELAX: gives back a part of the cut of the two brakes on a big rise. See BigRiseRelax.
         val bigRiseBrake = bigRiseRelaxedBrake(ctx, iobFactor * stepDecelBrake, now.millis, status)
+        logBigRiseRelax(now.millis, decidedDose, iobFactor * stepDecelBrake, bigRiseBrake, config.doseStrengthMul)
         var finalDose =
             (decidedDose * bigRiseBrake * config.doseStrengthMul)
                 .coerceAtLeast(0.0)
@@ -10744,6 +10758,48 @@ class FCLvNext(
         )
     }
 
+
+    /**
+     * Experiment FIRST_COMMIT_EXTRA (13/12/2026): the first commit of a meal episode gets an extra dose (a share of the max SMB,
+     * never more than the lower of the learned and the profile max SMB, and never over the IOB limit). Half of the extra dose is
+     * taken off the doses of the next 3 cycles, after one cycle of nothing. Off at strength 0. See [FirstCommitExtra].
+     */
+    private fun applyFirstCommitExtra(
+        ctx: FCLvNextContext,
+        config: FCLvNextConfig,
+        now: DateTime,
+        status: StringBuilder,
+        commandedDose: Double
+    ): Double {
+        val strength = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.FIRST_COMMIT_EXTRA)
+        val state = FirstCommitExtra.loadState(context)
+        if (strength <= 0.0 && (state == null || state.partsLeft <= 0)) return commandedDose
+        val result = FirstCommitExtra.step(
+            state = state,
+            episodeId = activeMealEpisodeId,
+            nowMs = now.millis,
+            strength = strength,
+            maxSmbU = {
+                val profileMax = if (ctx.input.isNight) preferences.get(DoubleKey.max_bolus_night) else preferences.get(DoubleKey.max_bolus_day)
+                minOf(config.maxSMB, profileMax)
+            },
+            iobRoomU = { dose -> (ctx.input.maxIOB - ctx.input.currentIOB - dose).coerceAtLeast(0.0) },
+            doseU = commandedDose,
+            iobU = ctx.input.currentIOB,
+            riseMmol = mealEpisodeStartBg?.let { ctx.input.bgNow - it } ?: 0.0,
+            deltaTargetMmol = ctx.deltaToTarget,
+            paybackShare = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.FIRST_COMMIT_PAYBACK)
+        )
+        if (result.state != state) FirstCommitExtra.saveState(context, result.state)
+        if (result.extraU > FirstCommitExtra.MIN_STORE_U || result.paybackU > FirstCommitExtra.MIN_STORE_U) {
+            FirstCommitExtra.addEvent(context, FirstCommitExtra.Event(now.millis, result.extraU, result.paybackU))
+            status.append(
+                "FIRST COMMIT EXTRA: ${"%.2f".format(commandedDose)}→${"%.2f".format(result.doseU)}U " +
+                    "(extra +${"%.2f".format(result.extraU)}U, payback -${"%.2f".format(result.paybackU)}U)\n"
+            )
+        }
+        return result.doseU
+    }
 
     /**
      * Stage 3 (persist and early confirm): the persistent correction loop, the early confirm impulse and the absolute max SMB cap.
@@ -14240,6 +14296,10 @@ class FCLvNext(
             ctx, config, mealSignal, postPeak, logRow, status, now,
             commandedDose, commitFraction, suppressForPeak, energyTotal
         )
+
+        // 13/12/2026, experiment FIRST_COMMIT_EXTRA: a fixed extra dose on the first commit of a meal, half of it paid back
+        // from the next cycles. Here, so the down-trend gate, the absolute safety cap and the restart block still apply.
+        commandedDose = applyFirstCommitExtra(ctx, config, now, status, commandedDose)
 
         // ─────────────────────────────────────────────
         // 🎯 PRESET EXTRA-INSULINE PORTIES (24/09/2026, de gebruiker; HERZIEN

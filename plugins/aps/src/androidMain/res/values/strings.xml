@@ -114,7 +114,7 @@
     <string name="smb_delivery_settings_title">SMB delivery settings</string>
 
     <string name="openaps_fcl">FCL vNext</string>
-    <string name="description_fcl">FCL vNext closed loop algorithm</string>
+    <string name="description_fcl">Full Closed Loop zonder invoer: het algoritme herkent maaltijden zelf en doseert zelf.</string>
 
     <!-- FCL vNext — scherm- en veldtitels -->
     <string name="fcl_vnext_context_title">🌙 🛡️ 🚶 Context</string>
@@ -218,7 +218,7 @@
     <string name="fcl_cat_low_intro">Extra voorzichtig vlak na een lage waarde.</string>
     <string name="fcl_cat_watch_title">Alleen kijken</string>
     <string name="fcl_cat_watch_intro">Metingen die niets aan de dosering veranderen.</string>
-    <string name="fcl_timing_title">Insuline-timing</string>
+    <string name="fcl_timing_title">7. Insuline-timing</string>
     <string name="fcl_timing_loading">Even rekenen...</string>
     <string name="fcl_timing_no_data" comment="%1$d=meals needed, %2$d=meals found. Example: 5 and 2">Nog te weinig maaltijden voor een advies (minstens %1$d nodig, nu %2$d). De metingen worden bewaard en komen vanzelf.</string>
     <string name="fcl_timing_adv_late" comment="%1$d=minutes the insulin peak is after the BG peak. Example: 15">De piek van de insuline valt gemiddeld %1$d min na de piek van de BG. Hoe eerder de insuline komt, hoe lager de piek. Grof gerekend geeft 5 min eerder 0,5 tot 0,9 mmol minder piek.</string>
@@ -261,23 +261,102 @@
     <string name="fcl_timing_note" comment="%1$d=minutes to the insulin peak. Example: 45">Een schatting. De werking van de insuline is berekend uit de insuline die echt is gegeven, met een piek na %1$d minuten. De echte curve kan afwijken. Dit is alleen een meting: de dosering verandert niet.</string>
 
     <!-- Vroege insuline: twee instellingen die eerst onder Expert modus stonden -->
-    <string name="fcl_t1_title">Extra insuline bij een aanhoudende stijging</string>
+    <string name="fcl_t1_title">1. Extra insuline bij een aanhoudende stijging</string>
     <string name="fcl_t1_intro">Geeft wat extra insuline aan het begin van een maaltijd, maar pas als de stijging een paar metingen aanhoudt. Hoe sterker de stijging aanhoudt, hoe meer extra.</string>
     <string name="fcl_t1_note">Nooit bij de allereerste dosis, want dan weet het algoritme nog niet zeker dat je eet. Verhoog in kleine stappen.</string>
     <string name="fcl_t1_effect" comment="%1$.1f=extra part of the early dose in percent. Example: 15.0">Extra op de vroege dosis: %1$.1f%%</string>
-    <string name="fcl_bigrise_title">Minder afremmen bij een grote, snelle stijging</string>
+    <string name="fcl_bigrise_title">2. Minder afremmen bij een grote, snelle stijging</string>
     <string name="fcl_bigrise_intro">Bij een hoge BG die snel stijgt remt het algoritme de dosis soms af omdat er al insuline aan boord is. Met deze kaart wordt een deel van die afremming teruggegeven, zodat de insuline eerder komt.</string>
     <string name="fcl_bigrise_note">Alleen bij een hoge BG die snel stijgt, zonder lage waarde in de laatste uren en met weinig insuline aan boord. Dit gaat geleidelijk. Alle andere veiligheden blijven gewoon werken.</string>
     <string name="fcl_bigrise_effect" comment="%1$d=largest part of the brake that is given back, in percent. Example: 25">Hoogstens %1$d%% van de afremming wordt teruggegeven.</string>
-    <string name="fcl_needfollow_title">Vroege dosis volgt de behoefte</string>
+    <string name="fcl_needfollow_title">3. Vroege dosis past zich aan</string>
     <string name="fcl_needfollow_intro">De vroege dosis van een maaltijd is een vast deel van de maximale SMB, ook als er al veel insuline aan boord is. Met deze kaart wordt de vroege dosis kleiner als de insuline aan boord de verwachte piek al dekt en de stijging zwak is. Bij een sterke stijging aan het begin van een maaltijd verandert er niets.</string>
     <string name="fcl_needfollow_note">Dit maakt de dosis alleen kleiner, nooit groter, en nooit kleiner dan de kleinste vroege dosis. Het gaat geleidelijk. Alle andere veiligheden blijven gewoon werken.</string>
     <string name="fcl_needfollow_effect" comment="%1$d=largest part of the extra early dose that is cut, in percent. Example: 80">Hoogstens %1$d%% van het deel boven de kleinste vroege dosis wordt weggelaten.</string>
+    <string name="fcl_firstextra_title">4. Extra insuline bij de eerste grote dosis</string>
+    <string name="fcl_firstextra_intro">Bij het begin van een maaltijd krijgt de eerste grote dosis (0,9 E of meer) een vaste extra dosis. Meestal geeft dat een lagere piek en minder tijd boven 10. De prijs kan een iets lagere laagste BG achteraf zijn. Daarom wordt een deel van de extra dosis (standaard de helft) na een korte pauze in drie cycli achter elkaar weer van de volgende doses afgetrokken.</string>
+    <string name="fcl_firstextra_note">De extra dosis is het ingestelde deel van de maximale SMB. Het totaal komt nooit boven de maximale SMB of de IOB-grens uit. De overige veiligheden blijven werken. Zet de schuif lager als je te veel insuline ziet.</string>
+    <string name="fcl_firstextra_effect" comment="%1$d=extra dose as a share of the max SMB, in percent. Example: 30">Extra dosis: %1$d%% van de maximale SMB. Een deel daarvan wordt teruggehaald (zie de schuif hieronder).</string>
+    <string name="fcl_firstpay_intro">Hoeveel van de extra dosis weer van de volgende doses wordt afgetrokken. Hoger = er blijft minder netto extra insuline over.</string>
+    <string name="fcl_firstpay_note">Van 25% tot 75%, standaard 50%. Een lagere stand geeft meer netto insuline en vraagt de pincode.</string>
+    <string name="fcl_firstpay_choose" comment="%1$d=share of the extra dose that is taken back, in percent. Example: 50">Terughalen: %1$d%%</string>
+    <string name="fcl_firstpay_effect" comment="%1$d=payback share in percent, %2$d=net extra dose as a share of the max SMB, in percent. Example: 50 and 15">Teruggehaald: %1$d%% van de extra dosis. Netto blijft ongeveer %2$d%% van de maximale SMB over.</string>
+    <string name="fcl_firstextra_results" comment="%1$d=number of days. %2$d=number of meals with an extra dose. %3$.2f=total extra dose in units. %4$.2f=total taken back in units. Example: 7 days, 12 meals, 10.5 E, 4.8 E">In %1$d dagen: %2$d keer een extra dosis, samen %3$.2f E. Daarvan is %4$.2f E teruggehaald.</string>
     <string name="fcl_strength_state" comment="%1$d=strength in percent. Example: 50">Sterkte: %1$d%%</string>
     <string name="fcl_ai_apply">Pas toe</string>
-    <string name="fcl_ai_experiments_tab">Proeven</string>
-    <string name="fcl_ai_experiments_title">AI-adviseur voor de proeven</string>
-    <string name="fcl_ai_experiments_in_development">In ontwikkeling. Hier komt een aparte adviseur voor de experimentele schuiven. Hij beoordeelt na een tijd of een proef iets doet, en kan voorstellen om hem aan te laten, bij te stellen of uit te zetten.</string>
+    <string name="fcl_ai_history_title">Laatste aanpassingen</string>
+    <string name="fcl_ai_history_none">Nog geen aanpassingen bewaard.</string>
+    <string name="fcl_ai_history_line" comment="%1$s=date and time, %2$s=name of the slider, %3$d=old value in percent, %4$d=new value in percent. Example: 15-12-2026 11:03, Sterkte, 130, 135">%1$s  %2$s: %3$d%% → %4$d%%</string>
+    <string name="fcl_ai_history_line_now" comment="%1$s=date and time, %2$s=name of the slider, %3$d=value in percent. Example: 15-12-2026 11:03, Sterkte, 135">%1$s  %2$s: %3$d%% (oude waarde onbekend)</string>
+    <string name="fcl_ai_slider_strength">Sterkte</string>
+    <string name="fcl_ai_slider_extra">Extra dosis</string>
+    <string name="fcl_ai_slider_payback">Terughalen</string>
+    <string name="fcl_ai_advice_label">Advies</string>
+    <string name="fcl_ai_summary_off">De schuif staat uit.</string>
+    <string name="fcl_ai_summary_nodata">Nog te weinig gegevens.</string>
+    <string name="fcl_ai_exp_off">De extra dosis staat uit. Zet hem op een lage waarde (bijvoorbeeld 10 tot 20%) om een advies te krijgen.</string>
+    <string name="fcl_ai_exp_loading">De maaltijden worden bekeken...</string>
+    <string name="fcl_ai_t1_off">De schuif staat uit. Zet hem op een lage waarde (bijvoorbeeld 20 tot 30%) om een advies te krijgen.</string>
+    <string name="fcl_ai_label_why">Waarom</string>
+    <string name="fcl_ai_label_numbers">Cijfers</string>
+    <string name="fcl_ai_col_recent">Recent</string>
+    <string name="fcl_ai_col_reference">Eerder (28 dagen)</string>
+    <string name="fcl_ai_row_meals">Maaltijden</string>
+    <string name="fcl_ai_row_low">Maaltijden met BG onder 3,9</string>
+    <string name="fcl_ai_row_rise">BG-stijging na maaltijd</string>
+    <string name="fcl_ai_value_count" comment="%1$d=a number of meals. Example: 18">%1$d</string>
+    <string name="fcl_ai_value_of" comment="%1$d=meals with a low BG, %2$d=all meals. Example: 1 and 18">%1$d van %2$d</string>
+    <string name="fcl_ai_value_mmol" comment="%1$.1f=a BG value in mmol/L. Example: 3.8">%1$.1f mmol/L</string>
+    <string name="fcl_ai_value_none">–</string>
+    <string name="fcl_ai_row_lowest">Laagste BG</string>
+    <string name="fcl_ai_table_period">Recent = sinds de laatste wijziging van de schuif, hooguit 10 dagen. Een lage BG telt alleen als er insuline actief was.</string>
+    <string name="fcl_ai_why_nodata" comment="%1$d=meals since the last change, %2$d=meals needed, %3$d=days since the last change, %4$d=days needed. Example: 3, 6, 2, 3">Maaltijden sinds de laatste wijziging: %1$d (minstens %2$d nodig). Dagen: %3$d (minstens %4$d nodig). Daarna kan ik zeggen of een stap omhoog kan.</string>
+    <string name="fcl_ai_why_raise" comment="%1$d=number of recent meals. Example: 18">Recent: %1$d maaltijden met extra insuline en geen BG onder 3,0. Er is niet meer lage BG dan in de 28 dagen daarvoor.</string>
+    <string name="fcl_ai_why_severe" comment="%1$.1f=lowest BG in mmol/L. Example: 2.8">Na een maaltijd kwam de BG onder 3,0 (laagste %1$.1f) terwijl er insuline actief was.</string>
+    <string name="fcl_ai_why_morelow">Er zijn vaker of diepere lage waarden na de maaltijden dan in de 28 dagen daarvoor (zie Cijfers).</string>
+    <string name="fcl_ai_why_nogain" comment="%1$s=date of the change of the slider, %2$.1f=rise of the recent meals in mmol/L, %3$.1f=rise before. Example: 12 december, 3.8, 3.8">Sinds je de schuif op %1$s veranderde, loopt de BG na een maaltijd niet minder hoog op: %2$.1f mmol/L tegen %3$.1f daarvoor. Een echt voordeel is minstens 0,3 lager.</string>
+    <string name="fcl_ai_why_recent_low">In de laatste 48 uur was er een BG onder 3,5 na een maaltijd. Wacht met verhogen.</string>
+    <string name="fcl_ai_why_mild_low">De lage BG is iets hoger dan in de 28 dagen daarvoor, maar nog niet genoeg om te verlagen. Wacht met verhogen.</string>
+    <string name="fcl_ai_why_unknown_change">Er is geen datum bekend van de laatste wijziging van de schuif. Daarom let het advies alleen op lage BG.</string>
+    <string name="fcl_ai_two_sentences" comment="%1$s=first sentence, %2$s=second sentence">%1$s %2$s</string>
+    <string name="fcl_ai_why_payback_first">Een hogere Terughalen is de eerste stap.</string>
+    <string name="fcl_ai_why_payback_max">De schuif Terughalen staat al op het hoogst.</string>
+    <string name="fcl_ai_why_at_max">De cijfers laten ruimte zien, maar de schuif staat al op de hoogste stand.</string>
+    <string name="fcl_ai_exp_adv_keep">Laat beide schuiven staan.</string>
+    <string name="fcl_ai_exp_adv_payback_up" comment="%1$d=new slider value in percent. Example: 55">Zet Terughalen omhoog naar %1$d%%.</string>
+    <string name="fcl_ai_exp_adv_lower_extra" comment="%1$d=new slider value in percent. Example: 25">Zet de extra dosis omlaag naar %1$d%%.</string>
+    <string name="fcl_ai_exp_adv_raise_extra" comment="%1$d=new slider value in percent. Example: 30">Zet de extra dosis omhoog naar %1$d%%.</string>
+    <string name="fcl_ai_exp_adv_at_max" comment="%1$d=highest value of the slider in percent. Example: 50">De extra dosis staat op de hoogste stand (%1$d%%). Overleg met de ontwikkelaar of het zinvol is de grens te verhogen.</string>
+    <string name="fcl_ai_exp_adv_no_gain">Laat de extra dosis staan: meer helpt niet.</string>
+    <string name="fcl_ai_exp_note">De vergelijking is met eerdere maaltijden (de 28 dagen vóór de laatste wijziging). Seizoen, gewicht en andere instellingen kunnen verschillen. Lees dit advies dus als een aanwijzing, niet als bewijs. De adviseur wijzigt zelf niets.</string>
+    <string name="fcl_ai_t1_adv_keep" comment="%1$d=slider value in percent. Example: 130">Laat de schuif op %1$d%% staan.</string>
+    <string name="fcl_ai_t1_adv_raise" comment="%1$d=new slider value in percent. Example: 135">Zet de schuif omhoog naar %1$d%%.</string>
+    <string name="fcl_ai_t1_adv_lower" comment="%1$d=new slider value in percent. Example: 125">Zet de schuif omlaag naar %1$d%%.</string>
+    <string name="fcl_ai_t1_adv_at_max" comment="%1$d=highest value of the slider in percent. Example: 150">De schuif staat op de hoogste stand (%1$d%%). Overleg met de ontwikkelaar of het zinvol is de grens te verhogen.</string>
+    <string name="fcl_ai_t1_adv_no_gain">Laat de schuif staan: meer helpt niet.</string>
+    <string name="fcl_ai_t1_note">Maaltijden met extra insuline van deze kaart zijn de steilere maaltijden. De vergelijking is met eerdere maaltijden van dezelfde soort (de 28 dagen vóór de laatste wijziging). Lees dit advies dus als een aanwijzing, niet als bewijs. De adviseur wijzigt zelf niets.</string>
+    <string name="fcl_ai_why_unknown_change_rb">Er is geen datum bekend van de laatste wijziging van de schuif. Daarom is recent hier de laatste 14 dagen.</string>
+    <string name="fcl_ai_rb_off">De schuif staat op 0: de rem na een lage BG is uit. Er is dan geen advies.</string>
+    <string name="fcl_ai_rb_adv_keep" comment="%1$d=value of the slider in percent. Example: 50">Laat de schuif op %1$d%% staan.</string>
+    <string name="fcl_ai_rb_adv_more" comment="%1$d=new value of the slider in percent. Example: 55">Zet de schuif op %1$d%%: meer rem na een lage BG.</string>
+    <string name="fcl_ai_rb_adv_less" comment="%1$d=new value of the slider in percent. Example: 45">Zet de schuif op %1$d%%: minder rem na een lage BG.</string>
+    <string name="fcl_ai_rb_adv_at_max" comment="%1$d=highest value of the slider in percent. Example: 100">De schuif staat op de hoogste stand (%1$d%%). Overleg met de ontwikkelaar of het zinvol is de grens te verhogen.</string>
+    <string name="fcl_ai_rb_summary_nodata">Nog te weinig lage BG-momenten voor een advies.</string>
+    <string name="fcl_ai_rb_why_nodata" comment="%1$d=low BG episodes since the last change, %2$d=episodes needed. Example: 2, 4">Lage BG-momenten sinds de laatste wijziging: %1$d (minstens %2$d nodig).</string>
+    <string name="fcl_ai_rb_why_severe" comment="%1$.1f=lowest BG of the second low in mmol/L. Example: 2.7">Na een lage BG kwam een tweede lage BG, tot %1$.1f mmol/L. Dat is te diep. Meer rem kan dit voorkomen.</string>
+    <string name="fcl_ai_rb_why_more" comment="%1$d=second lows, %2$d=episodes. Example: 3, 6">Bij %1$d van de %2$d lage BG-momenten kwam binnen 4 uur een tweede lage BG. Dat is vaker dan eerder. Meer rem kan dit voorkomen.</string>
+    <string name="fcl_ai_rb_why_less" comment="%1$d=episodes with a long high BG after the low, %2$d=all episodes. Example: 3, 5">Er was geen tweede lage BG en geen lage BG onder 3,5 in de laatste 2 dagen. Na %1$d van de %2$d lage momenten bleef de BG langer dan een uur boven 10 mmol/L. De rem houdt dan onnodig veel insuline terug. Een stap minder rem is veilig genoeg.</string>
+    <string name="fcl_ai_rb_why_keep">De cijfers geven geen reden om de schuif te veranderen.</string>
+    <string name="fcl_ai_rb_why_working" comment="%1$d=number of low episodes. Example: 6">Er was geen tweede lage BG na %1$d lage momenten en de BG liep daarna niet te hoog door. De rem lijkt goed te werken.</string>
+    <string name="fcl_ai_rb_row_episodes">Lage BG-momenten</string>
+    <string name="fcl_ai_rb_row_second">Met tweede lage BG</string>
+    <string name="fcl_ai_rb_row_high">Minuten boven 10</string>
+    <string name="fcl_ai_rb_row_overshoot">Langer dan 1 uur boven 10</string>
+    <string name="fcl_ai_rb_row_max">Hoogste BG daarna</string>
+    <string name="fcl_ai_rb_row_lowest">Laagste BG</string>
+    <string name="fcl_ai_rb_value_minutes" comment="%1$d=minutes. Example: 45">%1$d min</string>
+    <string name="fcl_ai_rb_table_period">Recent = sinds de laatste wijziging van de schuif, hooguit 14 dagen. Eerder = de 42 dagen daarvoor. Een laag moment is een BG onder 3,9 zonder een BG onder 3,9 in het uur ervoor. Een tweede lage BG is een BG onder 3,9 binnen 4 uur nadat de BG eerst boven 4,5 kwam. Alleen momenten met 4 uur data erna tellen mee.</string>
+    <string name="fcl_ai_rb_note">Het advies ziet niet of de rem de oorzaak was. Een tweede lage BG weegt zwaarder dan een hoge BG: meer rem wordt sneller geadviseerd dan minder rem. De adviseur wijzigt zelf niets.</string>
     <string name="fcl_meals_button">Herkende maaltijden (7 dagen)</string>
     <string name="fcl_meals_intro">Lijst met de herkende maaltijden van de laatste 7 dagen, per datum. Tik op een tijd om de grafiek van die maaltijd te zien.</string>
     <string name="fcl_meals_title">Herkende maaltijden</string>
@@ -287,7 +366,7 @@
     <string name="fcl_meals_day_header" comment="%1$s=full date, %2$d=number of meals that day. Example: maandag 16 november 2026 · 3">%1$s · %2$d</string>
     <string name="fcl_meals_row" comment="%1$s=time, %2$s=details. Example: 12:30 · piek 9.4 · 3.2 E">%1$s  %2$s</string>
     <string name="fcl_meals_detail" comment="%1$.1f=peak BG, %2$.1f=insulin units. Example: piek 9.4 · 3.2 E">piek %1$.1f · %2$.1f E</string>
-    <string name="fcl_rebound_title">Rem na een lage BG</string>
+    <string name="fcl_rebound_title">6. Rem na een lage BG</string>
     <string name="fcl_rebound_intro">Na een lage BG stijgt je BG vaak snel, bijvoorbeeld omdat je iets eet of drinkt. Het algoritme kan dat voor een maaltijd aanzien en veel insuline geven, waarna je BG weer te laag wordt. Met deze schuif wordt in het uur na een lage BG een deel van de insuline tegengehouden.</string>
     <string name="fcl_rebound_note">Hoe lager de BG was en hoe korter geleden, hoe sterker de rem. Bij een hoge BG werkt hij niet meer. Hij maakt een dosis alleen kleiner. Bij een override om te eten doet hij bijna niets. Verhoog in kleine stappen.</string>
     <string name="fcl_rebound_effect" comment="%1$d=largest part of the dose that can be held back, in percent. Example: 50">Er wordt ten hoogste %1$d%% van de dosis tegengehouden</string>
@@ -299,7 +378,7 @@
     <string name="fcl_strength_results_none">Nog niets gedaan.</string>
     <string name="fcl_strength_pin_title">Pincode nodig</string>
     <string name="fcl_strength_pin_text">Vul de pincode in om deze wijziging te maken. Een wijziging de andere kant op kan zonder pincode.</string>
-    <string name="fcl_nightplateau_title">Nacht: hangende BG sneller laten zakken</string>
+    <string name="fcl_nightplateau_title">5. Nacht: hangende BG sneller laten zakken</string>
     <string name="fcl_nightplateau_state" comment="%1$d=slider in percent, %2$d=learned quality in percent. Example: 15, 50">Sterkte: %1$d%%, vertrouwen: %2$d%%</string>
     <string name="fcl_nightplateau_intro">Blijft je BG in de nacht boven target hangen (bijvoorbeeld na een dextro of door het ochtendeffect), dan geeft het algoritme soms uren weinig insuline. Met deze kaart mag er dan wat meer insuline komen. Een langzaam dalende BG die te hoog blijft, wordt al automatisch aangepakt.</string>
     <string name="fcl_nightplateau_note">Alleen in de nacht. Bij een lage BG doet de kaart niets, en na een lage waarde blijft hij nog een tijd uit. De kaart leert zelf: na een echte low wordt hij voorzichtiger, na een goede nacht iets sterker. Een tijdelijke lage waarde door druk op de sensor telt niet mee.</string>

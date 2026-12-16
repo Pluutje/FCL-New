@@ -17,17 +17,18 @@ internal object FclSimRunner {
         mealScale: Double,
         useAlgorithm: Boolean,
         overrides: String = "",
-        freezeLearners: Boolean = false
+        freezeLearners: Boolean = false,
+        windowSpec: String = ""
     ): String {
         val loader = IsolatedLoader(testClassLoader, "app.aaps.plugins.aps.")
         val loop = loader.loadClass("app.aaps.plugins.aps.openAPSFCL.sim.FclSimLoop")
         val method = loop.getMethod(
             "closedLoop", String::class.java, String::class.java, String::class.java,
             Double::class.javaPrimitiveType, Double::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
-            String::class.java, Boolean::class.javaPrimitiveType
+            String::class.java, Boolean::class.javaPrimitiveType, String::class.java
         )
         return try {
-            method.invoke(null, log, settings, out, isfScale, mealScale, useAlgorithm, overrides, freezeLearners) as String
+            method.invoke(null, log, settings, out, isfScale, mealScale, useAlgorithm, overrides, freezeLearners, windowSpec) as String
         } catch (e: InvocationTargetException) {
             throw e.targetException
         }

@@ -37,6 +37,7 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.plugins.aps.openAPSFCL.update.FclAutoUpload
 import app.aaps.plugins.aps.openAPSFCL.vnext.AapsLayerGate
 import app.aaps.plugins.aps.openAPSFCL.vnext.CircadianIsf
 import app.aaps.plugins.aps.openAPSFCL.vnext.CircadianIsfSettings
@@ -380,6 +381,10 @@ class DetermineBasalFCL @Inject constructor(
         // niet verstreken is, en start de eigenlijke Drive-aanroep op zijn
         // eigen achtergrond-executor — nooit op deze (APS-doserings-)thread.
         app.aaps.plugins.aps.openAPSFCL.update.FclUpdateScheduler.runIfDue(context)
+
+        // 13/12/2026 (de gebruiker): automatic upload of the log every 4 days, same pattern as above. It returns at once
+        // and works on its own thread. See FclAutoUpload.
+        FclAutoUpload.runIfDue(context, preferences)
 
         // ── Health Connect stappen/hartslag-sync (10/09/2026, de gebruiker) ──
         // Voor niet-Wear OS-horloges (Garmin e.d.) — zie kdoc bij

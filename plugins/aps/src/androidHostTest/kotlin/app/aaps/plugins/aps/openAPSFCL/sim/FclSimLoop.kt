@@ -32,6 +32,25 @@ object FclSimLoop {
     private const val BG_MIN = 2.0
     private const val BG_MAX = 25.0
 
+    /** One meal window. Times in ms. [gateHi] = [gateLo] = 0 means no gate, [payback] 0 means no payback. */
+    private class MealWindow(
+        val from: Long, val to: Long, val scale: Double,
+        val gateLo: Double, val gateHi: Double, val payback: Double, val expiryMs: Double,
+        val minDoseU: Double, val delayMs: Double,
+        val extraFrac: Double, val payFrac: Double, val parts: Int, val skip: Int, val commitMinU: Double, val timeMode: Boolean,
+        val debtMode: Boolean = false, val fullMs: Double = 0.0, val endMs: Double = 0.0,
+        val lowFrom: Double = 4.0, val lowTo: Double = 5.0
+    )
+
+    /** 0 at x = 0 and below, 1 at x = 1 and above, smooth in between. */
+    private fun smoothRamp(x: Double): Double {
+        val t = x.coerceIn(0.0, 1.0)
+        return t * t * (3 - 2 * t)
+    }
+
+    /** A dose of at least this size (bolus plus basal of one cycle) counts as the first commit of a meal window. */
+    private const val FIRST_COMMIT_MIN_U = 1.0
+
     /** The phantom dose of the insulin that was already on board at the start of the log, given an hour before it. */
     private const val PHANTOM_LAG_SLOTS = 12
 
@@ -55,7 +74,8 @@ object FclSimLoop {
         mealScale: Double,
         useAlgorithm: Boolean,
         overrides: String = "",
-        freezeLearners: Boolean = false
+        freezeLearners: Boolean = false,
+        windowSpec: String = ""
     ): String {
         val rows = FclSimDriver.readLog(File(csvPath))
         require(rows.size > 40) { "Log is too short" }
@@ -115,6 +135,62 @@ object FclSimLoop {
         // can no longer be compared one by one.
         val nightOnly = useAlgorithm && System.getenv("FCL_SIM_NIGHT_ONLY") == "1"
 
+        // Meal windows (12/2026): windowSpec = "fromMs:toMs:scale|fromMs:toMs:scale". The algorithm runs the whole time,
+        // but outside a window the doses of the real log are applied. Every window starts with the real BG and the real
+        // BG history. Inside a window the algorithm is free, except that the FIRST dose of 0.3 U or more is multiplied
+        // by the scale of that window. Empty = off.
+        // Optional fields after the scale: gateLo:gateHi:payback:expiryMin
+        //  gate: the extra part of the scale is faded in with the BG at the commit (0 at gateLo, full at gateHi)
+        //  payback: this share of the extra dose is taken off the doses that follow (never below zero per cycle)
+        //  expiryMin: the debt is dropped this many minutes after the commit
+        //  minDoseU: only doses of this size or more (before payback) are used to pay back (0 = every dose)
+        //  delayMin: paying back starts this many minutes after the commit
+        //  extraFrac: fixed extra dose = this share of the max SMB (replaces the scale), the total is kept at the max SMB
+        //  payFrac, parts, skip: payback of extraFrac mode: payFrac of the extra dose, in [parts] equal parts, taken off
+        //   the commits after the first one, after [skip] commits have been skipped
+        //  commitMin: size of a dose that counts as a commit
+        //  timeMode (1): the payback does not wait for commits. [skip] cycles after the commit nothing is taken off, then
+        //   [parts] cycles in a row each have one equal part taken off their dose, big or small (a part larger than that
+        //   dose is cut to the dose, the rest is not paid)
+        //  timeMode 2 (debt mode): debt = payFrac x extra. After [skip] cycles, each cycle takes at most 1/3 of the debt off the
+        //   dose (never more than the dose) until the debt is paid. The step is full until fullMin (field 15), fades to 0 at
+        //   endMin (field 16), then the debt is dropped. Low BG: the step fades out between lowFrom and lowTo (fields 17, 18) and
+        //   the debt is dropped below lowFrom. Set parts to 0 in this mode.
+        val windows = windowSpec.split('|').filter { it.count { c -> c == ':' } >= 2 }.map {
+            val p = it.split(':')
+            MealWindow(
+                p[0].toLong(), p[1].toLong(), p[2].toDouble(),
+                p.getOrNull(3)?.toDouble() ?: 0.0, p.getOrNull(4)?.toDouble() ?: 0.0,
+                p.getOrNull(5)?.toDouble() ?: 0.0, (p.getOrNull(6)?.toDouble() ?: 0.0) * 60_000.0,
+                p.getOrNull(7)?.toDouble() ?: 0.0, (p.getOrNull(8)?.toDouble() ?: 0.0) * 60_000.0,
+                p.getOrNull(9)?.toDouble() ?: 0.0, p.getOrNull(10)?.toDouble() ?: 0.0, p.getOrNull(11)?.toInt() ?: 0,
+                p.getOrNull(12)?.toInt() ?: 0, p.getOrNull(13)?.toDouble() ?: FIRST_COMMIT_MIN_U,
+                p.getOrNull(14) == "1",
+                p.getOrNull(14) == "2", (p.getOrNull(15)?.toDouble() ?: 30.0) * 60_000.0, (p.getOrNull(16)?.toDouble() ?: 75.0) * 60_000.0,
+                p.getOrNull(17)?.toDouble() ?: 4.0, p.getOrNull(18)?.toDouble() ?: 5.0
+            )
+        }
+        val windowMode = useAlgorithm && windows.isNotEmpty()
+        var activeWindow: MealWindow? = null
+        var firstCommitDone = false
+        var debtU = 0.0
+        var debtUntilMs = 0L
+        var debtFromMs = 0L
+        var skipLeft = 0
+        var commitSlot = 0
+        var partsLeft = 0
+        var partU = 0.0
+        var debtLeft = 0.0
+        var debtStep = 0.0
+        var grantMs = 0L
+        // Max SMB for the extra dose: the lowest of the profile limit and the learned value
+        val effectiveJson = settings?.optJSONObject("effective")
+        val profileJson = settings?.optJSONObject("settings")
+        val maxSmbDay = min(effectiveJson?.optDouble("max_smb_day", 3.5) ?: 3.5, profileJson?.optDouble("max_bolus_dag", 99.0) ?: 99.0)
+        val maxSmbNight = min(effectiveJson?.optDouble("max_smb_night", 2.0) ?: 2.0, profileJson?.optDouble("max_bolus_nacht", 99.0) ?: 99.0)
+        // Per window: every dose of 1.0 U or more the algorithm wanted (before scaling and payback), for the analysis
+        val commitLog = StringBuilder()
+
         try {
             for (i in 0 until n) {
                 val r = row[i]
@@ -129,6 +205,19 @@ object FclSimLoop {
                     history.clear()
                     for (j in max(0, i - HISTORY_POINTS + 1) until i) row[j]?.let { history.addLast(DateTime(it.tsMs) to it.bg) }
                 }
+                val window = if (windowMode) windows.firstOrNull { r.tsMs >= it.from && r.tsMs < it.to } else null
+                if (window != null && window != activeWindow) {
+                    // Start of a window: the real BG and the real BG history, the same for every run
+                    bg = r.bg
+                    history.clear()
+                    for (j in max(0, i - HISTORY_POINTS + 1) until i) row[j]?.let { history.addLast(DateTime(it.tsMs) to it.bg) }
+                    firstCommitDone = false
+                    debtU = 0.0
+                    partsLeft = 0
+                    skipLeft = 0
+                    debtLeft = 0.0
+                }
+                activeWindow = window
                 simBg[i] = bg
                 val ts = r.tsMs
                 DateTimeUtils.setCurrentMillisFixed(ts)
@@ -156,9 +245,96 @@ object FclSimLoop {
                     )
                     try {
                         val advice = fcl.getAdvice(input)
-                        dose = if (advice.shouldDeliver) advice.bolusAmount + advice.basalRate / 12.0 else 0.0
-                        prevBolusU = if (advice.shouldDeliver) advice.bolusAmount else 0.0
-                        prevBasalU = if (advice.shouldDeliver) advice.basalRate / 12.0 else 0.0
+                        var bolusPart = if (advice.shouldDeliver) advice.bolusAmount else 0.0
+                        var basalPart = if (advice.shouldDeliver) advice.basalRate / 12.0 else 0.0
+                        if (window != null) {
+                            val raw = bolusPart + basalPart
+                            if (raw >= window.commitMinU) {
+                                commitLog.append("RAW;${window.from};${(r.tsMs - window.from) / 60000};%.3f;${if (firstCommitDone) "LATER" else "FIRST"};%.2f\n".format(raw, bg))
+                            }
+                            if (!firstCommitDone && raw >= window.commitMinU) {
+                                // The whole dose is scaled (bolus and basal part): early doses are often basal only
+                                firstCommitDone = true
+                                val gate = if (window.gateHi > window.gateLo) smoothRamp((bg - window.gateLo) / (window.gateHi - window.gateLo)) else 1.0
+                                val applied = if (window.scale > 1.0) 1.0 + (window.scale - 1.0) * gate else window.scale
+                                bolusPart *= applied
+                                basalPart *= applied
+                                var extra = raw * (applied - 1.0)
+                                if (window.extraFrac > 0) {
+                                    // Fixed extra dose: a share of the max SMB, the total dose stays at the max SMB
+                                    val maxSmb = if (r.isNight) maxSmbNight else maxSmbDay
+                                    bolusPart = advice.bolusAmount.takeIf { advice.shouldDeliver } ?: 0.0
+                                    basalPart = advice.basalRate / 12.0
+                                    extra = min(window.extraFrac * maxSmb, max(0.0, maxSmb - raw))
+                                    bolusPart += extra
+                                    if (window.debtMode && window.payFrac > 0) {
+                                        debtLeft = extra * window.payFrac
+                                        debtStep = debtLeft / 3.0
+                                        commitSlot = i
+                                        grantMs = r.tsMs
+                                    } else if (window.payFrac > 0 && window.parts > 0) {
+                                        partU = extra * window.payFrac / window.parts
+                                        partsLeft = window.parts
+                                        skipLeft = window.skip
+                                        commitSlot = i
+                                        debtUntilMs = r.tsMs + window.expiryMs.toLong()
+                                    }
+                                }
+                                if (window.extraFrac <= 0 && extra > 0 && window.payback > 0) {
+                                    debtU = extra * window.payback
+                                    debtUntilMs = r.tsMs + window.expiryMs.toLong()
+                                    debtFromMs = r.tsMs + window.delayMs.toLong()
+                                }
+                                commitLog.append("DOSE;${window.from};%.3f;%.3f;%.2f;%.2f\n".format(raw, applied, extra, debtU))
+                            } else if (window.debtMode && debtLeft > 1e-9 && i - commitSlot > window.skip) {
+                                // Debt mode: at most 1/3 of the debt per cycle, until it is paid, it expires or the BG is low
+                                val age = r.tsMs - grantMs
+                                if (age >= window.endMs || bg < window.lowFrom) {
+                                    debtLeft = 0.0
+                                } else {
+                                    val fade = 1.0 - smoothRamp((age - window.fullMs) / (window.endMs - window.fullMs))
+                                    val lowF = smoothRamp((bg - window.lowFrom) / (window.lowTo - window.lowFrom))
+                                    val step = min(debtStep * fade * lowF, debtLeft)
+                                    val cutBolus = min(step, bolusPart)
+                                    bolusPart -= cutBolus
+                                    val cutBasal = min(step - cutBolus, basalPart)
+                                    basalPart -= cutBasal
+                                    debtLeft -= cutBolus + cutBasal
+                                    if (cutBolus + cutBasal > 0) commitLog.append("PAID;${window.from};${(r.tsMs - window.from) / 60000};%.3f;%.2f\n".format(cutBolus + cutBasal, debtLeft))
+                                }
+                            } else if (window.timeMode && partsLeft > 0 && i - commitSlot > window.skip) {
+                                // Payback by time: an equal part off each of the next cycles, whatever their size
+                                val cutBolus = min(partU, bolusPart)
+                                bolusPart -= cutBolus
+                                val cutBasal = min(partU - cutBolus, basalPart)
+                                basalPart -= cutBasal
+                                partsLeft--
+                                commitLog.append("PAID;${window.from};${(r.tsMs - window.from) / 60000};%.3f;%.2f\n".format(cutBolus + cutBasal, 0.0))
+                            } else if (!window.timeMode && window.extraFrac > 0 && partsLeft > 0 && r.tsMs <= debtUntilMs && raw >= window.commitMinU) {
+                                // Planned payback: skip the first commits, then take an equal part off each of the next ones
+                                if (skipLeft > 0) {
+                                    skipLeft--
+                                } else {
+                                    val cutBolus = min(partU, bolusPart)
+                                    bolusPart -= cutBolus
+                                    val cutBasal = min(partU - cutBolus, basalPart)
+                                    basalPart -= cutBasal
+                                    partsLeft--
+                                    commitLog.append("PAID;${window.from};${(r.tsMs - window.from) / 60000};%.3f;%.2f\n".format(cutBolus + cutBasal, 0.0))
+                                }
+                            } else if (window.extraFrac <= 0 && debtU > 0 && r.tsMs >= debtFromMs && r.tsMs <= debtUntilMs && raw >= window.minDoseU) {
+                                // Payback: take the debt off this dose, the bolus part first
+                                val cutBolus = min(debtU, bolusPart)
+                                bolusPart -= cutBolus
+                                val cutBasal = min(debtU - cutBolus, basalPart)
+                                basalPart -= cutBasal
+                                debtU -= cutBolus + cutBasal
+                                if (cutBolus + cutBasal > 0) commitLog.append("PAID;${window.from};${(r.tsMs - window.from) / 60000};%.3f;%.2f\n".format(cutBolus + cutBasal, debtU))
+                            }
+                        }
+                        dose = bolusPart + basalPart
+                        prevBolusU = bolusPart
+                        prevBasalU = basalPart
                     } catch (e: Throwable) {
                         failures++
                         if (firstFailure.isEmpty()) firstFailure = e.stackTraceToString().lines().take(14).joinToString("\n")
@@ -169,6 +345,12 @@ object FclSimLoop {
                 }
                 if (nightOnly && !r.isNight) {
                     // By day: the dose of the real log, so the day is the same in every run
+                    dose = loggedDose[i]
+                    prevBolusU = r.realBolusU
+                    prevBasalU = r.realBasalU
+                }
+                if (windowMode && window == null) {
+                    // Outside a window: the dose of the real log
                     dose = loggedDose[i]
                     prevBolusU = r.realBolusU
                     prevBasalU = r.realBasalU
@@ -185,7 +367,9 @@ object FclSimLoop {
                     // A real person eats fast carbs when the BG gets low. That is counted: it is how often the
                     // algorithm brought the user in trouble. The log has no such carbs at these moments, because
                     // the real BG did not get this low, so the rescue is added on top of the disturbance.
-                    if (bg < RESCUE_BELOW && !rescueActive && i - lastRescueSlot > RESCUE_MIN_GAP_SLOTS) {
+                    // In meal window mode there are no rescue carbs: the real log already has the real ones, and
+                    // adding more would count them twice. A low is then seen in the lowest BG of the window.
+                    if (!windowMode && bg < RESCUE_BELOW && !rescueActive && i - lastRescueSlot > RESCUE_MIN_GAP_SLOTS) {
                         rescueActive = true
                         rescues++
                         lastRescueSlot = i
@@ -203,6 +387,7 @@ object FclSimLoop {
         }
 
         File(outPath).apply { parentFile?.mkdirs() }.writeText(out.toString())
+        if (windowMode) File("$outPath.commits.txt").writeText(commitLog.toString().replace(',', '.'))
         // The rises are always found with the ISF of the log, so every world is judged on the same rises.
         val riseBasis = DoubleArray(n) { i ->
             val a = row[i]; val b = row.getOrNull(i + 1)
