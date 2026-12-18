@@ -105,7 +105,7 @@ class ActivityTypeListener(
 
     @VisibleForTesting
     var sendActivityType: (EventData.ActionActivityType) -> Unit =
-        { a -> ctx.startService(IntentWearToMobile(ctx, a)) }
+        { a -> ctx.startService(IntentWearToMobile(ctx, a.serialize())) }
 
     private fun send(type: Int, confidence: Int) {
         val name = activityTypeName(type)
