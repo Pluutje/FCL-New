@@ -71,7 +71,23 @@ interface FCLCycleLogDao {
             "ORDER BY timestampMs ASC"
     )
     suspend fun getLowRows(fromMs: Long, toMs: Long): List<CycleLowRow>
+
+    // Time, BG, IOB and the delivered insulin, to measure what happened after a use of a Temp Override preset (OverrideAdvisor).
+    @Query(
+        "SELECT timestampMs, bg, iob, realDeliveredBasalU, realDeliveredBolusU FROM fcl_cycle_log " +
+            "WHERE timestampMs >= :fromMs AND timestampMs < :toMs ORDER BY timestampMs ASC"
+    )
+    suspend fun getOverrideOutcomeRows(fromMs: Long, toMs: Long): List<CycleOverrideOutcomeRow>
 }
+
+/** Columns of [FCLCycleLogEntity] used to measure the outcome of a Temp Override preset. Names match the columns. */
+data class CycleOverrideOutcomeRow(
+    val timestampMs: Long,
+    val bg: Double,
+    val iob: Double,
+    val realDeliveredBasalU: Double,
+    val realDeliveredBolusU: Double
+)
 
 /** Columns of [FCLCycleLogEntity] used to measure the low BG after a meal. Names match the columns. */
 data class CycleLowRow(

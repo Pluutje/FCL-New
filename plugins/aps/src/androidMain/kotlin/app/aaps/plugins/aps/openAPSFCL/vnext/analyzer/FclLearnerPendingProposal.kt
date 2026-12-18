@@ -164,6 +164,41 @@ object FclLearnerPendingProposal {
             beyond(refWff, a.refWff, 0.02) ||
             beyond(refEb, a.refEb, 0.02) ||
             beyond(refPeakBias, a.refPeakBias, 0.02) ||
-            beyond(refLcd, a.refLcd, 0.01)
+            beyond(refLcd, a.refLcd, LCD_MIN_DIFF)
     }
+
+    /**
+     * 18/12/2026: refLcd moves in steps of about 0.02 after almost every meal. A difference of 0.01 made a new proposal
+     * after each meal. A change of one step is not worth a message, so it must be a bit more than one step.
+     */
+    const val LCD_MIN_DIFF = 0.03
+
+    private const val KEY_SNOOZE_UNTIL = "snooze_until_ms"
+    private const val KEY_APPROVALS = "approvals_ms"
+    private const val MAX_APPROVALS = 60
+
+    /** Remember the time of an approval. The advisors of the tab Experimenteel show how often the Learner changed the settings. */
+    fun recordApproval(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val old = (prefs.getString(KEY_APPROVALS, "") ?: "").split(",").mapNotNull { it.toLongOrNull() }
+        prefs.edit().putString(KEY_APPROVALS, (old + nowMs).takeLast(MAX_APPROVALS).joinToString(",")).apply()
+    }
+
+    /** The number of approved proposals since [sinceMs]. */
+    fun approvalsSince(context: Context, sinceMs: Long): Int =
+        (context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_APPROVALS, "") ?: "")
+            .split(",").mapNotNull { it.toLongOrNull() }.count { it >= sinceMs }
+
+    /** After "Afwijzen" no new proposal comes for this long. */
+    const val SNOOZE_MS = 24L * 60 * 60 * 1000
+
+    /** Start the pause after a rejected proposal. */
+    fun snooze(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putLong(KEY_SNOOZE_UNTIL, nowMs + SNOOZE_MS).apply()
+    }
+
+    /** True while the pause after a rejected proposal lasts. */
+    fun isSnoozed(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_SNOOZE_UNTIL, 0L)
 }

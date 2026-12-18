@@ -39,8 +39,10 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.FirstCommitExtraAdvisor
 import app.aaps.plugins.aps.openAPSFCL.vnext.FirstCommitExtraAdvisor.Advice
 import app.aaps.plugins.aps.openAPSFCL.vnext.LowBurden
 import app.aaps.plugins.aps.openAPSFCL.vnext.LowEpisodes
+import app.aaps.plugins.aps.openAPSFCL.vnext.OverrideAdvisor
 import app.aaps.plugins.aps.openAPSFCL.vnext.ReboundBrakeAdvisor
 import app.aaps.plugins.aps.openAPSFCL.vnext.T1BoostAdvisor
+import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.FclLearnerPendingProposal
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.MealTimingStore
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.StoredMeal
 import app.aaps.plugins.aps.openAPSFCL.vnext.database.FCLAnalyzerDatabase
@@ -99,7 +101,8 @@ fun MaaltijdStartAdviesKaart(context: Context) {
     val strengthLabel = stringResource(R.string.fcl_ai_slider_strength)
     AdviesKaart(
         stringResource(R.string.fcl_t1_title), view, stringResource(R.string.fcl_ai_t1_note),
-        history = { changesOf(context, listOf(experiment to strengthLabel)) }
+        history = { changesOf(context, listOf(experiment to strengthLabel)) },
+        other = OtherChangesInput(context, listOf(experiment))
     )
 }
 
@@ -156,7 +159,8 @@ fun EersteCommitAdviesKaart(context: Context) {
     val paybackLabel = stringResource(R.string.fcl_ai_slider_payback)
     AdviesKaart(
         stringResource(R.string.fcl_firstextra_title), view, stringResource(R.string.fcl_ai_exp_note),
-        history = { changesOf(context, listOf(extraExperiment to extraLabel, paybackExperiment to paybackLabel)) }
+        history = { changesOf(context, listOf(extraExperiment to extraLabel, paybackExperiment to paybackLabel)) },
+        other = OtherChangesInput(context, listOf(extraExperiment, paybackExperiment))
     )
 }
 
@@ -205,7 +209,8 @@ fun NaLageBgAdviesKaart(context: Context) {
     val strengthLabel = stringResource(R.string.fcl_ai_slider_strength)
     AdviesKaart(
         stringResource(R.string.fcl_rebound_title), view, stringResource(R.string.fcl_ai_rb_note),
-        history = { changesOf(context, listOf(experiment to strengthLabel)) }
+        history = { changesOf(context, listOf(experiment to strengthLabel)) },
+        other = OtherChangesInput(context, listOf(experiment))
     )
 }
 
@@ -223,6 +228,72 @@ private suspend fun loadEpisodes(context: Context, now: Long): List<LowEpisodes.
         .getLowRows(from, now + 60_000L)
         .map { LowBurden.Row(it.timestampMs, it.bg, it.iob) }
     return LowEpisodes.find(rows)
+}
+
+/** Advice for the Temp Override preset that is used for meals, for example "Moeilijke maaltijd". */
+@Composable
+fun OverrideAdviesKaart(context: Context) {
+    var sessions by remember { mutableStateOf<List<OverrideAdvisor.Session>?>(null) }
+    var nowMs by remember { mutableStateOf(0L) }
+    LaunchedEffect(Unit) {
+        val now = System.currentTimeMillis()
+        sessions = withContext(Dispatchers.IO) { loadOverrideSessions(context, now) }
+        nowMs = now
+    }
+    val advice = remember(sessions) { sessions?.let { OverrideAdvisor.evaluate(it, nowMs) } }
+    val view: AdviceView = when (val a = advice) {
+        null -> AdviceView(stringResource(R.string.fcl_ai_exp_loading))
+        is OverrideAdvisor.Advice.NoSessions ->
+            AdviceView(stringResource(R.string.fcl_ai_ovr_summary_none), offText = stringResource(R.string.fcl_ai_ovr_none))
+        is OverrideAdvisor.Advice.NotEnoughData -> AdviceView(
+            stringResource(R.string.fcl_ai_ovr_summary_nodata), sessions = a.signals,
+            reason = stringResource(R.string.fcl_ai_ovr_why_nodata, a.signals.recent.sessions, OverrideAdvisor.MIN_SESSIONS)
+        )
+        is OverrideAdvisor.Advice.Keep -> AdviceView(
+            stringResource(R.string.fcl_ai_ovr_adv_keep, a.signals.preset), sessions = a.signals,
+            reason = stringResource(R.string.fcl_ai_ovr_why_keep)
+        )
+        is OverrideAdvisor.Advice.LowerExtra -> AdviceView(
+            stringResource(R.string.fcl_ai_ovr_adv_lower_extra, a.signals.preset, a.toExtraU.toFloat()),
+            actionable = true, sessions = a.signals, reason = overrideLowReason(a.signals)
+        )
+        is OverrideAdvisor.Advice.LowerStrength -> AdviceView(
+            stringResource(R.string.fcl_ai_ovr_adv_lower_mul, a.signals.preset, OverrideAdvisor.mulPercent(a.toMul)),
+            actionable = true, sessions = a.signals, reason = overrideLowReason(a.signals)
+        )
+        is OverrideAdvisor.Advice.RaiseExtra -> AdviceView(
+            stringResource(R.string.fcl_ai_ovr_adv_raise_extra, a.signals.preset, a.toExtraU.toFloat()),
+            actionable = true, sessions = a.signals,
+            reason = stringResource(R.string.fcl_ai_ovr_why_raise, a.signals.highPeaks, a.signals.recent.sessions)
+        )
+    }
+    AdviesKaart(
+        stringResource(R.string.fcl_ai_ovr_title), view, stringResource(R.string.fcl_ai_ovr_note),
+        history = { emptyList() }, showHistory = false
+    )
+}
+
+@Composable
+private fun overrideLowReason(s: OverrideAdvisor.Signals) =
+    if (s.severeLow) stringResource(R.string.fcl_ai_ovr_why_severe, s.recent.lowestBg.toFloat())
+    else stringResource(R.string.fcl_ai_ovr_why_low, s.recent.lows, s.recent.sessions)
+
+private suspend fun loadOverrideSessions(context: Context, now: Long): List<OverrideAdvisor.Session> {
+    val from = now - OverrideAdvisor.KEEP_DAYS * DAY_MS
+    val db = FCLAnalyzerDatabase.getInstance(context)
+    val log = db.tempOverrideLogDao().getSince(from)
+    if (log.none { it.active }) return emptyList()
+    val byTs = log.associateBy { it.timestampMs }
+    val rows = db.cycleLogDao().getOverrideOutcomeRows(from, now + 60_000L).map { c ->
+        val o = byTs[c.timestampMs]
+        OverrideAdvisor.Row(
+            timestampMs = c.timestampMs, bg = c.bg, iob = c.iob, deliveredU = c.realDeliveredBasalU + c.realDeliveredBolusU,
+            active = o?.active == true, preset = o?.presetName, effectiveMul = o?.effectiveMul ?: 1.0,
+            pendingExtraU = o?.pendingExtraU ?: 0.0, portionU = o?.portionAmountU ?: 0.0,
+            remainingMin = if (o?.active == true) o.remainingMinutes else -1
+        )
+    }
+    return OverrideAdvisor.findSessions(rows)
 }
 
 // ── Data ──────────────────────────────────────────────────────────────────
@@ -296,7 +367,9 @@ private class AdviceView(
     val reason: String? = null,
     val offText: String? = null,
     /** The numbers of card 6 (low BG episodes). Used instead of [signals]. */
-    val episodes: ReboundBrakeAdvisor.Signals? = null
+    val episodes: ReboundBrakeAdvisor.Signals? = null,
+    /** The numbers of the override advice (sessions of a preset). Used instead of [signals]. */
+    val sessions: OverrideAdvisor.Signals? = null
 )
 
 private const val ARROW_OPEN = "▴"
@@ -316,8 +389,28 @@ private const val HISTORY_LINES = 5
 /** Closed, the card is a bit narrower and lines up on the right with the card above it. Open, it has the full width. */
 private val CLOSED_INDENT = 14.dp
 
+/** What is needed to list the other changes since the start of the recent period: the sliders of this card are left out. */
+private class OtherChangesInput(val context: Context, val own: List<Experiment>)
+
+/** A line under the numbers: other sliders and Learner approvals since the recent period began. They can disturb the comparison. */
 @Composable
-private fun AdviesKaart(title: String, view: AdviceView, note: String, history: () -> List<NamedChange>) {
+private fun OtherChangesLine(input: OtherChangesInput?, sinceMs: Long?, muted: Color) {
+    if (input == null || sinceMs == null) return
+    val sliders = Experiment.entries.count {
+        it.fixedPercent == null && it !in input.own && (ExperimentStrengths.changedAtMs(input.context, it) ?: 0L) >= sinceMs
+    }
+    val learner = FclLearnerPendingProposal.approvalsSince(input.context, sinceMs)
+    val date = SimpleDateFormat("d MMMM", Locale.getDefault()).format(Date(sinceMs))
+    val text = if (sliders == 0 && learner == 0) stringResource(R.string.fcl_ai_other_none, date)
+    else stringResource(R.string.fcl_ai_other_changes, date, sliders, learner)
+    Text(text, style = MaterialTheme.typography.labelSmall, color = muted)
+}
+
+@Composable
+private fun AdviesKaart(
+    title: String, view: AdviceView, note: String, history: () -> List<NamedChange>, showHistory: Boolean = true,
+    other: OtherChangesInput? = null
+) {
     var expanded by rememberSaveable("advies:$title") { mutableStateOf(false) }
     val muted = mutedColor()
     val indent: Dp by animateDpAsState(if (expanded) 0.dp else CLOSED_INDENT, label = "adviceIndent")
@@ -347,8 +440,8 @@ private fun AdviesKaart(title: String, view: AdviceView, note: String, history: 
                 )
             }
             if (expanded) {
-                AdviceDetails(view, note, muted)
-                HistoryList(history(), muted)
+                AdviceDetails(view, note, muted, other)
+                if (showHistory) HistoryList(history(), muted)
             }
         }
     }
@@ -358,10 +451,23 @@ private fun AdviesKaart(title: String, view: AdviceView, note: String, history: 
 private fun mutedColor(): Color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.75f)
 
 @Composable
-private fun ColumnScope.AdviceDetails(view: AdviceView, note: String, muted: Color) {
+private fun ColumnScope.AdviceDetails(view: AdviceView, note: String, muted: Color, other: OtherChangesInput?) {
     val signals = view.signals
     val reason = view.reason
     val episodes = view.episodes
+    val sessions = view.sessions
+    if (sessions != null && reason != null) {
+        Text(stringResource(R.string.fcl_ai_label_why), style = MaterialTheme.typography.labelMedium, color = muted)
+        Text(reason, style = MaterialTheme.typography.bodyMedium)
+        Text(
+            stringResource(R.string.fcl_ai_ovr_settings, sessions.extraU.toFloat(), OverrideAdvisor.mulPercent(sessions.mul)),
+            style = MaterialTheme.typography.labelSmall, color = muted
+        )
+        Text(stringResource(R.string.fcl_ai_label_numbers), style = MaterialTheme.typography.labelMedium, color = muted)
+        SessionsTable(sessions, muted)
+        Text(note, style = MaterialTheme.typography.labelSmall, color = muted)
+        return
+    }
     if (episodes != null && reason != null) {
         Text(stringResource(R.string.fcl_ai_label_why), style = MaterialTheme.typography.labelMedium, color = muted)
         Text(reason, style = MaterialTheme.typography.bodyMedium)
@@ -370,6 +476,7 @@ private fun ColumnScope.AdviceDetails(view: AdviceView, note: String, muted: Col
         }
         Text(stringResource(R.string.fcl_ai_label_numbers), style = MaterialTheme.typography.labelMedium, color = muted)
         EpisodesTable(episodes, muted)
+        OtherChangesLine(other, episodes.sinceMs, muted)
         Text(note, style = MaterialTheme.typography.labelSmall, color = muted)
         return
     }
@@ -384,6 +491,7 @@ private fun ColumnScope.AdviceDetails(view: AdviceView, note: String, muted: Col
     }
     Text(stringResource(R.string.fcl_ai_label_numbers), style = MaterialTheme.typography.labelMedium, color = muted)
     NumbersTable(signals, muted)
+    OtherChangesLine(other, signals.sinceMs, muted)
     Text(note, style = MaterialTheme.typography.labelSmall, color = muted)
 }
 
@@ -422,7 +530,7 @@ private fun NumbersTable(s: AdvisorSignals.Signals, muted: Color) {
 
 @Composable
 private fun EpisodesTable(s: ReboundBrakeAdvisor.Signals, muted: Color) {
-    TableRow("", stringResource(R.string.fcl_ai_col_recent), stringResource(R.string.fcl_ai_col_reference), bold = true)
+    TableRow("", stringResource(R.string.fcl_ai_col_recent), stringResource(R.string.fcl_ai_col_reference_rb), bold = true)
     TableRow(
         stringResource(R.string.fcl_ai_rb_row_episodes),
         stringResource(R.string.fcl_ai_value_count, s.recent.episodes), stringResource(R.string.fcl_ai_value_count, s.reference.episodes)
@@ -434,6 +542,35 @@ private fun EpisodesTable(s: ReboundBrakeAdvisor.Signals, muted: Color) {
     TableRow(stringResource(R.string.fcl_ai_rb_row_lowest), episodeValue(s.recent, s.recent.lowestBg), episodeValue(s.reference, s.reference.lowestBg))
     Text(stringResource(R.string.fcl_ai_rb_table_period), style = MaterialTheme.typography.labelSmall, color = muted)
 }
+
+@Composable
+private fun SessionsTable(s: OverrideAdvisor.Signals, muted: Color) {
+    TableRow("", stringResource(R.string.fcl_ai_ovr_col_recent), stringResource(R.string.fcl_ai_ovr_col_reference), bold = true)
+    TableRow(
+        stringResource(R.string.fcl_ai_ovr_row_sessions),
+        stringResource(R.string.fcl_ai_value_count, s.recent.sessions), stringResource(R.string.fcl_ai_value_count, s.reference.sessions)
+    )
+    TableRow(stringResource(R.string.fcl_ai_ovr_row_low), sessionLowText(s.recent), sessionLowText(s.reference))
+    TableRow(stringResource(R.string.fcl_ai_ovr_row_lowest), sessionBg(s.recent, s.recent.lowestBg), sessionBg(s.reference, s.reference.lowestBg))
+    TableRow(stringResource(R.string.fcl_ai_ovr_row_peak), sessionBg(s.recent, s.recent.meanPeakBg), sessionBg(s.reference, s.reference.meanPeakBg))
+    TableRow(stringResource(R.string.fcl_ai_ovr_row_insulin), sessionUnits(s.recent), sessionUnits(s.reference))
+    Text(stringResource(R.string.fcl_ai_ovr_table_period), style = MaterialTheme.typography.labelSmall, color = muted)
+}
+
+@Composable
+private fun sessionLowText(stats: OverrideAdvisor.Stats): String =
+    if (stats.sessions == 0) stringResource(R.string.fcl_ai_value_none)
+    else stringResource(R.string.fcl_ai_value_of, stats.lows, stats.sessions)
+
+@Composable
+private fun sessionBg(stats: OverrideAdvisor.Stats, value: Double): String =
+    if (stats.sessions == 0 || value.isNaN()) stringResource(R.string.fcl_ai_value_none)
+    else stringResource(R.string.fcl_ai_value_mmol, value.toFloat())
+
+@Composable
+private fun sessionUnits(stats: OverrideAdvisor.Stats): String =
+    if (stats.sessions == 0) stringResource(R.string.fcl_ai_value_none)
+    else stringResource(R.string.fcl_ai_ovr_value_units, stats.meanDeliveredU.toFloat())
 
 @Composable
 private fun secondLowText(stats: ReboundBrakeAdvisor.Stats): String =

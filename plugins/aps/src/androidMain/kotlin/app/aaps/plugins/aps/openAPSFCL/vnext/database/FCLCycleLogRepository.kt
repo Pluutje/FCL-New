@@ -10,6 +10,7 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyBoostCap
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyExperimentLog
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyNeedFollow
 import app.aaps.plugins.aps.openAPSFCL.vnext.BigRiseRelaxLog
+import app.aaps.plugins.aps.openAPSFCL.vnext.DayPlateau
 import app.aaps.plugins.aps.openAPSFCL.vnext.FirstCommitExtra
 import app.aaps.plugins.aps.openAPSFCL.vnext.IobRelativeLog
 import app.aaps.plugins.aps.openAPSFCL.vnext.NewMealPayback
@@ -484,7 +485,8 @@ class FCLCycleLogRepository @Inject constructor(
                 // voorstel gewoon over — geen save(), geen notificatie. Zodra
                 // evaluate() écht iets nieuws heeft geleerd (buiten de kleine
                 // marges), komt het voorstel gewoon weer terug.
-                if (app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.FclLearnerPendingProposal.isMeaningfullyDifferent(
+                if (!app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.FclLearnerPendingProposal.isSnoozed(context) &&
+                    app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.FclLearnerPendingProposal.isMeaningfullyDifferent(
                         context, d, f, vExtra, refWmd, refWff, refEb, refPeakBias, refLcd
                     )) {
                     app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.FclLearnerPendingProposal.save(
@@ -821,6 +823,7 @@ class FCLCycleLogRepository @Inject constructor(
         val needFollowEvents = try { EarlyNeedFollow.loadEvents(context) } catch (_: Exception) { emptyList() }
         val firstCommitEvents = try { FirstCommitExtra.loadEvents(context) } catch (_: Exception) { emptyList() }
         val bigRiseEvents = try { BigRiseRelaxLog.loadEvents(context) } catch (_: Exception) { emptyList() }
+        val dayPlateauEvents = try { DayPlateau.loadEvents(context) } catch (_: Exception) { emptyList() }
         // The personal reference as it is now (it changes slowly), for the relative cover column.
         val coverReference = try { InsulinBudget.reference(context) } catch (_: Exception) { Double.NaN }
 
@@ -853,7 +856,8 @@ class FCLCycleLogRepository @Inject constructor(
                         persist?.escalationFactor ?: 1.0, persist?.reason ?: "",
                         capEvents, flatEvents, ovrBrakeEvents,
                         slowRiseEvents, coverDecayEvents, doseCutEvents, coverReference, earlyExperimentEvents, iobRelativeEvents,
-                        newMealEvents, watchdogEvents, activityEvents, nightPlateauEvents, needFollowEvents, firstCommitEvents, bigRiseEvents
+                        newMealEvents, watchdogEvents, activityEvents, nightPlateauEvents, needFollowEvents, firstCommitEvents, bigRiseEvents,
+                        dayPlateauEvents
                     )
                 )
                 writer.newLine()
@@ -1023,7 +1027,9 @@ private fun csvHeader(sep: String): String = listOf(
     "first_commit_extra_u", "first_commit_payback_u",
     // Big rise relax experiment (15/12/2026): how much the brake factor went up (0 to 1) and the extra dose (U) of this cycle.
     // See BigRiseRelaxLog.
-    "big_rise_relax_brake", "big_rise_relax_u"
+    "big_rise_relax_brake", "big_rise_relax_u",
+    // Day plateau experiment (17/12/2026): the score (0 to 1) and the extra dose (U) of this cycle. See DayPlateau.
+    "day_plateau_score", "day_plateau_u"
 ).joinToString(sep)
 
 // ── CSV regel — delta_target afgeleid als bg - target ────────────────────
@@ -1073,8 +1079,10 @@ private fun FCLCycleLogEntity.toCsvLine(
     nightPlateauEvents: List<NightPlateau.Event> = emptyList(),
     needFollowEvents: List<EarlyNeedFollow.Event> = emptyList(),
     firstCommitEvents: List<FirstCommitExtra.Event> = emptyList(),
-    bigRiseEvents: List<BigRiseRelaxLog.Event> = emptyList()
+    bigRiseEvents: List<BigRiseRelaxLog.Event> = emptyList(),
+    dayPlateauEvents: List<DayPlateau.Event> = emptyList()
 ): String {
+    val dayPlateauEvent = DayPlateau.nearest(dayPlateauEvents, timestampMs, DayPlateau.CSV_TOLERANCE_MS)
     val bigRiseEvent = BigRiseRelaxLog.nearest(bigRiseEvents, timestampMs, BigRiseRelaxLog.CSV_TOLERANCE_MS)
     val firstCommitEvent = FirstCommitExtra.nearest(firstCommitEvents, timestampMs, FirstCommitExtra.CSV_TOLERANCE_MS)
     val needFollowEvent = EarlyNeedFollow.nearest(needFollowEvents, timestampMs, EarlyNeedFollow.CSV_TOLERANCE_MS)
@@ -1242,6 +1250,8 @@ private fun FCLCycleLogEntity.toCsvLine(
         // ── EXTRA FIRST COMMIT (13/12/2026) ── see FirstCommitExtra.
         d3(firstCommitEvent?.extraU ?: 0.0), d3(firstCommitEvent?.paybackU ?: 0.0),
         // ── BIG RISE RELAX (15/12/2026) ── see BigRiseRelaxLog.
-        d3(bigRiseEvent?.brakeGiven ?: 0.0), d3(bigRiseEvent?.givenU ?: 0.0)
+        d3(bigRiseEvent?.brakeGiven ?: 0.0), d3(bigRiseEvent?.givenU ?: 0.0),
+        // ── DAY PLATEAU (17/12/2026) ── see DayPlateau.
+        d3(dayPlateauEvent?.score ?: 0.0), d3(dayPlateauEvent?.extraU ?: 0.0)
     ).joinToString(sep)
 }

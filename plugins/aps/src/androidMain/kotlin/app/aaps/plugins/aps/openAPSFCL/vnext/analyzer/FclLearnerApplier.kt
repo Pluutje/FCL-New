@@ -43,6 +43,7 @@ object FclLearnerApplier {
             // nieuws" en niet opnieuw hoeft te melden. Zie
             // FclLearnerPendingProposal.isMeaningfullyDifferent().
             FclLearnerPendingProposal.saveLastApplied(context, p)
+            FclLearnerPendingProposal.recordApproval(context)
             FclLearnerPendingProposal.clear(context)
             FclLearnerNotificationHelper.dismissAdvice(context)
         }
@@ -57,6 +58,8 @@ object FclLearnerApplier {
      * eerstvolgende episode-evaluatie rekent gewoon verder vanaf die stand.
      */
     fun reject(context: Context) {
+        // 18/12/2026: no new proposal for one day, so the same numbers do not come back after each meal.
+        FclLearnerPendingProposal.snooze(context)
         FclLearnerPendingProposal.clear(context)
         FclLearnerNotificationHelper.dismissAdvice(context)
     }

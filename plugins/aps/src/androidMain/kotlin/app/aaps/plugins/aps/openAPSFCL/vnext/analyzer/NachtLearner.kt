@@ -3,6 +3,7 @@ package app.aaps.plugins.aps.openAPSFCL.vnext.analyzer
 import android.content.Context
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.keys.StringKey
+import app.aaps.plugins.aps.openAPSFCL.vnext.NightSpikeGuard
 import app.aaps.plugins.aps.openAPSFCL.vnext.database.FCLCycleLogRepository
 import kotlinx.coroutines.runBlocking
 import org.joda.time.DateTime
@@ -111,6 +112,14 @@ object NachtLearner {
     const val LOW_INSULIN_FULL_U = 2.0
     /** The IOB is compared with the IOB this many minutes before the lowest BG. */
     const val LOW_IOB_LOOKBACK_MIN = 60
+
+    // 17/12/2026: insulin that came from an unreliable BG line (low consistency) counts less for a low BG.
+    // On 17/12 two short sensor spikes gave about 4.7 U, and the low BG that followed lowered NF by a full step.
+    // The weight is the same smooth range as the night spike guard: 0 at the low limit, 1 at the full limit.
+
+    /** Weight (0..1) of the insulin of one night cycle: 1 for a smooth BG line, 0 for a very unreliable one. */
+    fun reliability(consistency: Double): Double =
+        smooth01((consistency - NightSpikeGuard.CONSISTENCY_LOW) / (NightSpikeGuard.CONSISTENCY_FULL - NightSpikeGuard.CONSISTENCY_LOW))
 
     private fun smooth01(x: Double): Double {
         val t = x.coerceIn(0.0, 1.0)
@@ -227,9 +236,10 @@ object NachtLearner {
 
         // 13/12/2026: count only the night insulin given BEFORE the lowest BG (insulin after it cannot cause it).
         val lowTs = lowRow.timestampMs
-        val insulinBeforeLow = rows
-            .filter { it.timestampMs < lowTs && it.timestampMs >= lowTs - LOW_INSULIN_WINDOW_MIN * 60_000L }
-            .sumOf { it.delivery.deliveredTotal }
+        val rowsBeforeLow = rows.filter { it.timestampMs < lowTs && it.timestampMs >= lowTs - LOW_INSULIN_WINDOW_MIN * 60_000L }
+        val insulinBeforeLowRaw = rowsBeforeLow.sumOf { it.delivery.deliveredTotal }
+        // 17/12/2026: weighted by how reliable the BG line was in the cycle that gave the insulin.
+        val insulinBeforeLow = rowsBeforeLow.sumOf { it.delivery.deliveredTotal * reliability(it.trends.consistency) }
         // IOB falling at the low? Compare with the IOB about 60 minutes earlier (also before the night start).
         // When that value is not known, the low counts fully (the old behaviour).
         val lookbackTs = lowTs - LOW_IOB_LOOKBACK_MIN * 60_000L
@@ -289,7 +299,7 @@ object NachtLearner {
         // afgevangen (isEvaluationEnabled), dus hier alleen nog AUTO/MANUAL.
         val effectieveNf = DFLearner.effectiveNfLevel(context)
         val reason = "above=${"%.0f".format(shareAbove * 100)}% minBg=${"%.1f".format(minBg)} " +
-            "insulinBeforeLow=${"%.1f".format(insulinBeforeLow)}U iobFalling=$iobFalling lowWeight=${"%.2f".format(lowW)} " +
+            "insulinBeforeLow=${"%.1f".format(insulinBeforeLow)}U (all ${"%.1f".format(insulinBeforeLowRaw)}U) iobFalling=$iobFalling lowWeight=${"%.2f".format(lowW)} " +
             "step=${"%.2f".format(step)} " +
             "delta=${"%.2f".format(delta)} " +
             "vereist=${"%.2f".format(vereist)} persistentHoog=$persistentHoog " +

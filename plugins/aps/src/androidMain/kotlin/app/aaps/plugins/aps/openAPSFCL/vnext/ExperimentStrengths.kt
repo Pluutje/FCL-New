@@ -78,6 +78,12 @@ object ExperimentStrengths {
         NIGHT_PLATEAU("night_plateau", maxPercent = 100, stepPercent = 5),
 
         /**
+         * By day, when the BG hangs above target, the dose that the brakes let through is added once more (0 to 100 percent,
+         * off by default). At 100 percent the dose can be at most doubled. See [DayPlateau].
+         */
+        DAY_PLATEAU("day_plateau", maxPercent = 100, stepPercent = 5),
+
+        /**
          * On a big, fast rise with a high BG, no recent low and a low IOB cover, up to half of the cut of the IOB brake and
          * the step decay brake is given back (0 to 100 percent, off by default). See [BigRiseRelax].
          */

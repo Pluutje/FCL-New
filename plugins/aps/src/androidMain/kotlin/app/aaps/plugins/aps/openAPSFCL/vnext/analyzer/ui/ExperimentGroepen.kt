@@ -16,6 +16,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.aaps.plugins.aps.R
 import app.aaps.plugins.aps.openAPSFCL.vnext.BigRiseRelax
+import app.aaps.plugins.aps.openAPSFCL.vnext.DayPlateau
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyExperimentWeights
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyNeedFollow
 import app.aaps.plugins.aps.openAPSFCL.vnext.ExperimentStrengths
@@ -213,6 +214,38 @@ fun NightPlateauKaart(context: Context) {
             } else {
                 Text(stringResource(R.string.fcl_nightplateau_results, STRENGTH_WINDOW_DAYS, released.size,
                                     released.sumOf { it.releasedU }.toFloat()),
+                     style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+/** Category 2: the BG hangs above target by day. The slider is how much of the dose that passes the brakes is added again. See [DayPlateau]. */
+@Composable
+fun DayPlateauKaart(context: Context) {
+    val headColor = MaterialTheme.colorScheme.onSurfaceVariant
+    var strength by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.DAY_PLATEAU)) }
+    val events = remember { DayPlateau.loadEvents(context).filter { it.timestampMs >= sinceMs() } }
+    ExperimentKaart(
+        title = stringResource(R.string.fcl_dayplateau_title),
+        badge = stringResource(if (strength > 0) R.string.fcl_card_adjusts else R.string.fcl_card_off),
+        extraLine = stringResource(R.string.fcl_dayplateau_state, strength)
+    ) {
+        Text(stringResource(R.string.fcl_dayplateau_intro), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_dayplateau_note), style = MaterialTheme.typography.labelSmall, color = headColor)
+        StrengthSectie(
+            context, Experiment.DAY_PLATEAU, strength, { strength = it },
+            R.string.fcl_dayplateau_title, R.string.fcl_dayplateau_slider_intro, R.string.fcl_dayplateau_slider_note,
+            showTitle = false,
+            belowSlider = {
+                Text(stringResource(R.string.fcl_dayplateau_effect, strength), style = MaterialTheme.typography.bodySmall)
+            }
+        ) {
+            if (events.isEmpty()) {
+                Text(stringResource(R.string.fcl_strength_results_none), style = MaterialTheme.typography.bodySmall)
+            } else {
+                Text(stringResource(R.string.fcl_dayplateau_results, STRENGTH_WINDOW_DAYS, events.size,
+                                    events.sumOf { it.extraU }.toFloat()),
                      style = MaterialTheme.typography.bodySmall)
             }
         }

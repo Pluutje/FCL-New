@@ -301,6 +301,9 @@
     <string name="fcl_ai_label_numbers">Cijfers</string>
     <string name="fcl_ai_col_recent">Recent</string>
     <string name="fcl_ai_col_reference">Eerder (28 dagen)</string>
+    <string name="fcl_ai_other_changes" comment="%1$s=date, %2$d=number of other sliders changed, %3$d=number of approved Learner proposals. Example: 15 december, 2, 1">Sinds %1$s zijn %2$d andere schuiven veranderd en is %3$d keer een Learner-voorstel goedgekeurd. Dat kan de vergelijking beïnvloeden.</string>
+    <string name="fcl_ai_other_none" comment="%1$s=date. Example: 15 december">Sinds %1$s is er verder niets veranderd aan andere schuiven of de Learner.</string>
+    <string name="fcl_ai_col_reference_rb">Eerder (42 dagen)</string>
     <string name="fcl_ai_row_meals">Maaltijden</string>
     <string name="fcl_ai_row_low">Maaltijden met BG onder 3,9</string>
     <string name="fcl_ai_row_rise">BG-stijging na maaltijd</string>
@@ -357,6 +360,32 @@
     <string name="fcl_ai_rb_value_minutes" comment="%1$d=minutes. Example: 45">%1$d min</string>
     <string name="fcl_ai_rb_table_period">Recent = sinds de laatste wijziging van de schuif, hooguit 14 dagen. Eerder = de 42 dagen daarvoor. Een laag moment is een BG onder 3,9 zonder een BG onder 3,9 in het uur ervoor. Een tweede lage BG is een BG onder 3,9 binnen 4 uur nadat de BG eerst boven 4,5 kwam. Alleen momenten met 4 uur data erna tellen mee.</string>
     <string name="fcl_ai_rb_note">Het advies ziet niet of de rem de oorzaak was. Een tweede lage BG weegt zwaarder dan een hoge BG: meer rem wordt sneller geadviseerd dan minder rem. De adviseur wijzigt zelf niets.</string>
+    <string name="fcl_cat_override_title">Override met een preset</string>
+    <string name="fcl_cat_override_intro">Wat er na een maaltijd gebeurt als je een override-preset gebruikt.</string>
+    <string name="fcl_ai_ovr_title">Override: maaltijd-preset</string>
+    <string name="fcl_ai_ovr_summary_none">Nog geen preset gebruikt.</string>
+    <string name="fcl_ai_ovr_none">In de laatste 90 dagen is geen override met een preset gebruikt. Zodra je een preset voor een maaltijd gebruikt, meet dit blok wat er daarna gebeurde.</string>
+    <string name="fcl_ai_ovr_summary_nodata">Nog te weinig maaltijden voor een advies.</string>
+    <string name="fcl_ai_ovr_why_nodata" comment="%1$d=uses of the preset with the current settings, %2$d=uses needed. Example: 2, 3">Gebruik van dit preset met de huidige instellingen: %1$d keer (minstens %2$d nodig).</string>
+    <string name="fcl_ai_ovr_adv_keep" comment="%1$s=name of the preset. Example: Moeilijke maaltijd">Laat het preset %1$s zoals het is.</string>
+    <string name="fcl_ai_ovr_adv_lower_extra" comment="%1$s=name of the preset, %2$.1f=new extra insulin in U. Example: Moeilijke maaltijd, 5.5">Verlaag de extra insuline van het preset %1$s naar %2$.1f U.</string>
+    <string name="fcl_ai_ovr_adv_lower_mul" comment="%1$s=name of the preset, %2$d=new strength in percent. Example: Moeilijke maaltijd, 125">Verlaag de sterkte van het preset %1$s naar %2$d%%.</string>
+    <string name="fcl_ai_ovr_adv_raise_extra" comment="%1$s=name of the preset, %2$.1f=new extra insulin in U. Example: Moeilijke maaltijd, 7.0">Verhoog de extra insuline van het preset %1$s naar %2$.1f U.</string>
+    <string name="fcl_ai_ovr_why_severe" comment="%1$.1f=lowest BG in mmol/L. Example: 2.8">Na een maaltijd met dit preset kwam de BG tot %1$.1f mmol/L. Dat is te diep. Minder insuline vooraf kan dit voorkomen.</string>
+    <string name="fcl_ai_ovr_why_low" comment="%1$d=uses that ended under 3.5, %2$d=all uses. Example: 3, 4">Na %1$d van de %2$d keer eindigde de BG onder 3,5 mmol/L. Dat is te vaak. Minder insuline vooraf kan dit voorkomen.</string>
+    <string name="fcl_ai_ovr_why_keep">De cijfers geven geen reden om dit preset te veranderen.</string>
+    <string name="fcl_ai_ovr_why_raise" comment="%1$d=uses with a high peak, %2$d=all uses. Example: 3, 4">In alle %2$d keer kwam de BG niet onder 4,5 mmol/L en %1$d keer was de piek 12 mmol/L of hoger. Een kleine stap meer extra insuline is veilig genoeg.</string>
+    <string name="fcl_ai_ovr_settings" comment="%1$.1f=extra insulin in U, %2$d=strength in percent. Example: 6.5, 150">Huidige instellingen van het preset: extra insuline %1$.1f U, sterkte %2$d%%.</string>
+    <string name="fcl_ai_ovr_col_recent">Huidig</string>
+    <string name="fcl_ai_ovr_col_reference">Andere instellingen</string>
+    <string name="fcl_ai_ovr_row_sessions">Keren gebruikt</string>
+    <string name="fcl_ai_ovr_row_low">Eindigde onder 3,5</string>
+    <string name="fcl_ai_ovr_row_lowest">Laagste BG na de piek</string>
+    <string name="fcl_ai_ovr_row_peak">Gemiddelde piek</string>
+    <string name="fcl_ai_ovr_row_insulin">Insuline in 4 uur</string>
+    <string name="fcl_ai_ovr_value_units" comment="%1$.1f=insulin in U. Example: 10.9">%1$.1f U</string>
+    <string name="fcl_ai_ovr_table_period">Huidig = de laatste 6 keren dat het preset met de huidige instellingen is gebruikt, sinds de laatste aanpassing van de override (17 december, het potje). Andere instellingen = eerdere keren met een andere extra insuline of sterkte, of van voor die aanpassing. Een keer telt mee als er 5 uur data na de start zit. De insuline telt vanaf de eerste vrijgave van de extra insuline.</string>
+    <string name="fcl_ai_ovr_note">Het advies ziet niet wat je at, en ook niet of je bijat om een lage BG te voorkomen. Eet je bij, dan lijkt de laagste BG beter dan de insuline was. Een lage BG weegt zwaarder dan een hoge BG: minder insuline wordt sneller geadviseerd dan meer. De adviseur wijzigt zelf niets.</string>
     <string name="fcl_meals_button">Herkende maaltijden (7 dagen)</string>
     <string name="fcl_meals_intro">Lijst met de herkende maaltijden van de laatste 7 dagen, per datum. Tik op een tijd om de grafiek van die maaltijd te zien.</string>
     <string name="fcl_meals_title">Herkende maaltijden</string>
@@ -385,6 +414,26 @@
     <string name="fcl_nightplateau_slider_intro">Kies hoeveel van de insuline die het algoritme eigenlijk wil geven, hoogstens extra vrijkomt.</string>
     <string name="fcl_nightplateau_slider_note">0% = uit. Bij 100% mag hoogstens de helft van wat de remmen tegenhouden vrijkomen. Begin laag.</string>
     <string name="fcl_nightplateau_effect" comment="%1$d=largest share of the gap between ceiling and wanted dose that can be released, in percent. Example: 15">Nu komt hoogstens %1$d%% van de tegengehouden insuline vrij.</string>
+    <string name="fcl_learner_changes_title">Wat verandert er?</string>
+    <string name="fcl_learner_changes_none">Er verandert niets wezenlijks.</string>
+    <string name="fcl_learner_change_line" comment="%1$s=name of the value, %2$s=old value, %3$s=new value. Example: Demping van de laatste grote dosis: 0.43 → 0.45">%1$s: %2$s → %3$s</string>
+    <string name="fcl_learner_change_new" comment="%1$s=name of the value, %2$s=new value. Example: Demping van de laatste grote dosis: nu 0.45">%1$s: nu %2$s</string>
+    <string name="fcl_learner_p_d">Totale hoeveelheid insuline per maaltijd (D)</string>
+    <string name="fcl_learner_p_f">Hoe vroeg de insuline start (F)</string>
+    <string name="fcl_learner_p_vextra">Extra insuline bij een aanhoudende stijging</string>
+    <string name="fcl_learner_p_wmd">Drempel om een maaltijd te volgen (wmd)</string>
+    <string name="fcl_learner_p_wff">Gewicht van de vroege dosis (wff)</string>
+    <string name="fcl_learner_p_eb">Sterkte van de vroege boost (eb)</string>
+    <string name="fcl_learner_p_peakbias">Inschatting van de piek (peakBias)</string>
+    <string name="fcl_learner_p_lcd">Demping van de laatste grote dosis (hoger = meer demping)</string>
+    <string name="fcl_dayplateau_title">8. Dag: hangende BG sneller laten zakken</string>
+    <string name="fcl_dayplateau_state" comment="%1$d=slider in percent. Example: 50">Sterkte: %1$d%%</string>
+    <string name="fcl_dayplateau_intro">Blijft je BG overdag een tijd net boven target hangen terwijl er weinig insuline aan boord is, dan houden de remmen de dosis vaak klein. Met deze kaart komt er dan een beetje extra bij, zodat je BG eerder naar target gaat.</string>
+    <string name="fcl_dayplateau_note">Alleen overdag. De kaart telt de dosis die de remmen toch al doorlaten opnieuw mee, dus er komt nooit meer dan het dubbele. Hoe hoger je BG en hoe minder IOB, hoe meer. Bij een stijgende of snel dalende BG, bij een lage BG en na een veiligheidsrem doet de kaart niets.</string>
+    <string name="fcl_dayplateau_slider_intro">Kies hoeveel extra er hoogstens bij komt, als deel van de dosis die al doorgelaten wordt.</string>
+    <string name="fcl_dayplateau_slider_note">0% = uit. Bij 100% kan de dosis hoogstens verdubbelen. Begin met 50%.</string>
+    <string name="fcl_dayplateau_effect" comment="%1$d=slider in percent. Example: 50">Nu komt hoogstens %1$d%% van de doorgelaten dosis extra bij.</string>
+    <string name="fcl_dayplateau_results" comment="%1$d=number of days, %2$d=number of cycles, %3$.2f=extra insulin in U. Example: 7, 9, 0.35">In de laatste %1$d dagen: %2$d keer extra insuline, samen %3$.2f E.</string>
     <string name="fcl_nightplateau_results" comment="%1$d=number of days, %2$d=number of cycles, %3$.2f=extra insulin in U. Example: 7, 9, 0.35">In de laatste %1$d dagen: %2$d keer extra insuline vrijgegeven, samen %3$.2f E.</string>
     <string name="fcl_strength_pin_label">Pincode</string>
     <string name="fcl_strength_pin_wrong">De pincode klopt niet.</string>

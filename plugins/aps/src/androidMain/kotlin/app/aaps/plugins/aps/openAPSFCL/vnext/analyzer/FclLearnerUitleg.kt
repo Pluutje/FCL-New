@@ -51,7 +51,36 @@ object FclLearnerUitleg {
             "De ingebouwde rem hield de piek binnen de perken — er lijkt ruimte voor iets meer."
         "OK" ->
             "De laatste maaltijd verliep goed — een kleine, voorzichtige verdere verfijning."
+        "" -> "Kleine bijstelling van de leerwaarden. Er is geen nieuwe diagnose van een maaltijd."
         else -> "Gebaseerd op de laatste maaltijdepisode."
+    }
+
+    /** The values the Learner can change. */
+    enum class Param { D, F, V_EXTRA, WMD, WFF, EB, PEAK_BIAS, LCD }
+
+    /** One value of a proposal. [was] is null when the live value is not known. */
+    data class Change(val param: Param, val was: Double?, val now: Double)
+
+    /** Smaller differences than this are not shown. */
+    private const val SHOW_EPS = 0.005
+
+    /**
+     * The values of [p] that differ from [was] (the proposal that is live now). When [was] is null, all values are
+     * returned without an old value.
+     */
+    fun changes(p: FclLearnerPendingProposal.Proposal, was: FclLearnerPendingProposal.Proposal?): List<Change> {
+        val pairs = listOf(
+            Triple(Param.D, was?.d, p.d),
+            Triple(Param.F, was?.f, p.f),
+            Triple(Param.V_EXTRA, was?.vExtra, p.vExtra),
+            Triple(Param.WMD, was?.refWmd, p.refWmd),
+            Triple(Param.WFF, was?.refWff, p.refWff),
+            Triple(Param.EB, was?.refEb, p.refEb),
+            Triple(Param.PEAK_BIAS, was?.refPeakBias, p.refPeakBias),
+            Triple(Param.LCD, was?.refLcd, p.refLcd)
+        )
+        return pairs.filter { (_, old, now) -> old == null || abs(now - old) > SHOW_EPS }
+            .map { (param, old, now) -> Change(param, old, now) }
     }
 
     /** Beschrijft de D-verandering (totale hoeveelheid) in gewone taal. */

@@ -26,10 +26,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Divider
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -444,51 +441,17 @@ private fun ExplanationToggle(text: String, modifier: Modifier = Modifier) {
 }
 
 /**
- * Kleine 3-koloms infotabel (Portie/Hoeveelheid/Vertraging) onder een preset-knop, plus
- * percentage+duur erboven — vervangt de eerdere eenregelige samenvatting (24/09/2026, ronde 2:
- * de gebruiker wil dit als "kleine tabel" i.p.v. platte tekst).
+ * Vaste, korte regel onder een preset-knop: wat de preset doet (17/12/2026). Hij komt altijd uit de echte
+ * instellingen, dus hij kan niet verouderen. De eigen tekst van de gebruiker (preset.note) komt eronder.
  */
-@Composable
-private fun PresetInfoTable(preset: OverridePreset, modifier: Modifier = Modifier) {
-    val colWidth = 64.dp
-    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        // 24/09/2026 (crash-fix, de gebruiker) — NOOIT .format() aanroepen op een string die al een
-        // geïnterpoleerd "%" bevat (zoals "${preset.percentage}%"): dat "%" wordt dan zelf als
-        // conversie-specifier gelezen en crasht op het volgende teken (hier "·",
-        // UnknownFormatConversionException). Los geformatteerd en dan pas samengevoegd.
-        val durationText = "%.1f".format(preset.durationMinutes / 60.0)
-        Text(
-            "${preset.percentage}% · $durationText uur",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        if (preset.targetShiftMmol != 0.0) {
-            val isMgdl = BgUnits.isMgdl(LocalContext.current)
-            Text(
-                "Doel ${BgUnits.formatDelta(preset.targetShiftMmol, isMgdl, decimals = 1)}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        val activePortions = (0 until preset.portionCount).mapNotNull { i ->
-            val amount = preset.portionAmountsU.getOrElse(i) { 0.0 }
-            if (amount == 0.0) null else Triple(i + 1, amount, preset.portionDelaysMin.getOrElse(i) { 0 })
-        }
-        if (activePortions.isNotEmpty()) {
-            Row {
-                Text("Portie", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(colWidth))
-                Text("Hoeveelh.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(colWidth))
-                Text("Vertraging", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(colWidth))
-            }
-            activePortions.forEach { (n, amount, delayMin) ->
-                Row {
-                    Text("#$n", style = MaterialTheme.typography.bodySmall, modifier = Modifier.width(colWidth))
-                    Text("${"%+.2f".format(amount)}E", style = MaterialTheme.typography.bodySmall, modifier = Modifier.width(colWidth))
-                    Text("${delayMin}min", style = MaterialTheme.typography.bodySmall, modifier = Modifier.width(colWidth))
-                }
-            }
-        }
-    }
+private fun presetSummaryLine(preset: OverridePreset, isMgdl: Boolean): String {
+    val parts = mutableListOf<String>()
+    parts += "${preset.percentage}%"
+    parts += "${"%.1f".format(preset.durationMinutes / 60.0)} uur"
+    if (preset.maxExtraU > 0.0) parts += "max. ${"%.1f".format(preset.maxExtraU)} E extra"
+    if (preset.maxExtraU < 0.0) parts += "${"%.1f".format(-preset.maxExtraU)} E minder"
+    if (preset.targetShiftMmol != 0.0) parts += "doel ${BgUnits.formatDelta(preset.targetShiftMmol, isMgdl, decimals = 1)}"
+    return parts.joinToString(" · ")
 }
 
 /**
@@ -512,7 +475,6 @@ private fun PresetRow(
     modifier: Modifier = Modifier
 ) {
     val configured = FclTempOverrideSettings.isConfigured(preset)
-    var detailsExpanded by remember(preset.id) { mutableStateOf(false) }
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -526,13 +488,6 @@ private fun PresetRow(
             ) {
                 Text(preset.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
             }
-            IconButton(onClick = { detailsExpanded = !detailsExpanded }, modifier = Modifier.size(32.dp)) {
-                Icon(
-                    imageVector = if (detailsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = if (detailsExpanded) "Details verbergen" else "Details tonen",
-                    modifier = Modifier.size(20.dp)
-                )
-            }
             IconButton(onClick = onEditToggle, modifier = Modifier.size(32.dp)) {
                 Icon(
                     imageVector = if (isEditing) Icons.Default.Close else Icons.Default.Edit,
@@ -542,6 +497,13 @@ private fun PresetRow(
             }
         }
 
+        Text(
+            if (configured) presetSummaryLine(preset, BgUnits.isMgdl(LocalContext.current)) else "Niet ingesteld",
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+        )
         if (preset.note.isNotBlank()) {
             Text(
                 preset.note,
@@ -549,19 +511,6 @@ private fun PresetRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = 4.dp, top = 2.dp)
             )
-        }
-
-        AnimatedVisibility(visible = detailsExpanded, enter = expandVertically(), exit = shrinkVertically()) {
-            if (configured) {
-                PresetInfoTable(preset, modifier = Modifier.padding(top = 2.dp, start = 4.dp))
-            } else {
-                Text(
-                    "Niet ingesteld",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 2.dp, start = 4.dp)
-                )
-            }
         }
 
         AnimatedVisibility(visible = isEditing, enter = expandVertically(), exit = shrinkVertically()) {
@@ -594,23 +543,11 @@ private fun PresetEditor(
     var name by remember(preset.id) { mutableStateOf(preset.name) }
     var pct by remember(preset.id) { mutableStateOf(preset.percentage) }
     var durationMin by remember(preset.id) { mutableStateOf(preset.durationMinutes) }
-    var portionCount by remember(preset.id) { mutableStateOf(preset.portionCount) }
-    var portionAmounts by remember(preset.id) {
-        mutableStateOf((0 until FclTempOverrideSettings.MAX_PORTION_COUNT).map { i -> preset.portionAmountsU.getOrElse(i) { 0.0 } })
-    }
-    var portionDelays by remember(preset.id) {
-        mutableStateOf((0 until FclTempOverrideSettings.MAX_PORTION_COUNT).map { i -> preset.portionDelaysMin.getOrElse(i) { 0 }.coerceIn(0, preset.durationMinutes) })
-    }
+    var maxExtra by remember(preset.id) { mutableStateOf(preset.maxExtraU) }
 
     var note by remember(preset.id) { mutableStateOf(preset.note) }
     var targetShift by remember(preset.id) { mutableStateOf(preset.targetShiftMmol) }
     val isMgdl = BgUnits.isMgdl(LocalContext.current)
-    var portionAlways by remember(preset.id) {
-        mutableStateOf((0 until FclTempOverrideSettings.MAX_PORTION_COUNT).map { i -> preset.portionAlwaysGive.getOrElse(i) { false } })
-    }
-
-    val amountStepF = FclTempOverrideSettings.EXTRA_INSULIN_STEP_U.toFloat()
-
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -628,7 +565,7 @@ private fun PresetEditor(
         OutlinedTextField(
             value = note,
             onValueChange = { note = it },
-            label = { Text("Extra tekst onder de knop (optioneel)") },
+            label = { Text("Eigen tekst onder de vaste regel (optioneel)") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
@@ -650,8 +587,6 @@ private fun PresetEditor(
             value = durationMin.toFloat(),
             onValueChange = { v ->
                 durationMin = v.toInt().coerceIn(FclTempOverrideSettings.MIN_DURATION_MIN, FclTempOverrideSettings.MAX_DURATION_MIN)
-                // Vertragingen mogen nooit voorbij de (mogelijk net verkorte) duur wijzen.
-                portionDelays = portionDelays.map { it.coerceIn(0, durationMin) }
             },
             valueRange = FclTempOverrideSettings.MIN_DURATION_MIN.toFloat()..FclTempOverrideSettings.MAX_DURATION_MIN.toFloat(),
             step = 30f
@@ -678,75 +613,28 @@ private fun PresetEditor(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
-        Text("Aantal porties", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            (1..FclTempOverrideSettings.MAX_PORTION_COUNT).forEach { n ->
-                FilterChip(
-                    selected = portionCount == n,
-                    onClick = { portionCount = n },
-                    label = { Text("$n") },
-                    colors = FilterChipDefaults.filterChipColors()
-                )
-            }
-        }
-
-        for (i in 0 until portionCount) {
-            Divider(modifier = Modifier.padding(vertical = 2.dp))
-            Text("Portie ${i + 1}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
-
-            val amount = portionAmounts.getOrElse(i) { 0.0 }
-            Text(
-                "Hoeveelheid: ${"%+.2f".format(amount)} E",
-                style = MaterialTheme.typography.bodySmall,
-                color = if (amount < 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            StepperSlider(
-                value = amount.toFloat(),
-                onValueChange = { v ->
-                    portionAmounts = portionAmounts.toMutableList().also {
-                        while (it.size <= i) it.add(0.0)
-                        it[i] = v.toDouble().coerceIn(FclTempOverrideSettings.MIN_EXTRA_INSULIN_U, FclTempOverrideSettings.MAX_EXTRA_INSULIN_U)
-                    }
-                },
-                valueRange = FclTempOverrideSettings.MIN_EXTRA_INSULIN_U.toFloat()..FclTempOverrideSettings.MAX_EXTRA_INSULIN_U.toFloat(),
-                step = amountStepF
-            )
-
-            val delayMin = portionDelays.getOrElse(i) { 0 }
-            Text(
-                "Vertraging: $delayMin min na start",
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = FontWeight.Medium
-            )
-            StepperSlider(
-                value = delayMin.toFloat(),
-                onValueChange = { v ->
-                    portionDelays = portionDelays.toMutableList().also {
-                        while (it.size <= i) it.add(0)
-                        it[i] = v.toInt().coerceIn(0, durationMin)
-                    }
-                },
-                valueRange = 0f..durationMin.toFloat(),
-                step = FclTempOverrideSettings.PORTION_DELAY_STEP_MIN.toFloat()
-            )
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(
-                    checked = portionAlways.getOrElse(i) { false },
-                    onCheckedChange = { checked ->
-                        portionAlways = portionAlways.toMutableList().also {
-                            while (it.size <= i) it.add(false)
-                            it[i] = checked
-                        }
-                    }
-                )
-                Text(
-                    "Altijd geven op dit tijdstip (ook als de BG daalt; alleen uitgesteld bij BG onder " +
-                        "${"%.1f".format(FclTempOverrideSettings.ALWAYS_GIVE_MIN_BG_MMOL)})",
-                    style = MaterialTheme.typography.bodySmall
-                )
-            }
-        }
+        Text(
+            "Maximale extra dosis: ${"%+.1f".format(maxExtra)} E",
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+            color = if (maxExtra < 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+        )
+        StepperSlider(
+            value = maxExtra.toFloat(),
+            onValueChange = { v ->
+                maxExtra = (round(v / FclTempOverrideSettings.MAX_EXTRA_STEP_U.toFloat()) * FclTempOverrideSettings.MAX_EXTRA_STEP_U.toFloat()).toDouble()
+                    .coerceIn(FclTempOverrideSettings.MIN_MAX_EXTRA_U, FclTempOverrideSettings.MAX_MAX_EXTRA_U)
+            },
+            valueRange = FclTempOverrideSettings.MIN_MAX_EXTRA_U.toFloat()..FclTempOverrideSettings.MAX_MAX_EXTRA_U.toFloat(),
+            step = FclTempOverrideSettings.MAX_EXTRA_STEP_U.toFloat()
+        )
+        Text(
+            "Het systeem geeft dit zelf: zo vroeg mogelijk zo veel als de stijging nodig heeft, en het stopt snel als " +
+                "de stijging afvlakt. De extra insuline van het percentage telt hier ook in mee. Negatief = minder " +
+                "insuline (bijv. sport), dat wordt gelijkmatig in 45 minuten afgetrokken.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
@@ -756,10 +644,7 @@ private fun PresetEditor(
                             name = name.ifBlank { preset.name },
                             percentage = pct,
                             durationMinutes = durationMin,
-                            portionCount = portionCount,
-                            portionAmountsU = portionAmounts,
-                            portionDelaysMin = portionDelays,
-                            portionAlwaysGive = portionAlways,
+                            maxExtraU = maxExtra,
                             note = note.trim(),
                             targetShiftMmol = targetShift
                         )

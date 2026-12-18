@@ -36,6 +36,6 @@ class DoseCutExplainTest {
     fun `the groups do not overlap`() {
         // A layer in two groups would silently take the first sentence. Count the names to catch that.
         val names = DoseCutExplain.knownLayers()
-        assertThat(names.size).isEqualTo(46)
+        assertThat(names.size).isEqualTo(47)
     }
 }

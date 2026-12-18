@@ -163,7 +163,7 @@ object FclTempOverrideSettings {
             .remove(KEY_ACTIVE_PORTIONS_JSON)
             .remove(KEY_ACTIVE_EXTRA_START_MS)
             .remove(KEY_ACTIVE_EXTRA_IS_POSITIVE)
-            .remove(KEY_LOW_COMMIT_STREAK_START_MS)
+            .remove(KEY_ACTIVE_POOL_MAX_U)
             .remove(KEY_PORTION_DELIVERY_LOG_JSON)
             .remove(KEY_TARGET_SHIFT)
             .putBoolean(KEY_PAUSED, false)
@@ -266,6 +266,10 @@ object FclTempOverrideSettings {
     // juist gewenst is omdat hoge IOB tijdens inspanning bijna altijd tot
     // een hypo leidt).
     //
+    // 17/12/2026: HERONTWERP. De porties met een vaste vertraging zijn vervangen door ÉÉN pool (maxExtraU), zie
+    // OverridePool. De tekst hieronder over porties met een eigen vertraging, "altijd geven" en de afbouw na 20 minuten
+    // lage commit is dus achterhaald. Blijven gelden: retry met restant, erosie in de tijd en pauzeren.
+    //
     // ONTWERPKEUZES (uit het gesprek, 24/09/2026):
     // - 3 vaste, hernoembare presets (slot 0/1/2). Elk preset combineert het
     //   BESTAANDE percentage+duur-mechanisme (hierboven, ongewijzigd) MET
@@ -360,7 +364,6 @@ object FclTempOverrideSettings {
     private const val KEY_ACTIVE_PORTIONS_JSON = "active_portions_json"
     private const val KEY_ACTIVE_EXTRA_START_MS = "active_extra_start_ms"
     private const val KEY_ACTIVE_EXTRA_IS_POSITIVE = "active_extra_is_positive"
-    private const val KEY_LOW_COMMIT_STREAK_START_MS = "low_commit_streak_start_ms"
     private const val KEY_PAUSED = "paused"
     private const val KEY_PAUSE_STARTED_MS = "pause_started_ms"
     /** 27/09/2026 (de gebruiker — sterkte-balk op de BG-grafiek): logje van afleveringsmomenten, zie [PortionDelivery]. */
@@ -370,17 +373,14 @@ object FclTempOverrideSettings {
     const val MAX_PRESETS = 5
     private const val KEY_NEXT_PRESET_ID = "next_preset_id"
     private const val KEY_PRESETS_LIST_MIGRATED = "presets_list_migrated_v148"
-    const val MAX_PORTION_COUNT = 3
-    /** Instelbereik extra insuline per portie: -5..+5 E, in stappen van 0,05 E (slider-stap). */
-    const val MIN_EXTRA_INSULIN_U = -5.0
-    const val MAX_EXTRA_INSULIN_U = 5.0
-    const val EXTRA_INSULIN_STEP_U = 0.05
-    /** Vertraging per portie: 0 minuten tot de ingestelde duur van de override, in stappen van 5 minuten. */
-    const val PORTION_DELAY_STEP_MIN = 5
-    /** commitFraction onder deze waarde telt als "algoritme ziet zelf geen aanleiding". */
-    const val LOW_COMMIT_THRESHOLD = 0.20
-    /** Zo lang moet commitFraction onafgebroken laag blijven vóór de resterende positieve porties vervallen. */
-    const val LOW_COMMIT_TAPER_MINUTES = 20
+    /**
+     * 17/12/2026: a preset has ONE pool of extra insulin (maximum extra dose, U) instead of fixed portions with a delay.
+     * The system decides itself when to give it, see [OverridePool]. Negative = less insulin (for sport).
+     */
+    const val MIN_MAX_EXTRA_U = -5.0
+    const val MAX_MAX_EXTRA_U = 10.0
+    const val MAX_EXTRA_STEP_U = 0.5
+    private const val KEY_ACTIVE_POOL_MAX_U = "active_pool_max_u"
     /** Op dit punt (fractie van de OVERRIDE-duur) begint het |remainingU|-plafond van een portie te eroderen — bewust eerder dan TAPER_START_FRACTION (75%), zie kdoc hierboven. */
     private const val PORTION_TAPER_START_FRACTION = 0.50
     /** Onder dit bedrag (E) telt een portie als volledig afgehandeld — voorkomt oneindig kleine restjes door afrondingsverschillen. */
@@ -401,13 +401,6 @@ object FclTempOverrideSettings {
         val delayMinutes: Int,
         val amountU: Double,
         val remainingU: Double = amountU,
-        /**
-         * 04/10/2026 (de gebruiker): true = "altijd geven". Deze portie wordt op de ingestelde tijd
-         * gegeven, ook als de BG daalt of het algoritme zelf geen aanleiding ziet. Hij vervalt nooit
-         * door de afbouwregel en de down-trend-gate houdt hem niet tegen. Alleen een echte lage BG
-         * (zie ALWAYS_GIVE_MIN_BG_MMOL) stelt hem uit.
-         */
-        val alwaysGive: Boolean = false,
         /** Totaal al echt gegeven van deze portie (zelfde teken als amountU). Voor de status-UI: onderscheid "gegeven" en "vervallen". */
         val deliveredU: Double = 0.0,
         /**
@@ -420,45 +413,24 @@ object FclTempOverrideSettings {
     )
 
     /** Eén concreet verzoek om nu, dit cyclus, requestU bij commandedDose op te tellen — dit IS de (eventueel al door erodeOutstandingPortions() verlaagde) remainingU van de betreffende portie op het moment van de aanvraag, zie nextDuePortionRequest(). */
-    data class PortionRequest(val portionId: Int, val requestU: Double, val alwaysGive: Boolean = false)
+    data class PortionRequest(val portionId: Int, val requestU: Double)
 
     /**
-     * Een "altijd geven"-portie wordt uitgesteld (niet geschrapt) zolang de BG onder deze waarde zit.
-     * Dit is de enige rem op zo'n portie: een prebolus bij een BG onder 4,0 is niet veilig.
-     */
-    const val ALWAYS_GIVE_MIN_BG_MMOL = 4.0
-
-    /**
-     * Zo lang na de start van een preset telt de afbouwregel (commit laag) nog niet mee. Een preset
-     * die voor de maaltijd wordt gestart, moet kunnen wachten tot de stijging begint.
-     */
-    const val LOW_COMMIT_GRACE_MINUTES = 45
-
-    /**
-     * Eén door de gebruiker benoemd en ingesteld preset (vast slot 0/1/2).
-     * portionAmountsU/portionDelaysMin staan altijd op volle lengte
-     * (MAX_PORTION_COUNT) zodat de editor-UI voor elke slot-positie een
-     * stabiele slider-waarde heeft — alleen de eerste [portionCount]
-     * elementen worden bij start daadwerkelijk gebruikt/afgeleverd.
+     * Eén door de gebruiker benoemd en ingesteld preset. Sinds 17/12/2026 heeft een preset vier getallen: percentage,
+     * duur, doelverschuiving en [maxExtraU], de maximale extra dosis. Het systeem bepaalt zelf wanneer die wordt gegeven.
      */
     data class OverridePreset(
         val id: Int,
         val name: String,
         val percentage: Int = DEFAULT_PCT,
         val durationMinutes: Int = DEFAULT_DURATION_MIN,
-        val portionCount: Int = 1,
-        val portionAmountsU: List<Double> = List(MAX_PORTION_COUNT) { 0.0 },
-        val portionDelaysMin: List<Int> = List(MAX_PORTION_COUNT) { 0 },
-        /** Per portie: "altijd geven" (standaard uit), zie [OverridePortion.alwaysGive]. */
-        val portionAlwaysGive: List<Boolean> = List(MAX_PORTION_COUNT) { false },
+        /** Maximum extra insulin (U) of the whole override, in one pool. 0 = no pool. See [OverridePool]. */
+        val maxExtraU: Double = 0.0,
         /** Vrije tekstregel onder de preset-knop (extra uitleg voor de gebruiker). Mag leeg zijn. */
         val note: String = "",
         /** v148: shift of the target in mmol/L while the preset runs (fades out like the percentage). 0 = no shift. */
         val targetShiftMmol: Double = 0.0
-    ) {
-        /** Som van de daadwerkelijk actieve (eerste [portionCount]) porties — voor UI-samenvatting en het teken (+/-). */
-        val totalExtraInsulinU: Double get() = portionAmountsU.take(portionCount).sum()
-    }
+    )
 
     private fun defaultPreset(id: Int): OverridePreset =
         OverridePreset(id = id, name = "Preset ${id + 1}")
@@ -482,46 +454,37 @@ object FclTempOverrideSettings {
         preset.percentage != DEFAULT_PCT ||
             preset.durationMinutes != DEFAULT_DURATION_MIN ||
             preset.targetShiftMmol != 0.0 ||
-            preset.portionAmountsU.take(preset.portionCount).any { it != 0.0 }
+            preset.maxExtraU != 0.0
 
     private fun OverridePreset.toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("name", name)
         put("percentage", percentage)
         put("durationMinutes", durationMinutes)
-        put("portionCount", portionCount)
-        put("portionAmountsU", JSONArray(portionAmountsU))
-        put("portionDelaysMin", JSONArray(portionDelaysMin))
-        put("portionAlwaysGive", JSONArray(portionAlwaysGive))
+        put("maxExtraU", maxExtraU)
         put("note", note)
         put("targetShiftMmol", targetShiftMmol)
     }
 
+    /**
+     * A preset from before 17/12/2026 has fixed portions (portionCount, portionAmountsU). Its maximum extra dose is
+     * the sum of the portions that were in use. The old delays and "always give" flags are dropped.
+     */
+    private fun legacyMaxExtraU(obj: JSONObject): Double {
+        val count = obj.optInt("portionCount", 1).coerceIn(1, 3)
+        val amounts = obj.optJSONArray("portionAmountsU") ?: return 0.0
+        return (0 until minOf(count, amounts.length())).sumOf { amounts.optDouble(it, 0.0) }
+    }
+
     private fun presetFromJson(obj: JSONObject, fallbackId: Int): OverridePreset {
         val id = obj.optInt("id", fallbackId)
-        fun intList(key: String): List<Int> {
-            val arr = obj.optJSONArray(key) ?: return List(MAX_PORTION_COUNT) { 0 }
-            val vals = (0 until arr.length()).map { arr.optInt(it, 0) }
-            return if (vals.size >= MAX_PORTION_COUNT) vals.take(MAX_PORTION_COUNT)
-            else vals + List(MAX_PORTION_COUNT - vals.size) { 0 }
-        }
-        fun doubleList(key: String): List<Double> {
-            val arr = obj.optJSONArray(key) ?: return List(MAX_PORTION_COUNT) { 0.0 }
-            val vals = (0 until arr.length()).map { arr.optDouble(it, 0.0) }
-            return if (vals.size >= MAX_PORTION_COUNT) vals.take(MAX_PORTION_COUNT)
-            else vals + List(MAX_PORTION_COUNT - vals.size) { 0.0 }
-        }
+        val maxExtra = if (obj.has("maxExtraU")) obj.optDouble("maxExtraU", 0.0) else legacyMaxExtraU(obj)
         return OverridePreset(
             id = id,
             name = obj.optString("name", "Preset ${id + 1}"),
             percentage = obj.optInt("percentage", DEFAULT_PCT).coerceIn(MIN_PCT, MAX_PCT),
             durationMinutes = obj.optInt("durationMinutes", DEFAULT_DURATION_MIN).coerceIn(MIN_DURATION_MIN, MAX_DURATION_MIN),
-            portionCount = obj.optInt("portionCount", 1).coerceIn(1, MAX_PORTION_COUNT),
-            portionAmountsU = doubleList("portionAmountsU").map { it.coerceIn(MIN_EXTRA_INSULIN_U, MAX_EXTRA_INSULIN_U) },
-            portionDelaysMin = intList("portionDelaysMin").map { it.coerceAtLeast(0) },
-            portionAlwaysGive = (0 until MAX_PORTION_COUNT).map { i ->
-                obj.optJSONArray("portionAlwaysGive")?.optBoolean(i, false) ?: false
-            },
+            maxExtraU = maxExtra.coerceIn(MIN_MAX_EXTRA_U, MAX_MAX_EXTRA_U),
             note = obj.optString("note", ""),
             targetShiftMmol = obj.optDouble("targetShiftMmol", 0.0)
                 .coerceIn(MIN_TARGET_SHIFT_MMOL, MAX_TARGET_SHIFT_MMOL)
@@ -588,26 +551,17 @@ object FclTempOverrideSettings {
 
     /**
      * Start een override VANUIT een preset: het bestaande percentage/duur-
-     * mechanisme (start() hierboven, ongewijzigd) PLUS, voor elke van de
-     * eerste [OverridePreset.portionCount] porties met een amountU != 0,
-     * een geplande portie op zijn eigen, apart ingestelde vertraging.
-     * Porties op exact 0 E worden niet ingepland (niets om af te leveren).
+     * mechanisme (start() hierboven, ongewijzigd) PLUS, als [OverridePreset.maxExtraU] niet 0 is,
+     * één pool met extra insuline (id 0). De pool wordt per cyclus door [OverridePool] vrijgegeven.
      */
     fun startWithPreset(context: Context, preset: OverridePreset, nowMs: Long) {
         start(context, preset.percentage, preset.durationMinutes)
 
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs.edit().putFloat(KEY_TARGET_SHIFT, preset.targetShiftMmol.toFloat()).apply()
-        val portions = (0 until preset.portionCount)
-            .map { i ->
-                OverridePortion(
-                    id = i,
-                    delayMinutes = preset.portionDelaysMin.getOrElse(i) { 0 },
-                    amountU = preset.portionAmountsU.getOrElse(i) { 0.0 },
-                    alwaysGive = preset.portionAlwaysGive.getOrElse(i) { false }
-                )
-            }
-            .filter { it.amountU != 0.0 }
+        val portions = if (preset.maxExtraU != 0.0) {
+            listOf(OverridePortion(id = 0, delayMinutes = 0, amountU = preset.maxExtraU))
+        } else emptyList()
 
         if (portions.isEmpty()) {
             prefs.edit()
@@ -615,7 +569,7 @@ object FclTempOverrideSettings {
                 .remove(KEY_ACTIVE_PORTIONS_JSON)
                 .remove(KEY_ACTIVE_EXTRA_START_MS)
                 .remove(KEY_ACTIVE_EXTRA_IS_POSITIVE)
-                .remove(KEY_LOW_COMMIT_STREAK_START_MS)
+                .remove(KEY_ACTIVE_POOL_MAX_U)
                 .putBoolean(KEY_PAUSED, false)
                 .apply()
             return
@@ -629,7 +583,6 @@ object FclTempOverrideSettings {
                     put("delayMinutes", p.delayMinutes)
                     put("amountU", p.amountU)
                     put("remainingU", p.remainingU)
-                    put("alwaysGive", p.alwaysGive)
                     put("deliveredU", p.deliveredU)
                     put("firstDeliveredAtMs", p.firstDeliveredAtMs)
                     put("lastDeliveredAtMs", p.lastDeliveredAtMs)
@@ -641,7 +594,7 @@ object FclTempOverrideSettings {
             .putString(KEY_ACTIVE_PORTIONS_JSON, arr.toString())
             .putLong(KEY_ACTIVE_EXTRA_START_MS, nowMs)
             .putBoolean(KEY_ACTIVE_EXTRA_IS_POSITIVE, portions.sumOf { it.amountU } > 0.0)
-            .remove(KEY_LOW_COMMIT_STREAK_START_MS)
+            .putFloat(KEY_ACTIVE_POOL_MAX_U, preset.maxExtraU.toFloat())
             .putBoolean(KEY_PAUSED, false)
             .apply()
     }
@@ -673,7 +626,6 @@ object FclTempOverrideSettings {
                     // schema dat al liep tijdens de update niet ineens dubbel afgeleverd wordt.
                     remainingU = if (obj.has("remainingU")) obj.optDouble("remainingU", amountU)
                         else if (obj.optBoolean("delivered", false)) 0.0 else amountU,
-                    alwaysGive = obj.optBoolean("alwaysGive", false),
                     // Oud schema zonder deliveredU: wat niet meer open staat telt als gegeven.
                     deliveredU = if (obj.has("deliveredU")) obj.optDouble("deliveredU", 0.0)
                         else amountU - (if (obj.has("remainingU")) obj.optDouble("remainingU", amountU) else amountU),
@@ -688,13 +640,8 @@ object FclTempOverrideSettings {
     }
 
     /** Publieke, alleen-lezen kijk op het actieve portie-schema — voor de status-UI (welke zijn al gegeven, welke nog niet). */
-    fun activePortionsSnapshot(context: Context): List<OverridePortion> = getActivePortions(context)
-
-    /** Starttijd (ms) van het actieve portie-schema, of null als er geen actief schema is. Voor het tonen van geplande kloktijden in de status-UI. */
-    fun activeExtraStartMs(context: Context): Long? {
-        val ms = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_ACTIVE_EXTRA_START_MS, 0L)
-        return if (ms > 0L) ms else null
-    }
+    fun activePortionsSnapshot(context: Context): List<OverridePortion> =
+        if (isActiveRaw(context)) getActivePortions(context) else emptyList()
 
     private fun saveActivePortions(context: Context, portions: List<OverridePortion>) {
         val arr = JSONArray()
@@ -705,7 +652,6 @@ object FclTempOverrideSettings {
                     put("delayMinutes", p.delayMinutes)
                     put("amountU", p.amountU)
                     put("remainingU", p.remainingU)
-                    put("alwaysGive", p.alwaysGive)
                     put("deliveredU", p.deliveredU)
                     put("firstDeliveredAtMs", p.firstDeliveredAtMs)
                     put("lastDeliveredAtMs", p.lastDeliveredAtMs)
@@ -789,7 +735,7 @@ object FclTempOverrideSettings {
             .filter { it.remainingU != 0.0 }
             .filter { nowMs - startMs >= it.delayMinutes * 60_000L }
             .minByOrNull { it.delayMinutes } ?: return null
-        return PortionRequest(portionId = due.id, requestU = due.remainingU, alwaysGive = due.alwaysGive)
+        return PortionRequest(portionId = due.id, requestU = due.remainingU)
     }
 
     /**
@@ -860,54 +806,34 @@ object FclTempOverrideSettings {
     fun hasPendingPortions(context: Context): Boolean =
         getActivePortions(context).any { it.remainingU != 0.0 }
 
-    /** True als er nog een openstaande portie is die NIET "altijd geven" is — alleen die kan door de afbouwregel vervallen. */
-    fun hasPendingAdaptivePortions(context: Context): Boolean =
-        getActivePortions(context).any { it.remainingU != 0.0 && !it.alwaysGive }
+    /** Maximum of the pool of the running override (U, signed), or 0 when there is no pool. */
+    fun poolMaxU(context: Context): Double =
+        if (!isActiveRaw(context)) 0.0
+        else context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getFloat(KEY_ACTIVE_POOL_MAX_U, 0f).toDouble()
+
+    /** What is left in the pool (U, same sign as the maximum), or 0 when there is no pool. */
+    fun poolRemainingU(context: Context): Double =
+        if (poolMaxU(context) == 0.0) 0.0 else getActivePortions(context).firstOrNull { it.id == 0 }?.remainingU ?: 0.0
+
+    /**
+     * The strength (for example 150%) gives extra insulin too. That part comes out of the same pool, so the total extra
+     * insulin cannot be more than the maximum. [extraU] is positive. Only a positive pool is charged.
+     */
+    fun chargePool(context: Context, extraU: Double) {
+        if (extraU <= 0.0 || poolMaxU(context) <= 0.0) return
+        val updated = getActivePortions(context).map { p ->
+            if (p.id != 0) p else {
+                val left = (p.remainingU - extraU).coerceAtLeast(0.0)
+                p.copy(remainingU = if (left < PORTION_EPS_U) 0.0 else left, deliveredU = p.deliveredU + minOf(extraU, p.remainingU))
+            }
+        }
+        saveActivePortions(context, updated)
+    }
 
     /** True als de SOM van het actieve schema (indien aanwezig) POSITIEF is — alleen dan geldt de afbouw hieronder. */
     fun isActiveExtraPositive(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_ACTIVE_EXTRA_IS_POSITIVE, false)
-
-    /**
-     * Alleen relevant/aan te roepen bij een POSITIEF actief schema (zie
-     * isActiveExtraPositive) — NOOIT bij een percentage<100% of een
-     * negatief/nul-schema, zie de kdoc bovenaan dit blok. Houdt bij hoe
-     * lang commitFraction al onafgebroken onder LOW_COMMIT_THRESHOLD zit;
-     * geeft true zodra dat LOW_COMMIT_TAPER_MINUTES aaneengesloten heeft
-     * geduurd — de aanroeper laat dan de resterende porties vervallen via
-     * cancelRemainingPortions().
-     */
-    fun recordCommitAndShouldTaper(context: Context, commitFraction: Double, nowMs: Long): Boolean {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        // 04/10/2026: de eerste LOW_COMMIT_GRACE_MINUTES na de start telt de afbouw nog niet mee.
-        // Een preset die voor de maaltijd wordt gestart (BG nog vlak of dalend) kreeg zo na 20 min
-        // al al zijn porties geschrapt voordat de stijging begon.
-        val extraStartMs = prefs.getLong(KEY_ACTIVE_EXTRA_START_MS, 0L)
-        if (extraStartMs > 0L && nowMs - extraStartMs < LOW_COMMIT_GRACE_MINUTES * 60_000L) return false
-        if (commitFraction >= LOW_COMMIT_THRESHOLD) {
-            if (prefs.contains(KEY_LOW_COMMIT_STREAK_START_MS)) {
-                prefs.edit().remove(KEY_LOW_COMMIT_STREAK_START_MS).apply()
-            }
-            return false
-        }
-        val streakStart = prefs.getLong(KEY_LOW_COMMIT_STREAK_START_MS, 0L)
-        if (streakStart <= 0L) {
-            prefs.edit().putLong(KEY_LOW_COMMIT_STREAK_START_MS, nowMs).apply()
-            return false
-        }
-        return (nowMs - streakStart) >= LOW_COMMIT_TAPER_MINUTES * 60_000L
-    }
-
-    /** Laat alle nog openstaande porties vervallen (afbouw-trigger, alleen voor positieve schema's — zie kdoc bovenaan dit blok). */
-    fun cancelRemainingPortions(context: Context) {
-        val remaining = getActivePortions(context).map { if (it.remainingU != 0.0 && !it.alwaysGive) it.copy(remainingU = 0.0) else it }
-        saveActivePortions(context, remaining)
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .remove(KEY_LOW_COMMIT_STREAK_START_MS)
-            .apply()
-    }
 
     // ── Pauzeren/hervatten (24/09/2026, de gebruiker) ──────────────────────
     // Zie kdoc bovenaan dit blok voor de precieze semantiek: pauzeren

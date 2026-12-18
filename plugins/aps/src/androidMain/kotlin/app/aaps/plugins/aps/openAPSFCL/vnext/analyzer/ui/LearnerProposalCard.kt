@@ -18,9 +18,23 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import app.aaps.plugins.aps.R
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.FclLearnerApplier
+import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.FclLearnerUitleg
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.FclLearnerPendingProposal
+
+private fun paramLabel(param: FclLearnerUitleg.Param): Int = when (param) {
+    FclLearnerUitleg.Param.D -> R.string.fcl_learner_p_d
+    FclLearnerUitleg.Param.F -> R.string.fcl_learner_p_f
+    FclLearnerUitleg.Param.V_EXTRA -> R.string.fcl_learner_p_vextra
+    FclLearnerUitleg.Param.WMD -> R.string.fcl_learner_p_wmd
+    FclLearnerUitleg.Param.WFF -> R.string.fcl_learner_p_wff
+    FclLearnerUitleg.Param.EB -> R.string.fcl_learner_p_eb
+    FclLearnerUitleg.Param.PEAK_BIAS -> R.string.fcl_learner_p_peakbias
+    FclLearnerUitleg.Param.LCD -> R.string.fcl_learner_p_lcd
+}
 
 /**
  * LearnerProposalCard (10/07/2026) — toont het openstaande MANUAL-
@@ -64,6 +78,20 @@ fun LearnerProposalCard(context: Context) {
                 app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.FclLearnerUitleg.fRichting(p.oldF, p.f),
                 style = MaterialTheme.typography.bodyMedium
             )
+            // 18/12/2026: show what changes (was -> becomes), with a short meaning per value.
+            val changes = FclLearnerUitleg.changes(p, FclLearnerPendingProposal.loadLastApplied(context))
+            Text(stringResource(R.string.fcl_learner_changes_title), style = MaterialTheme.typography.labelLarge)
+            if (changes.isEmpty()) {
+                Text(stringResource(R.string.fcl_learner_changes_none), style = MaterialTheme.typography.bodySmall)
+            }
+            changes.forEach { c ->
+                val label = stringResource(paramLabel(c.param))
+                Text(
+                    if (c.was == null) stringResource(R.string.fcl_learner_change_new, label, "%.2f".format(c.now))
+                    else stringResource(R.string.fcl_learner_change_line, label, "%.2f".format(c.was), "%.2f".format(c.now)),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
             // Technische details, klein en ondergeschikt — voor wie het precies wil weten.
             Text(
                 "D=${"%.3f".format(p.d)}  F=${"%.3f".format(p.f)}  vExtra=${"%.2f".format(p.vExtra)}  " +

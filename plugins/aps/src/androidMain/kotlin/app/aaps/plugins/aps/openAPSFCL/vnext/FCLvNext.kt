@@ -6578,6 +6578,9 @@ class FCLvNext(
     private var ovrEpisodeKey: Long = 0L
     private var ovrPeakDelta5m: Double = 0.0
     private var ovrPortionDeliveredU: Double = 0.0
+    /** 17/12/2026: extra insulin (U) that the strength gave this cycle, and the dose after it. Charged to the pool at settle. */
+    private var ovrMulSurplusThisCycle: Double = 0.0
+    private var ovrMulDoseAfterThisCycle: Double = 0.0
     private var ovrCeilArmedAt: DateTime? = null
     private var ovrCeilIobU: Double = 0.0
 
@@ -9903,14 +9906,25 @@ class FCLvNext(
                 // grote maaltijd blijft onbeperkt. Nooit onder de kleinste commit.
                 val commitPeakCapU = EarlyBoostCap.capU(peak.predictedPeak, ctx.input.targetBG, ctx.input.effectiveISF)
                 val commitPeakCapWeight = EarlyBoostCap.capWeight(peak.predictedPeak)
-                val committedDoseBeforeCoverBrake = EarlyBoostCap.cappedTarget(
+                val committedDoseAfterPeakCap = EarlyBoostCap.cappedTarget(
                     committedDoseBeforePeakCap, commitPeakCapU, commitPeakCapWeight, config.minCommitDose
                 )
-                doseCutTrace.mark("COMMIT_PEAK_CAP", committedDoseBeforeCoverBrake)
-                if (committedDoseBeforeCoverBrake < committedDoseBeforePeakCap - 0.005) {
+                doseCutTrace.mark("COMMIT_PEAK_CAP", committedDoseAfterPeakCap)
+                // 17/12/2026: at night a rise with a low consistency is probably a sensor error. Smooth cut.
+                val nightSpikeFactor = NightSpikeGuard.factor(ctx.consistency, ctx.input.nightTransitionFraction)
+                val committedDoseBeforeCoverBrake = committedDoseAfterPeakCap * nightSpikeFactor
+                doseCutTrace.mark("COMMIT_NIGHT_NOISE", committedDoseBeforeCoverBrake)
+                if (nightSpikeFactor < 0.99 && committedDoseAfterPeakCap > 0.0) {
+                    status.append(
+                        "COMMIT-NACHTRUIS: ×${"%.2f".format(nightSpikeFactor)} " +
+                            "(consistentie ${"%.2f".format(ctx.consistency)}) " +
+                            "${"%.2f".format(committedDoseAfterPeakCap)}→${"%.2f".format(committedDoseBeforeCoverBrake)}U\n"
+                    )
+                }
+                if (committedDoseAfterPeakCap < committedDoseBeforePeakCap - 0.005) {
                     status.append(
                         "COMMIT-PIEKPLAFOND: ${"%.2f".format(committedDoseBeforePeakCap)}→" +
-                            "${"%.2f".format(committedDoseBeforeCoverBrake)}U " +
+                            "${"%.2f".format(committedDoseAfterPeakCap)}U " +
                             "(voorspelde piek ${"%.1f".format(peak.predictedPeak)}, plafond ${"%.2f".format(commitPeakCapU)}U, " +
                             "gewicht ${"%.2f".format(commitPeakCapWeight)})\n"
                     )
@@ -11032,6 +11046,68 @@ class FCLvNext(
      * holds the IOB of 90 minutes ago.
      */
     private fun nightHang(input: FCLvNextInput, nowMs: Long): NightHang {
+        // The memory is filled once per cycle: a second call in the same cycle (day plateau card) gets the same answer.
+        val memo = nightHangMemo
+        if (memo != null && nightHangMemoAtMs == nowMs) return memo
+        val result = nightHangCalc(input, nowMs)
+        nightHangMemo = result
+        nightHangMemoAtMs = nowMs
+        return result
+    }
+
+    private val dayPlateauReleases = ArrayDeque<HangRelease>()
+
+    /**
+     * Experiment DAY_PLATEAU (see DayPlateau): returns the dose with the extra part added. The extra part is the dose that the
+     * brakes let through x score x slider. Never in a commit cycle, never when a safety layer cut or the hypo check is active,
+     * never above the hourly budget of the night plateau card and never above the max SMB. The layers after this point still act.
+     */
+    private fun applyDayPlateau(
+        ctx: FCLvNextContext,
+        config: FCLvNextConfig,
+        input: FCLvNextInput,
+        now: DateTime,
+        status: StringBuilder,
+        doseIn: Double,
+        isFromCommit: Boolean,
+        hypoActive: Boolean
+    ): Double {
+        val slider = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.DAY_PLATEAU)
+        if (slider <= 0.0 || doseIn <= 0.0 || isFromCommit) return doseIn
+        val hang = nightHang(input, now.millis)
+        val score = DayPlateau.score(
+            hang.factor, ctx.recentSlope, ctx.input.bgNow, ctx.input.targetBG, ctx.input.currentIOB,
+            1.0 - input.nightTransitionFraction
+        )
+        if (score <= 0.0) return doseIn
+        val safetyCutU = doseCutTrace.cutBy(NightPlateau.SAFETY_LAYERS) + (if (hypoActive) 1.0 else 0.0)
+        while (dayPlateauReleases.isNotEmpty() && now.millis - dayPlateauReleases.first().tsMs > NightPlateau.BUDGET_WINDOW_MIN * 60_000L) {
+            dayPlateauReleases.removeFirst()
+        }
+        val budgetLeftU = NightPlateau.hangBudgetU(ctx.input.bgNow, ctx.input.targetBG, ctx.input.effectiveISF) -
+            dayPlateauReleases.sumOf { it.releasedU }
+        val roomU = (config.maxSMB - doseIn).coerceAtLeast(0.0)
+        val extraU = DayPlateau.extraDoseU(doseIn, score, slider, safetyCutU)
+            .coerceAtMost(budgetLeftU.coerceAtLeast(0.0)).coerceAtMost(roomU)
+        if (extraU < DayPlateau.MIN_STORE_U) return doseIn
+        dayPlateauReleases.addLast(HangRelease(now.millis, extraU))
+        val newDose = doseIn + extraU
+        status.append(
+            "DAG-PLATEAU: +${"%.2f".format(extraU)}U (${"%.2f".format(doseIn)}->${"%.2f".format(newDose)}U, " +
+                "score ${"%.2f".format(score)}, hang ${"%.2f".format(hang.factor)}, budget over ${"%.2f".format(budgetLeftU)}U)\n"
+        )
+        doseCutTrace.mark("DAY_PLATEAU", newDose)
+        try {
+            DayPlateau.addEvent(context, DayPlateau.Event(now.millis, score, extraU))
+        } catch (_: Exception) {
+        }
+        return newDose
+    }
+
+    private var nightHangMemo: NightHang? = null
+    private var nightHangMemoAtMs: Long = 0L
+
+    private fun nightHangCalc(input: FCLvNextInput, nowMs: Long): NightHang {
         val cycleHours = 5.0 / 60.0
         val given = input.realDeliveredBolusU +
             (input.realDeliveredBasalU - input.profileBasalUH * cycleHours).coerceAtLeast(0.0)
@@ -11620,6 +11696,13 @@ class FCLvNext(
             }
         }
 
+        // 17/12/2026: charge the extra insulin of the strength to the pool. Only the part that is still in the dose
+        // after the safety steps counts.
+        if (ovrMulSurplusThisCycle > 0.0 && ovrMulDoseAfterThisCycle > 0.0) {
+            val keptPart = (commandedDose / ovrMulDoseAfterThisCycle).coerceIn(0.0, 1.0)
+            FclTempOverrideSettings.chargePool(context, ovrMulSurplusThisCycle * keptPart)
+        }
+
         // Diagnostiek (11/09/2026, +portion/+pending/+preset 24/09/2026, herzien
         // ronde 3): pas hier — ná de afrekening hierboven — is bekend hoeveel
         // er DIT cyclus écht is afgeleverd, dus de logTempOverride()-aanroep
@@ -11643,7 +11726,7 @@ class FCLvNext(
 
     /**
      * Final safety gates, the last line of defence before delivery: down-trend gate, absolute safety cap,
-     * frozen BG guard and restart block. Also adds an "always give" preset portion after the down-trend gate.
+     * frozen BG guard and restart block.
      * Returns the new dose. Fills [portion] when a portion is added here.
      * Moved out of `getAdvice` without any change in behavior.
      */
@@ -11657,9 +11740,7 @@ class FCLvNext(
         status: StringBuilder,
         now: DateTime,
         doseIn: Double,
-        portionRequest: FclTempOverrideSettings.PortionRequest?,
-        portion: PortionState,
-        scaledPortion: (Double) -> Double
+        portion: PortionState
     ): Double {
         var commandedDose = doseIn
         if (downGate.locked && mealSignal.state == MealState.NONE) {
@@ -11693,33 +11774,7 @@ class FCLvNext(
             )
         }
 
-        // "Altijd geven"-portie (04/10/2026): op het ingestelde tijdstip erbij, ook als de BG daalt of
-        // de down-trend-gate de basisdosis op 0 zette. Enige uitzondering: BG onder
-        // ALWAYS_GIVE_MIN_BG_MMOL — dan wacht de portie (blijft open) tot de BG weer hoger is.
-        // 06/10/2026 (de gebruiker): ook wachten als de BG echt aan het dalen is (down-trend-gate, geen
-        // maaltijd). De portie blijft dan open tot de BG weer stijgt of de override vervalt.
         doseCutTrace.mark("DOWNTREND_PASS_END", commandedDose)
-        val alwaysGiveFalling = downGate.locked && mealSignal.state == MealState.NONE
-        if (portionRequest != null && portionRequest.alwaysGive) {
-            if (ctx.input.bgNow >= FclTempOverrideSettings.ALWAYS_GIVE_MIN_BG_MMOL && !alwaysGiveFalling) {
-                portion.beforeDose = commandedDose
-                portion.amount = scaledPortion(portionRequest.requestU)
-                portion.brakeCutU = portionRequest.requestU - portion.amount
-                portion.id = portionRequest.portionId
-                commandedDose = (commandedDose + portion.amount).coerceAtLeast(0.0)
-                status.append(
-                    "PRESET PORTIE ALTIJD-GEVEN AANVRAAG: ${"%+.2f".format(portion.amount)}U " +
-                        "(${"%.2f".format(portion.beforeDose)}→${"%.2f".format(commandedDose)}U, " +
-                        "portionId=${portion.id})\n"
-                )
-            } else {
-                status.append(
-                    "PRESET PORTIE ALTIJD-GEVEN WACHT: BG ${"%.1f".format(ctx.input.bgNow)} " +
-                        "(onder ${"%.1f".format(FclTempOverrideSettings.ALWAYS_GIVE_MIN_BG_MMOL)} mmol of dalend) — portie blijft open\n"
-                )
-            }
-        }
-
         // ─────────────────────────────────────────────
 
 
@@ -12333,6 +12388,8 @@ class FCLvNext(
                 }
             }
         }
+        // 17/12/2026, experiment DAY_PLATEAU: by day, a hanging BG gets a part of the dose that the brakes let through once more.
+        commandedDose = applyDayPlateau(ctx, config, input, now, status, commandedDose, commandedDoseIsFromCommit, logRow.hypoActive)
         // The CSV columns come from these events (merged at export), so the log row is not touched.
         if (nightPlateauStrength > 0.0 && (nightPlateau.weight > 0.001 || nightPlateau.locked || nightPlateauReleasedU > 0.005)) {
             NightPlateau.addEvent(
@@ -12907,6 +12964,8 @@ class FCLvNext(
     ): TempOverrideResult {
         var commandedDose = doseIn
         val tempOverrideStatus = FclTempOverrideSettings.status(context, now.millis)
+        ovrMulSurplusThisCycle = 0.0
+        ovrMulDoseAfterThisCycle = 0.0
 
         // ── Override-regels bij afvlakkende stijging (16/10/2026) — zie OVR_* constanten ──
         // Meting per maaltijd: hoogste recentDelta5m, afgeleverde portie, en het moment waarop de
@@ -12961,7 +13020,22 @@ class FCLvNext(
                     )
                 }
             }
+            // 17/12/2026: the extra insulin of the strength comes out of the same pool as the extra dose.
+            // When the pool is nearly empty the strength fades to 100%.
+            val poolMaxU = FclTempOverrideSettings.poolMaxU(context)
+            if (poolMaxU > 0.0) {
+                val mulBeforePool = ovrMul
+                ovrMul = OverridePool.multiplierKeep(ovrMul, FclTempOverrideSettings.poolRemainingU(context), poolMaxU)
+                if (ovrMul < mulBeforePool - 0.005) {
+                    status.append(
+                        "OVERRIDE POTJE: factor ${"%.0f".format(mulBeforePool * 100)}%→${"%.0f".format(ovrMul * 100)}% " +
+                            "(potje nog ${"%.2f".format(FclTempOverrideSettings.poolRemainingU(context))} van ${"%.2f".format(poolMaxU)}U)\n"
+                    )
+                }
+            }
+            ovrMulSurplusThisCycle = OverridePool.multiplierExtraU(commandedDose, ovrMul)
             commandedDose *= ovrMul
+            ovrMulDoseAfterThisCycle = commandedDose
             doseCutTrace.mark("TEMP_OVERRIDE", commandedDose)
             status.append(
                 "TEMP OVERRIDE: ${"%.2f".format(beforeTempOverride)}→${"%.2f".format(commandedDose)}U " +
@@ -13421,6 +13495,19 @@ class FCLvNext(
     }
 
     /**
+     * Sets the override values for the log at the start of a cycle from the real state of the override (17/12/2026).
+     * A cycle that stops early (HARD_STOP layers) never reaches the override step, and the log then said "not active"
+     * while the override was running. A member function on purpose: getAdvice must not get more local variables.
+     */
+    private fun resetTempOverrideLogState(nowMs: Long) {
+        val st = FclTempOverrideSettings.status(context, nowMs)
+        tempOverrideActiveThisCycle = st.active
+        tempOverrideTargetPctThisCycle = st.targetPct
+        tempOverrideEffectiveMulThisCycle = st.effectiveMul
+        tempOverrideRemainingMinThisCycle = st.remainingMinutes
+    }
+
+    /**
      * Experiment "cover decay" (15/11/2026): scale (0 to 1) for the depth of the "turn" (omslag). 1 = no change.
      * When the BG is far above target, still rises and the IOB cover is low, a rise that only slows down is not
      * treated as a turn. See [CoverDecay.omslagScale]. Strength 0 (the default) and no personal reference give 1.0.
@@ -13477,10 +13564,8 @@ class FCLvNext(
         projectedMinNoInsulinThisCycle = -1.0
         newMealWeightThisCycle = 0.0
         newMealAdvanceShareThisCycle = 0.0
-        tempOverrideActiveThisCycle = false
-        tempOverrideTargetPctThisCycle = 100
-        tempOverrideEffectiveMulThisCycle = 1.0
-        tempOverrideRemainingMinThisCycle = -1
+        // 17/12/2026: log the real state of the override from the start (see the helper).
+        resetTempOverrideLogState(System.currentTimeMillis())
         tempOverridePortionAmountThisCycle = 0.0
         tempOverridePendingExtraThisCycle = 0.0
         tempOverridePresetNameThisCycle = null
@@ -14351,17 +14436,24 @@ class FCLvNext(
             }
         }
 
-        val portionRequest = FclTempOverrideSettings.nextDuePortionRequest(context, now.millis)
+        // 17/12/2026: the request is a part of the pool, chosen from the BG course (see OverridePool).
+        val poolRequest = FclTempOverrideSettings.nextDuePortionRequest(context, now.millis)
+        val portionRequest = poolRequest?.let { req ->
+            val poolMaxU = FclTempOverrideSettings.poolMaxU(context)
+            val partU = if (req.requestU > 0.0) {
+                OverridePool.requestU(req.requestU, ctx.recentDelta5m, ovrPeakDelta5m, ovrIobCover)
+            } else {
+                OverridePool.negativeRequestU(req.requestU, poolMaxU)
+            }
+            if (partU == 0.0) null else req.copy(requestU = partU)
+        }
         val portion = PortionState()
-        // 04/10/2026 (de gebruiker): een "altijd geven"-portie wordt NIET hier opgeteld maar pas
-        // NA de down-trend-gate hieronder, zodat die gate hem niet op 0 zet. De absolute cap en de
-        // herstart-blokkade gelden nog wel (veiligheid); een restant blijft dan open voor de volgende cyclus.
         // 5/11/2026 (de gebruiker): na een diepe, recente lage BG gaat een deel van de override-portie niet door.
         // Het restant blijft openstaan en komt in een volgende cyclus opnieuw, als de lage BG ouder is.
         // Alleen een positieve portie; zie OverrideBrakeScale.
         val portionScale = OverrideBrakeScale.portionScale(overridePositive, overrideBrakeSeverity)
         fun scaledPortion(requestU: Double): Double = if (requestU > 0.0) requestU * portionScale else requestU
-        if (portionRequest != null && !portionRequest.alwaysGive) {
+        if (portionRequest != null) {
             portion.beforeDose = commandedDose
             portion.amount = scaledPortion(portionRequest.requestU)
             portion.brakeCutU = portionRequest.requestU - portion.amount
@@ -14374,25 +14466,9 @@ class FCLvNext(
             )
         }
 
-        // Afbouw: UITSLUITEND bij een POSITIEF actief schema (zie kdoc in
-        // FclTempOverrideSettings.kt) — een negatief schema of een
-        // percentage<100% loopt altijd gewoon af zoals ingesteld, zonder
-        // enige slimme afbouw. Dit is een bewuste, 2x met de gebruiker
-        // gecorrigeerde asymmetrie (24/09/2026).
-        if (FclTempOverrideSettings.isActiveRaw(context) &&
-            FclTempOverrideSettings.isActiveExtraPositive(context) &&
-            FclTempOverrideSettings.hasPendingAdaptivePortions(context)
-        ) {
-            val shouldTaperPortions = FclTempOverrideSettings.recordCommitAndShouldTaper(context, commitFraction, now.millis)
-            if (shouldTaperPortions) {
-                FclTempOverrideSettings.cancelRemainingPortions(context)
-                status.append(
-                    "PRESET PORTIE AFBOUW: commitFraction bleef ${FclTempOverrideSettings.LOW_COMMIT_TAPER_MINUTES}min " +
-                        "onder ${"%.2f".format(FclTempOverrideSettings.LOW_COMMIT_THRESHOLD)} " +
-                        "→ resterende porties vervallen\n"
-                )
-            }
-        }
+        // 17/12/2026: the old rule "cancel the portions after 20 minutes of a low commit fraction" is gone. The pool is
+        // released from the BG course by OverridePool, so with no rise nothing is given. A late rise of a long meal
+        // can still use the rest of the pool. The pool also fades out in time (erodeOutstandingPortions).
 
         // Diagnostiek + logTempOverride(): RONDE 3 — de daadwerkelijke
         // afrekening (dus ook de portionAmountU die gelogd wordt) kan pas na
@@ -14404,7 +14480,7 @@ class FCLvNext(
         // 🧯 DOWN-TREND FINAL DOSE GATE (last line of defense)
         commandedDose = applyFinalSafetyGates(
             ctx, config, mealSignal, downGate, downtrendPassStrength, softHoldPass, status, now,
-            commandedDose, portionRequest, portion, scaledPortion = { scaledPortion(it) }
+            commandedDose, portion
         )
 
         // ─────────────────────────────────────────────

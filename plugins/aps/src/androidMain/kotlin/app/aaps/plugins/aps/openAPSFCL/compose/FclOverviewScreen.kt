@@ -701,7 +701,6 @@ private fun OverrideStatusBottomSheet(
     var portions by remember { mutableStateOf(FclTempOverrideSettings.activePortionsSnapshot(ctx)) }
     var paused by remember { mutableStateOf(FclTempOverrideSettings.isPaused(ctx)) }
     val presetName = remember { FclTempOverrideSettings.activePresetName(ctx) }
-    val extraStartMs = remember { FclTempOverrideSettings.activeExtraStartMs(ctx) }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -750,11 +749,8 @@ private fun OverrideStatusBottomSheet(
 
             if (portions.isNotEmpty()) {
                 Divider(modifier = Modifier.padding(vertical = 4.dp))
-                Text("Porties", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Text("Extra insuline (potje)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                 portions.forEach { p ->
-                    val scheduledText = extraStartMs?.let { start ->
-                        dateUtil.timeString(start + p.delayMinutes * 60_000L)
-                    } ?: "${p.delayMinutes}min"
                     // 24/09/2026 (ronde 3 vervolg, retry+erosie): geen apart delivered-veld meer —
                     // status volgt nu uit remainingU t.o.v. het oorspronkelijke amountU. Bij een
                     // gedeeltelijke aflevering (retry-restant, of al gedeeltelijk geërodeerd) wordt
@@ -777,7 +773,7 @@ private fun OverrideStatusBottomSheet(
                         fullyDone && deliveredAbs >= 0.005 ->
                             "◐ deels gegeven ${"%+.2f".format(p.deliveredU)} E$givenAtText" to MaterialTheme.colorScheme.tertiary
                         fullyDone -> "✗ vervallen (niet gegeven)" to MaterialTheme.colorScheme.error
-                        untouched -> "⏳ gepland" to MaterialTheme.colorScheme.onSurfaceVariant
+                        untouched -> "⏳ wacht op stijging" to MaterialTheme.colorScheme.onSurfaceVariant
                         else -> "◐ nog ${"%+.2f".format(p.remainingU)} E$givenAtText" to MaterialTheme.colorScheme.tertiary
                     }
                     Row(
@@ -785,7 +781,7 @@ private fun OverrideStatusBottomSheet(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            "${"%+.2f".format(p.amountU)} E om $scheduledText" + if (p.alwaysGive) " · altijd" else "",
+                            "Maximaal ${"%+.2f".format(p.amountU)} E",
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Text(

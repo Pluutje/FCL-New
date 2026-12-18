@@ -30,7 +30,7 @@ object DoseCutExplain {
         "PRE_MEAL_FLOOR", "FLAT_SLOW_EXTRA"
     )
     private val partWaits = setOf("PRE_RESERVE_SPLIT", "RESERVE_STASH")
-    private val sensorDoubt = setOf("SENSOR_BLIP", "FROZEN_BG")
+    private val sensorDoubt = setOf("SENSOR_BLIP", "FROZEN_BG", "COMMIT_NIGHT_NOISE")
     private val overrideSets = setOf("TEMP_OVERRIDE", "TEMP_TARGET_DOSE")
 
     /** The sentence, or null when there is nothing worth saying. */
