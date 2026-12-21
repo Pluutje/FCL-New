@@ -22,8 +22,11 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyNeedFollow
 import app.aaps.plugins.aps.openAPSFCL.vnext.ExperimentStrengths
 import app.aaps.plugins.aps.openAPSFCL.vnext.ExperimentStrengths.Experiment
 import app.aaps.plugins.aps.openAPSFCL.vnext.FirstCommitExtra
+import app.aaps.plugins.aps.openAPSFCL.vnext.LatePot
 import app.aaps.plugins.aps.openAPSFCL.vnext.NightPlateau
 import app.aaps.plugins.aps.openAPSFCL.vnext.ReboundBrake
+import app.aaps.plugins.aps.openAPSFCL.vnext.RiseWithoutDose
+import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.MealTimingStore
 import kotlin.math.roundToInt
 
 /**
@@ -246,6 +249,95 @@ fun DayPlateauKaart(context: Context) {
             } else {
                 Text(stringResource(R.string.fcl_dayplateau_results, STRENGTH_WINDOW_DAYS, events.size,
                                     events.sumOf { it.extraU }.toFloat()),
+                     style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+/**
+ * Card 10: the BG climbs hard while almost nothing comes out. The slider is how much of max SMB may be added per
+ * cycle. See [RiseWithoutDose].
+ */
+@Composable
+fun RiseWithoutDoseKaart(context: Context) {
+    val headColor = MaterialTheme.colorScheme.onSurfaceVariant
+    var strength by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.RISE_WITHOUT_DOSE)) }
+    val events = remember { RiseWithoutDose.loadEvents(context).filter { it.timestampMs >= sinceMs() } }
+    ExperimentKaart(
+        title = stringResource(R.string.fcl_risenodose_title),
+        badge = stringResource(if (strength > 0) R.string.fcl_card_adjusts else R.string.fcl_card_off),
+        extraLine = stringResource(R.string.fcl_risenodose_state, strength)
+    ) {
+        Text(stringResource(R.string.fcl_risenodose_intro), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_risenodose_note), style = MaterialTheme.typography.labelSmall, color = headColor)
+        StrengthSectie(
+            context, Experiment.RISE_WITHOUT_DOSE, strength, { strength = it },
+            R.string.fcl_risenodose_title, R.string.fcl_risenodose_slider_intro, R.string.fcl_risenodose_slider_note,
+            showTitle = false,
+            belowSlider = {
+                Text(stringResource(R.string.fcl_risenodose_effect, strength), style = MaterialTheme.typography.bodySmall)
+            }
+        ) {
+            if (events.isEmpty()) {
+                Text(stringResource(R.string.fcl_strength_results_none), style = MaterialTheme.typography.bodySmall)
+            } else {
+                Text(stringResource(R.string.fcl_risenodose_results, STRENGTH_WINDOW_DAYS, events.size,
+                                    events.sumOf { it.extraU }.toFloat()),
+                     style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+/**
+ * Card 9: less insulin late in a meal (from 2 hours after the start) when the meal already had about as much insulin as a usual
+ * meal. The slider is 0 (off) to 100 percent (strongest brake). See [LatePot].
+ */
+@Composable
+fun LatePotKaart(context: Context) {
+    val headColor = MaterialTheme.colorScheme.onSurfaceVariant
+    var strength by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.LATE_POT)) }
+    val events = remember { LatePot.loadEvents(context).filter { it.timestampMs >= sinceMs() && it.cutU > LatePot.MIN_STORE_U } }
+    val usual = remember {
+        try {
+            LatePot.usualFrom(MealTimingStore.load(context), System.currentTimeMillis())
+        } catch (_: Exception) {
+            null
+        }
+    }
+    ExperimentKaart(
+        title = stringResource(R.string.fcl_latepot_title),
+        badge = stringResource(if (strength > 0) R.string.fcl_card_adjusts else R.string.fcl_card_off),
+        extraLine = stringResource(R.string.fcl_latepot_state, strength)
+    ) {
+        Text(stringResource(R.string.fcl_latepot_intro), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_latepot_note), style = MaterialTheme.typography.labelSmall, color = headColor)
+        if (usual != null) {
+            Text(
+                stringResource(R.string.fcl_latepot_usual, usual.meals, usual.riseMmol.toFloat(), usual.uPerMmol.toFloat()),
+                style = MaterialTheme.typography.labelSmall, color = headColor
+            )
+        } else {
+            Text(stringResource(R.string.fcl_latepot_usual_none, LatePot.MIN_MEALS), style = MaterialTheme.typography.labelSmall, color = headColor)
+        }
+        StrengthSectie(
+            context, Experiment.LATE_POT, strength, { strength = it },
+            R.string.fcl_latepot_title, R.string.fcl_latepot_slider_intro, R.string.fcl_latepot_slider_note,
+            showTitle = false,
+            belowSlider = {
+                if (strength > 0) {
+                    val share = (LatePot.potShare(strength) * 100.0).roundToInt()
+                    Text(stringResource(R.string.fcl_latepot_effect, strength, share), style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Text(stringResource(R.string.fcl_latepot_effect_off), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        ) {
+            if (events.isEmpty()) {
+                Text(stringResource(R.string.fcl_strength_results_none), style = MaterialTheme.typography.bodySmall)
+            } else {
+                Text(stringResource(R.string.fcl_latepot_results, STRENGTH_WINDOW_DAYS, events.size, events.sumOf { it.cutU }.toFloat()),
                      style = MaterialTheme.typography.bodySmall)
             }
         }

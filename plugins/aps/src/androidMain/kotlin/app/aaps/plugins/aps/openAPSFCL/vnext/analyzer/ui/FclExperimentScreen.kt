@@ -38,6 +38,10 @@ fun FclExperimentScreen() {
         CategorieKop(R.string.fcl_cat_hang_title, R.string.fcl_cat_hang_intro)
         NightPlateauKaart(context)
         DayPlateauKaart(context)
+        RiseWithoutDoseKaart(context)
+
+        CategorieKop(R.string.fcl_cat_late_title, R.string.fcl_cat_late_intro)
+        LatePotKaart(context)
 
         CategorieKop(R.string.fcl_cat_low_title, R.string.fcl_cat_low_intro)
         NaLageBgKaart(context)

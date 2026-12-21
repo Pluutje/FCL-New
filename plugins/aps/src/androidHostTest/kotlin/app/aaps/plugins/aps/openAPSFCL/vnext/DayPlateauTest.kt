@@ -5,49 +5,171 @@ import org.junit.jupiter.api.Test
 
 class DayPlateauTest {
 
+    private val target = 4.9
+    private val maxSmb = 3.534
+
     @Test
-    fun `height factor is 0 at 1 above target and 1 at 3,5 above target`() {
-        assertThat(DayPlateau.heightFactor(7.0, 6.0)).isWithin(1e-9).of(0.0)
-        assertThat(DayPlateau.heightFactor(9.5, 6.0)).isWithin(1e-9).of(1.0)
-        assertThat(DayPlateau.heightFactor(8.25, 6.0)).isWithin(1e-9).of(0.5)
+    fun theCeilingIsAShareOfMaxSmbSoItScalesWithThePerson() {
+        // The user's point (20/12/2026): a fixed amount is far too much for one person and far too little for another.
+        assertThat(DayPlateau.ceilingU(1.0, maxSmb)).isWithin(1e-9).of(DayPlateau.MAX_SHARE * maxSmb)
+        assertThat(DayPlateau.ceilingU(0.5, maxSmb)).isWithin(1e-9).of(0.5 * DayPlateau.MAX_SHARE * maxSmb)
+        // Someone with a much smaller max SMB gets the same share of their own ceiling
+        assertThat(DayPlateau.ceilingU(0.5, 1.0)).isWithin(1e-9).of(0.5 * DayPlateau.MAX_SHARE)
+        assertThat(DayPlateau.ceilingU(0.0, maxSmb)).isEqualTo(0.0)
+        assertThat(DayPlateau.ceilingU(0.5, 0.0)).isEqualTo(0.0)
     }
 
     @Test
-    fun `iob factor is 1 at low iob and 0 at high iob`() {
-        assertThat(DayPlateau.iobFactor(1.0)).isWithin(1e-9).of(1.0)
-        assertThat(DayPlateau.iobFactor(5.0)).isWithin(1e-9).of(0.0)
-        assertThat(DayPlateau.iobFactor(3.25)).isWithin(1e-9).of(0.5)
+    fun theDoseGrowsWithTheDistanceAboveTarget() {
+        assertThat(DayPlateau.deltaFactor(target + 1.0, target)).isEqualTo(0.0)
+        assertThat(DayPlateau.deltaFactor(target, target)).isEqualTo(0.0)
+        assertThat(DayPlateau.deltaFactor(target - 2.0, target)).isEqualTo(0.0)
+        assertThat(DayPlateau.deltaFactor(target + 4.0, target)).isEqualTo(1.0)
+        val mid = DayPlateau.deltaFactor(target + 2.5, target)
+        assertThat(mid).isGreaterThan(0.3)
+        assertThat(mid).isLessThan(0.7)
     }
 
     @Test
-    fun `flat factor is 0 when falling fast or rising and 1 when flat`() {
-        assertThat(DayPlateau.flatFactor(-2.0)).isWithin(1e-9).of(0.0)
-        assertThat(DayPlateau.flatFactor(-0.5)).isWithin(1e-9).of(1.0)
-        assertThat(DayPlateau.flatFactor(0.0)).isWithin(1e-9).of(1.0)
-        assertThat(DayPlateau.flatFactor(0.6)).isWithin(1e-9).of(0.0)
-        assertThat(DayPlateau.flatFactor(0.3)).isGreaterThan(0.0)
-        assertThat(DayPlateau.flatFactor(0.3)).isLessThan(1.0)
+    fun theIobRoomClosesAsTheOwnDosesLand() {
+        // This is the feedback that stops the doses stacking: every extra dose raises the IOB ratio
+        assertThat(DayPlateau.iobRoomFactor(0.20)).isEqualTo(1.0)
+        assertThat(DayPlateau.iobRoomFactor(DayPlateau.IOB_ROOM_FROM)).isEqualTo(1.0)
+        assertThat(DayPlateau.iobRoomFactor(DayPlateau.IOB_ROOM_TO)).isEqualTo(0.0)
+        assertThat(DayPlateau.iobRoomFactor(0.90)).isEqualTo(0.0)
+        assertThat(DayPlateau.iobRoomFactor(0.50)).isWithin(0.02).of(0.5)
     }
 
     @Test
-    fun `score is 0 at night`() {
-        assertThat(DayPlateau.score(1.0, 0.0, 9.5, 6.0, 1.0, 0.0)).isWithin(1e-9).of(0.0)
-        assertThat(DayPlateau.score(1.0, 0.0, 9.5, 6.0, 1.0, 1.0)).isWithin(1e-9).of(1.0)
+    fun aFallingBgStopsTheCard() {
+        assertThat(DayPlateau.notFallingFactor(1.5)).isEqualTo(1.0)
+        assertThat(DayPlateau.notFallingFactor(0.0)).isEqualTo(1.0)
+        assertThat(DayPlateau.notFallingFactor(-0.3)).isEqualTo(1.0)
+        assertThat(DayPlateau.notFallingFactor(-1.3)).isEqualTo(0.0)
+        assertThat(DayPlateau.notFallingFactor(-3.0)).isEqualTo(0.0)
+        // 19/12 22:17 and 22:22: the walk starts to show, the card is off within one cycle
+        assertThat(DayPlateau.notFallingFactor(-0.55)).isGreaterThan(0.5)
+        assertThat(DayPlateau.notFallingFactor(-1.38)).isEqualTo(0.0)
     }
 
     @Test
-    fun `extra dose is at most the dose itself and zero after a safety cut`() {
-        assertThat(DayPlateau.extraDoseU(0.7, 1.0, 1.0, 0.0)).isWithin(1e-9).of(0.7)
-        assertThat(DayPlateau.extraDoseU(0.7, 1.0, 0.5, 0.0)).isWithin(1e-9).of(0.35)
-        assertThat(DayPlateau.extraDoseU(0.7, 1.0, 1.0, 0.3)).isWithin(1e-9).of(0.0)
-        assertThat(DayPlateau.extraDoseU(0.0, 1.0, 1.0, 0.0)).isWithin(1e-9).of(0.0)
-        assertThat(DayPlateau.extraDoseU(0.7, 0.0, 1.0, 0.0)).isWithin(1e-9).of(0.0)
+    fun theHangCounterRunsHighAndIsSetBackNearTarget() {
+        var h = 0.0
+        repeat(12) { h = DayPlateau.nextHangMinutes(h, target + 4.0, target, 5.0) }
+        assertThat(h).isWithin(1e-9).of(60.0)
+        // Between target + 1 and target + 1.5 it holds, it does not grow and does not reset
+        val held = DayPlateau.nextHangMinutes(h, target + 1.2, target, 5.0)
+        assertThat(held).isWithin(1e-9).of(60.0)
+        // Near target it starts again
+        assertThat(DayPlateau.nextHangMinutes(h, target + 0.5, target, 5.0)).isEqualTo(0.0)
+        // And it is capped
+        var long = 0.0
+        repeat(100) { long = DayPlateau.nextHangMinutes(long, target + 4.0, target, 5.0) }
+        assertThat(long).isEqualTo(DayPlateau.HANG_MAX_MIN)
     }
 
     @Test
-    fun `nearest event within tolerance`() {
-        val events = listOf(DayPlateau.Event(1_000L, 0.5, 0.2), DayPlateau.Event(400_000L, 0.6, 0.3))
-        assertThat(DayPlateau.nearest(events, 390_000L, DayPlateau.CSV_TOLERANCE_MS)?.extraU).isEqualTo(0.3)
-        assertThat(DayPlateau.nearest(events, 200_000L, 50_000L)).isNull()
+    fun aShortRiseIsNotAHang() {
+        // This is what keeps it a hang card: without it the same rule is active in 38 percent of all cycles instead of 20
+        assertThat(DayPlateau.hangFactor(0.0)).isEqualTo(0.0)
+        assertThat(DayPlateau.hangFactor(30.0)).isEqualTo(0.0)
+        assertThat(DayPlateau.hangFactor(DayPlateau.HANG_FROM)).isEqualTo(0.0)
+        assertThat(DayPlateau.hangFactor(DayPlateau.HANG_TO)).isEqualTo(1.0)
+        assertThat(DayPlateau.hangFactor(200.0)).isEqualTo(1.0)
+        assertThat(DayPlateau.hangFactor(75.0)).isWithin(0.02).of(0.5)
+    }
+
+    @Test
+    fun theCardIsOffWhileWalkingAndForAQuarterOfAnHourAfter() {
+        assertThat(DayPlateau.activityHoldFactor(0.0)).isEqualTo(0.0)
+        assertThat(DayPlateau.activityHoldFactor(10.0)).isEqualTo(0.0)
+        assertThat(DayPlateau.activityHoldFactor(DayPlateau.ACTIVITY_HOLD_MIN)).isEqualTo(0.0)
+        // After that it comes back gradually, full again after the hold plus the fade
+        assertThat(DayPlateau.activityHoldFactor(30.0)).isGreaterThan(0.0)
+        assertThat(DayPlateau.activityHoldFactor(30.0)).isLessThan(1.0)
+        assertThat(DayPlateau.activityHoldFactor(DayPlateau.ACTIVITY_HOLD_MIN + DayPlateau.ACTIVITY_FADE_MIN))
+            .isEqualTo(1.0)
+        assertThat(DayPlateau.activityHoldFactor(1e6)).isEqualTo(1.0)
+    }
+
+    @Test
+    fun theEveningOf19December() {
+        // 19:00 to 22:30: BG hung between 9.1 and 10.2 with target 4.9, IOB ratio 0.13 to 0.36, slope around 0, and the
+        // BG had been above target for hours. With the slider at 50 percent this is the ceiling almost every cycle.
+        val d = DayPlateau.doseU(
+            sliderFactor = 0.5, maxSmbU = maxSmb, bgMmol = 9.3, targetMmol = target,
+            iobRatio = 0.20, slopePerHour = 0.2, hangMinutes = 150.0, minutesSinceActive = 1e6
+        )
+        assertThat(d).isWithin(0.005).of(DayPlateau.ceilingU(0.5, maxSmb))
+        assertThat(d).isWithin(0.005).of(0.177)
+
+        // The same cycle while walking: nothing
+        assertThat(
+            DayPlateau.doseU(0.5, maxSmb, 9.3, target, 0.20, 0.2, 150.0, 0.0)
+        ).isEqualTo(0.0)
+
+        // The same cycle once the BG really falls: nothing
+        assertThat(
+            DayPlateau.doseU(0.5, maxSmb, 9.3, target, 0.20, -1.5, 150.0, 1e6)
+        ).isEqualTo(0.0)
+
+        // The same cycle with the IOB already high: nothing
+        assertThat(
+            DayPlateau.doseU(0.5, maxSmb, 9.3, target, 0.70, 0.2, 150.0, 1e6)
+        ).isEqualTo(0.0)
+
+        // A fresh rise to the same BG, so no hang yet: nothing
+        assertThat(
+            DayPlateau.doseU(0.5, maxSmb, 9.3, target, 0.20, 0.2, 20.0, 1e6)
+        ).isEqualTo(0.0)
+    }
+
+    @Test
+    fun theHourlyBudgetIsABackstopAndNotTheMainBrake() {
+        // The old budget was 0.5 x (BG - target) / ISF, which came to 0.60 U per hour on 19/12 and capped that whole
+        // evening at about 2 U. It is now a share of max SMB, well above the 2.12 U of the heaviest hour at slider 50.
+        assertThat(DayPlateau.budgetU(maxSmb)).isWithin(1e-9).of(maxSmb * DayPlateau.DEFAULT_BUDGET_FACTOR)
+        assertThat(DayPlateau.budgetU(maxSmb)).isGreaterThan(2.12)
+        assertThat(DayPlateau.budgetU(0.0)).isEqualTo(0.0)
+        // Twelve cycles at the slider of 50 percent stay under it: 2.12 U against a budget of 3.53 U
+        assertThat(12 * DayPlateau.ceilingU(0.5, maxSmb)).isLessThan(DayPlateau.budgetU(maxSmb))
+        // At the top of the slider it does bind, which is what a backstop is for
+        assertThat(12 * DayPlateau.ceilingU(1.0, maxSmb)).isGreaterThan(DayPlateau.budgetU(maxSmb))
+    }
+
+    @Test
+    fun theWeightIsTheProductOfAllThePartsAndNeverAboveOne() {
+        val w = DayPlateau.weight(9.3, target, 0.20, 0.2, 150.0, 1e6)
+        assertThat(w).isWithin(1e-9).of(1.0)
+        for (bg in listOf(4.0, 5.5, 7.0, 9.0, 12.0, 20.0))
+            for (iob in listOf(0.0, 0.3, 0.5, 0.9))
+                for (sl in listOf(-4.0, -1.0, 0.0, 3.0)) {
+                    val x = DayPlateau.weight(bg, target, iob, sl, 120.0, 1e6)
+                    assertThat(x).isAtLeast(0.0)
+                    assertThat(x).isAtMost(1.0)
+                }
+    }
+
+    @Test
+    fun theOldFlatAndHeightWeightsStillWorkForTheLatePot() {
+        // LatePot uses both, so they stay even though card 8 itself no longer does
+        assertThat(DayPlateau.heightFactor(9.5, 6.0)).isGreaterThan(0.5)
+        assertThat(DayPlateau.heightFactor(6.5, 6.0)).isEqualTo(0.0)
+        assertThat(DayPlateau.flatFactor(0.0)).isEqualTo(1.0)
+        assertThat(DayPlateau.flatFactor(3.0)).isEqualTo(0.0)
+        assertThat(DayPlateau.flatFactor(-3.0)).isEqualTo(0.0)
+    }
+
+    @Test
+    fun weirdNumbersGiveZero() {
+        assertThat(DayPlateau.ceilingU(Double.NaN, maxSmb)).isEqualTo(0.0)
+        assertThat(DayPlateau.deltaFactor(Double.NaN, target)).isEqualTo(0.0)
+        assertThat(DayPlateau.iobRoomFactor(Double.NaN)).isEqualTo(0.0)
+        assertThat(DayPlateau.notFallingFactor(Double.NaN)).isEqualTo(0.0)
+        assertThat(DayPlateau.hangFactor(Double.NaN)).isEqualTo(0.0)
+        assertThat(DayPlateau.activityHoldFactor(Double.NaN)).isEqualTo(0.0)
+        assertThat(DayPlateau.activityHoldFactor(-5.0)).isEqualTo(0.0)
+        assertThat(DayPlateau.nextHangMinutes(Double.NaN, 9.0, target, 5.0)).isEqualTo(0.0)
+        assertThat(DayPlateau.budgetU(Double.NaN)).isEqualTo(0.0)
     }
 }

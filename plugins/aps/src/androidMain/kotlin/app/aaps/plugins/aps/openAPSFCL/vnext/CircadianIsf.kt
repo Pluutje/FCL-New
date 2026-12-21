@@ -98,7 +98,10 @@ object CircadianIsf {
  */
 object CircadianIsfSettings {
 
-    private const val PREFS = "fcl_circadian_isf_settings"
+    /** The preference file of this card. Public so the settings export can copy it (18/12/2026). */
+    const val PREFS_NAME = "fcl_circadian_isf_settings"
+
+    private const val PREFS = PREFS_NAME
     private const val KEY_ENABLED = "enabled"
     private const val KEY_AMPLITUDE = "amplitude_pct"
     private const val KEY_OWN_MEAN = "own_mean_isf_mmol"

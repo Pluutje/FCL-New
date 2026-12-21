@@ -17,10 +17,15 @@ import app.aaps.core.keys.interfaces.StringComposedNonPreferenceKey
 import app.aaps.core.keys.interfaces.StringNonPreferenceKey
 import app.aaps.core.keys.interfaces.UnitDoublePreferenceKey
 import app.aaps.plugins.aps.openAPSFCL.vnext.CoverIsf
+import app.aaps.plugins.aps.openAPSFCL.vnext.DayPlateau
+import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyDecayFloor
+import app.aaps.plugins.aps.openAPSFCL.vnext.CoverDecay
 import app.aaps.plugins.aps.openAPSFCL.vnext.DoseCutTrace
 import app.aaps.plugins.aps.openAPSFCL.vnext.FCLvNext
 import app.aaps.plugins.aps.openAPSFCL.vnext.FCLvNextInput
+import app.aaps.plugins.aps.openAPSFCL.vnext.FlatTrough
 import app.aaps.plugins.aps.openAPSFCL.vnext.NightPlateau
+import app.aaps.plugins.aps.openAPSFCL.vnext.SteepRiseRelease
 import app.aaps.plugins.aps.openAPSFCL.vnext.database.FCLCycleLogRepository
 import android.content.SharedPreferences
 import org.joda.time.DateTime
@@ -335,6 +340,19 @@ object FclSimDriver {
         NightPlateau.hangScale = overrides["sim:hang_scale"]?.toDoubleOrNull() ?: 1.0
         // "sim:hang_dose=0.2" sets the own dose of the long hang (share of the need per 15 minutes, see NightPlateau.hangDoseFraction).
         NightPlateau.hangDoseFraction = overrides["sim:hang_dose"]?.toDoubleOrNull() ?: NightPlateau.HANG_DOSE_DEFAULT
+        // "sim:brake_blend=0" or "=1": how much of the cover curve the peak IOB brake uses (see CoverIsf.brakeBlend).
+        CoverIsf.brakeBlend = overrides["sim:brake_blend"]?.toDoubleOrNull() ?: CoverIsf.DEFAULT_BRAKE_BLEND
+        // "sim:day_budget=0.8" sets the hourly budget of card 8 as a share of max SMB (see DayPlateau.budgetFactor).
+        DayPlateau.budgetFactor = overrides["sim:day_budget"]?.toDoubleOrNull() ?: DayPlateau.DEFAULT_BUDGET_FACTOR
+        // "sim:flat_trough=0" switches the flat trough off (only the old falling trough is left), "=1" is on.
+        FlatTrough.strength = overrides["sim:flat_trough"]?.toDoubleOrNull() ?: FlatTrough.DEFAULT_STRENGTH
+        // "sim:steep_release=0" keeps the full turn depth on a steep rise (as before 20/12), "=1" releases it.
+        SteepRiseRelease.strength = overrides["sim:steep_release"]?.toDoubleOrNull() ?: SteepRiseRelease.DEFAULT_STRENGTH
+        // "sim:early_floor=0" switches off the floor under the decay in a young meal, "=0.5" is the default.
+        EarlyDecayFloor.floorLevel = overrides["sim:early_floor"]?.toDoubleOrNull() ?: EarlyDecayFloor.DEFAULT_FLOOR
+        // "store:fcl_experiment_strengths:rise_without_dose=25" turns the new card on in a simulation.
+        // "sim:cover_blend=0.35" sets the blend weight of CoverDecay directly; 0 keeps the normal calculation.
+        CoverDecay.blendWeightOverride = overrides["sim:cover_blend"]?.toDoubleOrNull() ?: 0.0
         for ((k, v) in overrides) {
             if (k.startsWith("sim:")) continue
             val value: Any = v.toIntOrNull() ?: v.toDoubleOrNull() ?: v.toBooleanStrictOrNull() ?: v

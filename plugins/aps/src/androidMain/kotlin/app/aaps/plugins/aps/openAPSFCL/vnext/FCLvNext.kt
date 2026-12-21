@@ -19,6 +19,7 @@ import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.keys.IntKey
 import app.aaps.plugins.aps.openAPSFCL.vnext.database.toEntity
 import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.DFLearner
+import app.aaps.plugins.aps.openAPSFCL.vnext.analyzer.MealTimingStore
 
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -5814,7 +5815,7 @@ class FCLvNext(
     // "vNN-jjjj-mm-dd-uumm" (aanmaaktijdstip, geen omschrijving; die van
     // eerdere versies raakten toch achter). Alleen als het écht relevant
     // is een korte omschrijving toevoegen.
-    private val FCL_CODE_VERSION = "v174-v12-2026-12-14-2200"
+    private val FCL_CODE_VERSION = "v175-v12-2026-12-18-1500"
 
     // ── Restart-detectie (16/07/2026) ─────────────────────────────────
     // true op precies de EERSTE cyclus na het (her)starten van dit class-
@@ -6638,6 +6639,18 @@ class FCLvNext(
     private var nieuweMaaltijdTrogBevestigd: Boolean = false
     private var lastNieuweMaaltijdResetAt: DateTime? = null
 
+    // FlatTrough (19/12/2026, the user): the second route to a trough. A long flat stretch with the
+    // IOB on its way out says the previous rise is over just as well as a fall of 1.0 mmol does. See
+    // the kdoc in FlatTrough.kt for the 19/12 breakfast this was built on.
+    // flatTroughIobDropBest is KEPT over the stretch on purpose: the first dose of the new meal puts
+    // the IOB back up, so a fresh reading would say "no trough" at the one moment it is needed.
+    private var flatTroughMinutes: Double = 0.0
+    private var flatTroughIobRatioPeak: Double = 0.0
+    private var flatTroughIobDropBest: Double = 0.0
+    private var flatTroughStartBg: Double = 0.0
+    private var flatTroughStretchGate: Double = 1.0
+    private var flatTroughWeightThisCycle: Double = 0.0
+
     // 3/12/2026: true after a partial new-meal reset, so the next cycles can finish it. The counter is lower
     // then, and the "enough commits" gate would stop it. Cleared when the trough flag is cleared.
     private var newMealBlendActive: Boolean = false
@@ -6960,6 +6973,11 @@ class FCLvNext(
             declineStreakMinutes = 0.0
             declineStreakPeakBg = null
             nieuweMaaltijdTrogBevestigd = false
+            flatTroughMinutes = 0.0
+            flatTroughIobRatioPeak = 0.0
+            flatTroughIobDropBest = 0.0
+            flatTroughStartBg = 0.0
+            flatTroughStretchGate = 1.0
             lastNieuweMaaltijdResetAt = null
         }
         if (peakEstimator.active && !episodeShouldBeActive) {
@@ -7362,6 +7380,32 @@ class FCLvNext(
                 "gewicht ${"%.2f".format(result.weight)})\n"
         )
         return result.blendedMul
+    }
+
+    /**
+     * Updates the flat-trough counters of this cycle and returns its trough weight (0 to 1).
+     * Called once per cycle from the decline-streak block in applyEarlyCorrections, which runs
+     * before applyMealCommit, so the weight is fresh where the new-meal reset reads it.
+     */
+    private fun updateFlatTrough(ctx: FCLvNextContext, elapsedMinutes: Double): Double {
+        if (flatTroughMinutes <= 0.0) {
+            flatTroughIobRatioPeak = 0.0
+            flatTroughIobDropBest = 0.0
+            flatTroughStartBg = ctx.input.bgNow
+            flatTroughStretchGate = 1.0
+        }
+        flatTroughIobRatioPeak = maxOf(flatTroughIobRatioPeak, ctx.iobRatio)
+        flatTroughIobDropBest = maxOf(
+            flatTroughIobDropBest,
+            FlatTrough.iobDropWeight(flatTroughIobRatioPeak, ctx.iobRatio)
+        )
+        flatTroughStretchGate = FlatTrough.nextStretchGate(
+            flatTroughStretchGate, ctx.input.bgNow - flatTroughStartBg, ctx.deltaToTarget, ctx.recentSlope
+        )
+        flatTroughMinutes = FlatTrough.nextMinutes(flatTroughMinutes, ctx.recentSlope, elapsedMinutes)
+        flatTroughWeightThisCycle =
+            FlatTrough.weight(flatTroughMinutes, flatTroughIobDropBest, flatTroughStretchGate)
+        return flatTroughWeightThisCycle
     }
 
     /**
@@ -8681,13 +8725,27 @@ class FCLvNext(
                         minutesSince(lastNieuweMaaltijdResetAt, now) >= NIEUWE_MAALTIJD_COOLDOWN_MIN
                 // 3/12/2026: the reset is gradual now, see NewMealReset. A weight from 0 to 1 replaces the hard
                 // gates on slope, recentSlope and iobRatio. At weight 1 it is the old full reset.
-                if (!nieuweMaaltijdTrogBevestigd) newMealBlendActive = false
+                // 19/12/2026: a long flat stretch with the IOB on its way out is a trough too, see
+                // FlatTrough.kt. The old falling trough still counts as a whole trough (weight 1), so
+                // nothing changes for a stretch that confirmed the old way; this only adds a route
+                // where the BG was held flat by insulin instead of coming down.
+                val troughWeight = if (nieuweMaaltijdTrogBevestigd) 1.0 else flatTroughWeightThisCycle
+                if (troughWeight <= 0.0) newMealBlendActive = false
                 val nieuweMaaltijdWeight =
-                    if (nieuweMaaltijdTrogBevestigd &&
+                    if (troughWeight > 0.0 &&
                         nieuweMaaltijdCooldownOver &&
                         ctx.consistency >= config.episodeMinConsistency &&
                         (episodeCommitCount + 1 > NIEUWE_MAALTIJD_COMMIT_NR_MIN || newMealBlendActive)
-                    ) NewMealReset.weight(ctx.slope, ctx.recentSlope, ctx.iobRatio) else 0.0
+                    ) troughWeight * NewMealReset.weight(ctx.slope, ctx.recentSlope, ctx.iobRatio) else 0.0
+                if (nieuweMaaltijdWeight > 0.0 && !nieuweMaaltijdTrogBevestigd) {
+                    status.append(
+                        ("VLAKKE TROG (w=%.2f): %d min vlak, iob-afbouw %.2f, periode-poort %.2f " +
+                            "(vanaf BG %.1f), iobR nu %.2f\n").format(
+                            troughWeight, flatTroughMinutes.toInt(), flatTroughIobDropBest,
+                            flatTroughStretchGate, flatTroughStartBg, ctx.iobRatio
+                        )
+                    )
+                }
                 val nieuweMaaltijdHerkend = nieuweMaaltijdWeight >= NEW_MEAL_FULL_WEIGHT
                 if (!nieuweMaaltijdHerkend && nieuweMaaltijdWeight > NEW_MEAL_MIN_WEIGHT) {
                     // Partial: give back a share of the old meal's counters. Hypo brakes and debt are NOT touched
@@ -8747,6 +8805,11 @@ class FCLvNext(
                     episodeMaxDeltaTargetSoFar = 0.0
                     doseRatioElevatedSinceAt = null
                     nieuweMaaltijdTrogBevestigd = false
+                    flatTroughMinutes = 0.0
+                    flatTroughIobRatioPeak = 0.0
+                    flatTroughIobDropBest = 0.0
+                    flatTroughStartBg = 0.0
+                    flatTroughStretchGate = 1.0
                     lastNieuweMaaltijdResetAt = now
                     // 03/08/2026: deze reset was bedoeld voor precies het
                     // scenario "officiële episode-grens sluit niet" — maar liet
@@ -9141,7 +9204,11 @@ class FCLvNext(
                 // vóór deze stap — de nieuwe, lagere POST_OMSLAG_ABSOLUTE_MIN_FLOOR
                 // geldt hierna in plaats daarvan.
                 // 15/11/2026: scaled down while the BG still needs insulin (experiment "cover decay").
-                val omslagDiepte = coverOmslagScale(ctx) * when {
+                // 20/12/2026: the turn counts for less while the BG still climbs hard, see SteepRiseRelease.
+                // This scales the DEPTH of the turn at its source, so all three cuts it drives follow:
+                // the floor under the late-commit decay, the direct cut and the cap.
+                val omslagDiepte = coverOmslagScale(ctx) *
+                    SteepRiseRelease.keep(ctx.slope, ctx.deltaToTarget) * when {
                     // 20/07/2026: herstel wint altijd — zie kdoc bij
                     // CURVE_ACCEL_HERSTEL_MARGIN hierboven. Voorkomt dat een
                     // tijdelijke vertraging binnen een doorlopende stijging als een
@@ -9158,8 +9225,19 @@ class FCLvNext(
                     else -> 0.0
                 }
                 val postOmslagFloorCut = omslagDiepte * POST_OMSLAG_MAX_FLOOR_CUT
+                // 20/12/2026: a floor while the meal is young, see EarlyDecayFloor. From the third commit on it is
+                // this floor alone that decides the commit size, and on a fast rise the counter gets there in fifteen
+                // minutes. Only ever raises the floor, so a commit can get bigger and never smaller.
+                val earlyFloor = EarlyDecayFloor.floor(episodeAgeMinutesForDecay.toDouble())
                 val decayFloor = (decayFloorNaCommits - postOmslagFloorCut)
                     .coerceAtLeast(POST_OMSLAG_ABSOLUTE_MIN_FLOOR)
+                    .coerceAtLeast(earlyFloor)
+                if (earlyFloor > 0.0 && earlyFloor > decayFloorNaCommits - postOmslagFloorCut) {
+                    status.append(
+                        "VROEGE-MAALTIJD VLOER: %.2f->%.2f (maaltijd %dm oud)\n"
+                            .format((decayFloorNaCommits - postOmslagFloorCut), earlyFloor, episodeAgeMinutesForDecay)
+                    )
+                }
 
                 // 14/08/2026 — compression-low-vrijwaring: zie kdoc bij
                 // EARLY_DELIVERY_MIN_RECENT_R2 hierboven. Natrekken van de
@@ -10283,6 +10361,7 @@ class FCLvNext(
             declineStreakMinutes = 0.0
             declineStreakPeakBg = null
         }
+        updateFlatTrough(ctx, minutesSinceDeclineUpdate)
         declineStreakLastUpdateAt = now
 
 // ─────────────────────────────────────────────
@@ -10505,7 +10584,7 @@ class FCLvNext(
             prevBrakeActive  = peakBrakeWasActiveLastCycle,
             prevRawDecel     = prevRawDecelForBrake,
             prevRecentDelta5m = prevRecentDelta5mForBrake,
-            iobRatioForBrake  = iobRelaxBrakeRatio(ctx)
+            iobRatioForBrake  = peakBrakeIobRatio(ctx)
         )
         status.append(postPeak.reason + "\n")
         // bijwerken voor de volgende cyclus (computePeakBrake deceleratie-signaal +
@@ -11055,12 +11134,93 @@ class FCLvNext(
         return result
     }
 
-    private val dayPlateauReleases = ArrayDeque<HangRelease>()
+    /** Card 9: the meal being followed (in memory; after a restart the card waits for the next meal). See [LatePot]. */
+    private var latePotMeal: LatePot.Meal? = null
+
+    /** Card 9: the usual meal, read again once per hour from the stored meals. */
+    private var latePotUsual: LatePot.Usual? = null
+    private var latePotUsualHourKey = -1L
 
     /**
-     * Experiment DAY_PLATEAU (see DayPlateau): returns the dose with the extra part added. The extra part is the dose that the
-     * brakes let through x score x slider. Never in a commit cycle, never when a safety layer cut or the hypo check is active,
-     * never above the hourly budget of the night plateau card and never above the max SMB. The layers after this point still act.
+     * Card 9 LATE_POT (see LatePot): follows the meal every cycle, and when the slider is above 0 makes the dose smaller late in the
+     * meal when the meal already had about as much insulin as a usual meal. Only makes the dose smaller. Returns the new dose.
+     */
+    private fun applyLatePot(
+        ctx: FCLvNextContext,
+        input: FCLvNextInput,
+        now: DateTime,
+        status: StringBuilder,
+        doseIn: Double
+    ): Double {
+        val cycleHours = 5.0 / 60.0
+        val basalShareU = input.profileBasalUH * cycleHours
+        val givenLastCycleU = input.realDeliveredBolusU + (input.realDeliveredBasalU - basalShareU).coerceAtLeast(0.0)
+        val history = input.bgHistory.map { it.first.millis to it.second }
+        val lowBefore = InsulinBudget.riseBase(
+            history.filter { it.first >= now.millis - LatePot.LOOK_BACK_MIN * 60_000L }, now.millis, ctx.input.bgNow
+        )?.first ?: ctx.input.bgNow
+        val meal = LatePot.follow(latePotMeal, activeMealEpisodeId, now.millis, ctx.input.bgNow, lowBefore, givenLastCycleU)
+        latePotMeal = meal
+        val percent = ExperimentStrengths.percent(context, ExperimentStrengths.Experiment.LATE_POT)
+        if (percent <= 0 || meal == null || doseIn <= 0.0) return doseIn
+        val minutes = (now.millis - meal.startMs) / 60_000.0
+        val timeW = LatePot.timeWeight(minutes)
+        if (timeW <= 0.0) return doseIn
+        val hourKey = now.millis / 3_600_000L
+        if (hourKey != latePotUsualHourKey) {
+            latePotUsualHourKey = hourKey
+            latePotUsual = try {
+                LatePot.usualFrom(MealTimingStore.load(context), now.millis)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val usual = latePotUsual ?: return doseIn
+        val potU = LatePot.potU(usual, LatePot.potShare(percent), ctx.input.bgNow - meal.lowBg)
+        val hangW = LatePot.hangWeight(ctx.recentSlope, ctx.input.bgNow, ctx.input.targetBG)
+        val newDose = LatePot.cutDose(doseIn, basalShareU, potU, meal.givenU, timeW, hangW)
+        val cutU = doseIn - newDose
+        val roomU = potU - meal.givenU
+        try {
+            LatePot.addEvent(context, LatePot.Event(now.millis, potU, roomU, cutU))
+        } catch (_: Exception) {
+        }
+        if (cutU < LatePot.MIN_STORE_U) return doseIn
+        status.append(
+            "LAAT-POTJE: -%.2fU (%.2f->%.2fU, potje %.2fU, over %.2fU, %d min na start, tijd %.2f, hang %.2f)\n"
+                .format(cutU, doseIn, newDose, potU, roomU, minutes.toInt(), timeW, hangW)
+        )
+        doseCutTrace.mark("LATE_POT", newDose)
+        return newDose
+    }
+
+    private val dayPlateauReleases = ArrayDeque<HangRelease>()
+
+    /** Card 8: when the card last gave an extra dose (20/12/2026). */
+    private var lastDayPlateauDoseMs: Long = 0L
+
+    // Card 8 trackers (20/12/2026, the user). They run over cycles, so they are fields: the hang counter in minutes, the
+    // moment of the last active cycle, the previous cycle time to measure the step, and a cycle counter for EVERY_N_CYCLES.
+    /** Minutes of a rise that got no insulin, and the bookkeeping of that card. See [RiseWithoutDose]. */
+    private var riseWithoutDoseMinutes: Double = 0.0
+    private var riseWithoutDoseLastSeenMs: Long = 0L
+    private val riseWithoutDoseReleases: ArrayDeque<HangRelease> = ArrayDeque()
+
+    private var dayPlateauHangMinutes: Double = 0.0
+    private var dayPlateauLastActiveMs: Long = 0L
+    private var dayPlateauLastSeenMs: Long = 0L
+    private var dayPlateauCycleCount: Long = 0L
+
+    /**
+     * Experiment DAY_PLATEAU (see DayPlateau): returns the dose with the extra part added. The extra part is (the dose that the
+     * brakes let through + the cut of the plateau brakes) x score x slider (18/12/2026). Never in a commit cycle, never when a
+     * safety layer cut or the hypo check is active, never above the hourly budget of the night plateau card and never above the
+     * max SMB. The layers after this point still act.
+     */
+    /**
+     * Day plateau, card 8. Rebuilt 20/12/2026 (the user): every cycle a part of a ceiling that is a share of max SMB, see
+     * the kdoc of [DayPlateau]. The hang counter and the activity hold are kept in member fields because they run over
+     * cycles. Member function on purpose: getAdvice is very large and more local variables there gave a VerifyError.
      */
     private fun applyDayPlateau(
         ctx: FCLvNextContext,
@@ -11072,37 +11232,65 @@ class FCLvNext(
         isFromCommit: Boolean,
         hypoActive: Boolean
     ): Double {
+        updateDayPlateauTrackers(ctx, input, now)
         val slider = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.DAY_PLATEAU)
-        if (slider <= 0.0 || doseIn <= 0.0 || isFromCommit) return doseIn
-        val hang = nightHang(input, now.millis)
-        val score = DayPlateau.score(
-            hang.factor, ctx.recentSlope, ctx.input.bgNow, ctx.input.targetBG, ctx.input.currentIOB,
-            1.0 - input.nightTransitionFraction
-        )
-        if (score <= 0.0) return doseIn
-        val safetyCutU = doseCutTrace.cutBy(NightPlateau.SAFETY_LAYERS) + (if (hypoActive) 1.0 else 0.0)
+        if (slider <= 0.0 || doseIn < 0.0 || isFromCommit) return doseIn
+        // Never in a cycle where a safety layer cut or the hypo check is on.
+        val safetyCutU = doseCutTrace.cutBy(DayPlateau.SAFETY_LAYERS) + (if (hypoActive) 1.0 else 0.0)
+        if (safetyCutU > 0.005) return doseIn
+        // Give once every DayPlateau.EVERY_N_CYCLES cycles.
+        if (dayPlateauCycleCount % DayPlateau.EVERY_N_CYCLES != 0L) return doseIn
         while (dayPlateauReleases.isNotEmpty() && now.millis - dayPlateauReleases.first().tsMs > NightPlateau.BUDGET_WINDOW_MIN * 60_000L) {
             dayPlateauReleases.removeFirst()
         }
-        val budgetLeftU = NightPlateau.hangBudgetU(ctx.input.bgNow, ctx.input.targetBG, ctx.input.effectiveISF) -
-            dayPlateauReleases.sumOf { it.releasedU }
+        val budgetLeftU = (DayPlateau.budgetU(config.maxSMB) - dayPlateauReleases.sumOf { it.releasedU }).coerceAtLeast(0.0)
         val roomU = (config.maxSMB - doseIn).coerceAtLeast(0.0)
-        val extraU = DayPlateau.extraDoseU(doseIn, score, slider, safetyCutU)
-            .coerceAtMost(budgetLeftU.coerceAtLeast(0.0)).coerceAtMost(roomU)
+        val minutesSinceActive = dayPlateauMinutesSinceActive(now)
+        val weight = DayPlateau.weight(
+            ctx.input.bgNow, ctx.input.targetBG, ctx.iobRatio, ctx.recentSlope, dayPlateauHangMinutes, minutesSinceActive
+        )
+        val extraU = DayPlateau.doseU(
+            slider, config.maxSMB, ctx.input.bgNow, ctx.input.targetBG, ctx.iobRatio, ctx.recentSlope,
+            dayPlateauHangMinutes, minutesSinceActive
+        ).coerceAtMost(budgetLeftU).coerceAtMost(roomU)
         if (extraU < DayPlateau.MIN_STORE_U) return doseIn
         dayPlateauReleases.addLast(HangRelease(now.millis, extraU))
+        lastDayPlateauDoseMs = now.millis
         val newDose = doseIn + extraU
         status.append(
-            "DAG-PLATEAU: +${"%.2f".format(extraU)}U (${"%.2f".format(doseIn)}->${"%.2f".format(newDose)}U, " +
-                "score ${"%.2f".format(score)}, hang ${"%.2f".format(hang.factor)}, budget over ${"%.2f".format(budgetLeftU)}U)\n"
+            ("DAG-PLATEAU: +%.2fU (%.2f->%.2fU, weging %.2f, hang %dm, delta %.1f, iobR %.2f, " +
+                "helling %.1f, activiteit %dm geleden, budget over %.2fU)\n")
+                .format(
+                    extraU, doseIn, newDose, weight, dayPlateauHangMinutes.toInt(),
+                    ctx.input.bgNow - ctx.input.targetBG, ctx.iobRatio, ctx.recentSlope,
+                    minutesSinceActive.coerceAtMost(999.0).toInt(), budgetLeftU
+                )
         )
         doseCutTrace.mark("DAY_PLATEAU", newDose)
         try {
-            DayPlateau.addEvent(context, DayPlateau.Event(now.millis, score, extraU))
+            DayPlateau.addEvent(context, DayPlateau.Event(now.millis, weight, extraU, dayPlateauHangMinutes))
         } catch (_: Exception) {
         }
         return newDose
     }
+
+    /**
+     * Keeps the hang counter and the moment of the last activity. Called once per cycle at the top of [applyDayPlateau],
+     * before any gate, so both keep running in the cycles where the card gives nothing.
+     */
+    private fun updateDayPlateauTrackers(ctx: FCLvNextContext, input: FCLvNextInput, now: DateTime) {
+        val elapsed = if (dayPlateauLastSeenMs <= 0L) 5.0 else (now.millis - dayPlateauLastSeenMs) / 60_000.0
+        dayPlateauLastSeenMs = now.millis
+        dayPlateauCycleCount += 1
+        dayPlateauHangMinutes = DayPlateau.nextHangMinutes(
+            dayPlateauHangMinutes, ctx.input.bgNow, ctx.input.targetBG, elapsed
+        )
+        if (input.activityActive) dayPlateauLastActiveMs = now.millis
+    }
+
+    /** Minutes since the last active cycle. A very large number when there was none yet. */
+    private fun dayPlateauMinutesSinceActive(now: DateTime): Double =
+        if (dayPlateauLastActiveMs <= 0L) 1e6 else (now.millis - dayPlateauLastActiveMs) / 60_000.0
 
     private var nightHangMemo: NightHang? = null
     private var nightHangMemoAtMs: Long = 0L
@@ -11129,7 +11317,8 @@ class FCLvNext(
         val riseMs = nowMs - NightPlateau.RISE_WINDOW_MIN * 60_000L
         val bgRiseStart = input.bgHistory.minByOrNull { abs(it.first.millis - riseMs) }
             ?.takeIf { abs(it.first.millis - riseMs) <= tolerance }?.second ?: return NightHang(0.0, shortfall)
-        val factor = NightPlateau.hangFactor(shortfall, lowestDev, input.bgNow - bgRiseStart)
+        val rise45 = input.bgNow - bgRiseStart
+        val factor = NightPlateau.hangFactor(shortfall, lowestDev, rise45)
         return NightHang(factor, shortfall)
     }
 
@@ -11188,6 +11377,11 @@ class FCLvNext(
             declineStreakMinutes = 0.0
             declineStreakPeakBg = null
             nieuweMaaltijdTrogBevestigd = false
+            flatTroughMinutes = 0.0
+            flatTroughIobRatioPeak = 0.0
+            flatTroughIobDropBest = 0.0
+            flatTroughStartBg = 0.0
+            flatTroughStretchGate = 1.0
             lastNieuweMaaltijdResetAt = null
 
             status.append("MEAL EPISODE START id=$activeMealEpisodeId\n")
@@ -11253,6 +11447,11 @@ class FCLvNext(
             declineStreakMinutes = 0.0
             declineStreakPeakBg = null
             nieuweMaaltijdTrogBevestigd = false
+            flatTroughMinutes = 0.0
+            flatTroughIobRatioPeak = 0.0
+            flatTroughIobDropBest = 0.0
+            flatTroughStartBg = 0.0
+            flatTroughStretchGate = 1.0
             lastNieuweMaaltijdResetAt = null
         }
 
@@ -11954,6 +12153,83 @@ class FCLvNext(
     }
 
     /**
+     * A rise that gets no insulin. See [RiseWithoutDose] for the why and for the whole safety story.
+     *
+     * Called from [getAdvice] AFTER every brake and BEFORE [applyIobHardCap], so the IOB hard cap, the peak approach
+     * taper and the afterload guard still run over whatever this adds.
+     */
+    private fun applyRiseWithoutDose(
+        ctx: FCLvNextContext,
+        config: FCLvNextConfig,
+        now: DateTime,
+        status: StringBuilder,
+        doseIn: Double,
+        hypoActive: Boolean
+    ): Double {
+        val elapsed = if (riseWithoutDoseLastSeenMs <= 0L) 5.0 else (now.millis - riseWithoutDoseLastSeenMs) / 60_000.0
+        riseWithoutDoseLastSeenMs = now.millis
+        val d5 = rawBgRise(ctx, 5)
+        val d10 = rawBgRise(ctx, 10)
+        val d15 = rawBgRise(ctx, 15)
+        val riseW = RiseWithoutDose.riseWeight(d5, d10, d15)
+        val shortfallW = RiseWithoutDose.shortfallWeight(doseIn, d5, config.maxSMB)
+        // The counter keeps running in every cycle, also in the ones where the card gives nothing.
+        riseWithoutDoseMinutes = RiseWithoutDose.nextMinutes(riseWithoutDoseMinutes, riseW, shortfallW, elapsed)
+        val slider = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.RISE_WITHOUT_DOSE)
+        if (slider <= 0.0 || doseIn < 0.0) return doseIn
+        // Never in a cycle where a safety layer cut or the hypo check is on.
+        val safetyCutU = doseCutTrace.cutBy(RiseWithoutDose.SAFETY_LAYERS) + (if (hypoActive) 1.0 else 0.0)
+        if (safetyCutU > 0.005) return doseIn
+        while (riseWithoutDoseReleases.isNotEmpty() &&
+            now.millis - riseWithoutDoseReleases.first().tsMs > NightPlateau.BUDGET_WINDOW_MIN * 60_000L
+        ) {
+            riseWithoutDoseReleases.removeFirst()
+        }
+        val budgetLeftU =
+            (RiseWithoutDose.budgetU(config.maxSMB) - riseWithoutDoseReleases.sumOf { it.releasedU }).coerceAtLeast(0.0)
+        // Max SMB is capped earlier in the cycle, so this card has to respect it itself.
+        val roomU = (config.maxSMB - doseIn).coerceAtLeast(0.0)
+        val weight = RiseWithoutDose.weight(riseWithoutDoseMinutes, riseW, shortfallW)
+        val extraU = RiseWithoutDose.doseU(slider, config.maxSMB, riseWithoutDoseMinutes, riseW, shortfallW)
+            .coerceAtMost(budgetLeftU)
+            .coerceAtMost(roomU)
+        if (extraU < RiseWithoutDose.MIN_STORE_U) return doseIn
+        riseWithoutDoseReleases.addLast(HangRelease(now.millis, extraU))
+        val newDose = doseIn + extraU
+        status.append(
+            ("STIJGING ZONDER DOSERING: +%.2fU (%.2f->%.2fU, weging %.2f, %dm stijgend zonder insuline, " +
+                "delta5 %.2f, delta10 %.2f, delta15 %.2f, budget over %.2fU)\n")
+                .format(
+                    extraU, doseIn, newDose, weight, riseWithoutDoseMinutes.toInt(),
+                    d5, d10, d15, budgetLeftU
+                )
+        )
+        doseCutTrace.mark("RISE_WITHOUT_DOSE", newDose)
+        try {
+            RiseWithoutDose.addEvent(
+                context, RiseWithoutDose.Event(now.millis, weight, extraU, riseWithoutDoseMinutes)
+            )
+        } catch (_: Exception) {
+        }
+        return newDose
+    }
+
+    /**
+     * The raw rise over the last [minutes] minutes in mmol, straight from the BG history. Not a fit, so it lags
+     * nothing; see the KDoc of [RiseWithoutDose]. Returns 0 when there is no reading that far back.
+     */
+    private fun rawBgRise(ctx: FCLvNextContext, minutes: Int): Double {
+        val history = ctx.input.bgHistory
+        if (history.isEmpty()) return 0.0
+        val newest = history.maxByOrNull { it.first.millis } ?: return 0.0
+        val wantedMs = newest.first.millis - minutes * 60_000L
+        val older = history
+            .filter { it.first.millis <= wantedMs + 150_000L && it.first.millis >= wantedMs - 150_000L }
+            .minByOrNull { abs(it.first.millis - wantedMs) } ?: return 0.0
+        return newest.second - older.second
+    }
+
+    /**
      * IOB hard cap with a dynamic overshoot, then the peak approach taper. Only lowers the dose. Returns the new dose.
      * Moved out of `getAdvice` without any change in behavior.
      */
@@ -12269,6 +12545,9 @@ class FCLvNext(
         if (!coverDecayAppliedThisCycle) {
             lateDecayMul = blendCoverDecay(ctx, lateDecayMul, episodeCommitCount + 1, now.millis, status)
         }
+        // 18/12/2026, card 9 LATE_POT: less insulin late in a meal. Before the night plateau, the day plateau (card 8) and the
+        // Temp Override extra, so those are never cut. The safety layers after this point still act.
+        commandedDose = applyLatePot(ctx, input, now, status, commandedDose)
         // Experiment "night plateau" (4/12/2026, see NightPlateau): state per cycle (samples, lock, quality). Not a dose layer
         // by itself. It only lets the ceiling below go up a little, at night, when the BG hangs above target.
         val nightPlateauStrength = NightPlateau.effectiveStrength(
@@ -12550,10 +12829,19 @@ class FCLvNext(
                 }
             }
             // The CSV columns come from these events (merged at export), so the log row is not touched.
-            if (newMealWeightThisCycle > NEW_MEAL_MIN_WEIGHT || advanceU > 0.0 || paybackU > 0.0) {
+            // 19/12/2026: also log a cycle where only the flat trough is armed. That is how a stretch
+            // that armed but never fired becomes visible in the CSV, which is what the minute limits of
+            // FlatTrough are tuned on. The weight is only above 0 from FlatTrough.MINUTES_FROM, so this
+            // adds tens of rows a day, not one per cycle.
+            if (newMealWeightThisCycle > NEW_MEAL_MIN_WEIGHT || advanceU > 0.0 || paybackU > 0.0 ||
+                flatTroughWeightThisCycle > 0.0
+            ) {
                 NewMealPayback.addEvent(
                     context,
-                    NewMealPayback.Event(nowMs, newMealWeightThisCycle, advanceU, paybackU, newMealBalanceU)
+                    NewMealPayback.Event(
+                        nowMs, newMealWeightThisCycle, advanceU, paybackU, newMealBalanceU,
+                        flatTroughWeightThisCycle
+                    )
                 )
             }
         }
@@ -13466,6 +13754,19 @@ class FCLvNext(
         return IobRelax.blendFactor(original, factorRel, iobRelaxWeightThisCycle)
     }
 
+    /**
+     * The IOB ratio the peak IOB brake works with (19/12/2026). The brake itself only knows IOB / max IOB and never looks at the
+     * BG, while the rest of the code already lowers the cover at a high BG ([CoverIsf.factor]). Part of that curve is applied
+     * here too, so the brake does not believe in more cover than the other brakes do. See [CoverIsf.brakeIobScale].
+     * Never higher than the real IOB ratio, so this can only make the brake looser, never tighter.
+     */
+    private fun peakBrakeIobRatio(ctx: FCLvNextContext): Double? {
+        val relaxed = iobRelaxBrakeRatio(ctx)
+        val scale = CoverIsf.brakeIobScale(ctx.input.bgNow, ctx.input.targetBG)
+        if (scale >= 1.0) return relaxed
+        return ((relaxed ?: ctx.iobRatio) * scale).coerceIn(0.0, ctx.iobRatio)
+    }
+
     /** Experiment IOB_RELAX: IOB ratio for the peak brake only. Null = no change (the normal ratio is used). */
     private fun iobRelaxBrakeRatio(ctx: FCLvNextContext): Double? {
         val w = iobRelaxWeight(ctx)
@@ -13562,6 +13863,7 @@ class FCLvNext(
         explosiveRiseMulThisCycle = 1.0
         explosiveRiseActiveThisCycle = false
         projectedMinNoInsulinThisCycle = -1.0
+        flatTroughWeightThisCycle = 0.0
         newMealWeightThisCycle = 0.0
         newMealAdvanceShareThisCycle = 0.0
         // 17/12/2026: log the real state of the override from the start (see the helper).
@@ -14328,6 +14630,9 @@ class FCLvNext(
         // ─────────────────────────────────────────────
 
 
+
+        // Staat BEWUST hier: achter alle remmen, vlak voor de IOB-controles. Zie RiseWithoutDose.
+        commandedDose = applyRiseWithoutDose(ctx, config, now, status, commandedDose, logRow.hypoActive)
 
         commandedDose = applyIobHardCap(ctx, input, postPeak, logRow, status, commandedDose)
 

@@ -11,10 +11,12 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyExperimentLog
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyNeedFollow
 import app.aaps.plugins.aps.openAPSFCL.vnext.BigRiseRelaxLog
 import app.aaps.plugins.aps.openAPSFCL.vnext.DayPlateau
+import app.aaps.plugins.aps.openAPSFCL.vnext.LatePot
 import app.aaps.plugins.aps.openAPSFCL.vnext.FirstCommitExtra
 import app.aaps.plugins.aps.openAPSFCL.vnext.IobRelativeLog
 import app.aaps.plugins.aps.openAPSFCL.vnext.NewMealPayback
 import app.aaps.plugins.aps.openAPSFCL.vnext.RiseStats
+import app.aaps.plugins.aps.openAPSFCL.vnext.RiseWithoutDose
 import app.aaps.plugins.aps.openAPSFCL.vnext.InsulinActivityLog
 import app.aaps.plugins.aps.openAPSFCL.vnext.NightPlateau
 import app.aaps.plugins.aps.openAPSFCL.vnext.TempBasalWatchdog
@@ -824,6 +826,8 @@ class FCLCycleLogRepository @Inject constructor(
         val firstCommitEvents = try { FirstCommitExtra.loadEvents(context) } catch (_: Exception) { emptyList() }
         val bigRiseEvents = try { BigRiseRelaxLog.loadEvents(context) } catch (_: Exception) { emptyList() }
         val dayPlateauEvents = try { DayPlateau.loadEvents(context) } catch (_: Exception) { emptyList() }
+        val riseWithoutDoseEvents = try { RiseWithoutDose.loadEvents(context) } catch (_: Exception) { emptyList() }
+        val latePotEvents = try { LatePot.loadEvents(context) } catch (_: Exception) { emptyList() }
         // The personal reference as it is now (it changes slowly), for the relative cover column.
         val coverReference = try { InsulinBudget.reference(context) } catch (_: Exception) { Double.NaN }
 
@@ -857,7 +861,7 @@ class FCLCycleLogRepository @Inject constructor(
                         capEvents, flatEvents, ovrBrakeEvents,
                         slowRiseEvents, coverDecayEvents, doseCutEvents, coverReference, earlyExperimentEvents, iobRelativeEvents,
                         newMealEvents, watchdogEvents, activityEvents, nightPlateauEvents, needFollowEvents, firstCommitEvents, bigRiseEvents,
-                        dayPlateauEvents
+                        dayPlateauEvents, riseWithoutDoseEvents, latePotEvents
                     )
                 )
                 writer.newLine()
@@ -1028,8 +1032,16 @@ private fun csvHeader(sep: String): String = listOf(
     // Big rise relax experiment (15/12/2026): how much the brake factor went up (0 to 1) and the extra dose (U) of this cycle.
     // See BigRiseRelaxLog.
     "big_rise_relax_brake", "big_rise_relax_u",
-    // Day plateau experiment (17/12/2026): the score (0 to 1) and the extra dose (U) of this cycle. See DayPlateau.
-    "day_plateau_score", "day_plateau_u"
+    // Day plateau experiment (17/12/2026): the weight (0 to 1) and the extra dose (U) of this cycle. See DayPlateau.
+    // day_plateau_hang_min (20/12/2026): how many minutes the BG had been hanging in that cycle. Was day_plateau_cut_u.
+    "day_plateau_score", "day_plateau_u", "day_plateau_hang_min",
+    // Late pot, card 9 (18/12/2026): the pot (U), the room left in it (U) and the cut of this cycle (U). See LatePot.
+    "late_pot_u", "late_pot_room_u", "late_pot_cut_u",
+    // Flat trough (19/12/2026): the trough weight of the flat route, 0 to 1. 0 means the trough came the old way
+    // (a fall of 1.0 mmol), or there was no trough at all. See FlatTrough.
+    "flat_trough_w",
+    // rise_nodose_* (20/12/2026): the card for a rise that gets no insulin. See RiseWithoutDose.
+    "rise_nodose_u", "rise_nodose_min"
 ).joinToString(sep)
 
 // ── CSV regel — delta_target afgeleid als bg - target ────────────────────
@@ -1080,9 +1092,14 @@ private fun FCLCycleLogEntity.toCsvLine(
     needFollowEvents: List<EarlyNeedFollow.Event> = emptyList(),
     firstCommitEvents: List<FirstCommitExtra.Event> = emptyList(),
     bigRiseEvents: List<BigRiseRelaxLog.Event> = emptyList(),
-    dayPlateauEvents: List<DayPlateau.Event> = emptyList()
+    dayPlateauEvents: List<DayPlateau.Event> = emptyList(),
+    riseWithoutDoseEvents: List<RiseWithoutDose.Event> = emptyList(),
+    latePotEvents: List<LatePot.Event> = emptyList()
 ): String {
+    val latePotEvent = LatePot.nearest(latePotEvents, timestampMs, LatePot.CSV_TOLERANCE_MS)
     val dayPlateauEvent = DayPlateau.nearest(dayPlateauEvents, timestampMs, DayPlateau.CSV_TOLERANCE_MS)
+    val riseWithoutDoseEvent =
+        RiseWithoutDose.nearest(riseWithoutDoseEvents, timestampMs, RiseWithoutDose.CSV_TOLERANCE_MS)
     val bigRiseEvent = BigRiseRelaxLog.nearest(bigRiseEvents, timestampMs, BigRiseRelaxLog.CSV_TOLERANCE_MS)
     val firstCommitEvent = FirstCommitExtra.nearest(firstCommitEvents, timestampMs, FirstCommitExtra.CSV_TOLERANCE_MS)
     val needFollowEvent = EarlyNeedFollow.nearest(needFollowEvents, timestampMs, EarlyNeedFollow.CSV_TOLERANCE_MS)
@@ -1252,6 +1269,12 @@ private fun FCLCycleLogEntity.toCsvLine(
         // ── BIG RISE RELAX (15/12/2026) ── see BigRiseRelaxLog.
         d3(bigRiseEvent?.brakeGiven ?: 0.0), d3(bigRiseEvent?.givenU ?: 0.0),
         // ── DAY PLATEAU (17/12/2026) ── see DayPlateau.
-        d3(dayPlateauEvent?.score ?: 0.0), d3(dayPlateauEvent?.extraU ?: 0.0)
+        d3(dayPlateauEvent?.score ?: 0.0), d3(dayPlateauEvent?.extraU ?: 0.0), d3(dayPlateauEvent?.hangMin ?: 0.0),
+        // ── LATE POT, CARD 9 (18/12/2026) ── see LatePot.
+        d3(latePotEvent?.potU ?: 0.0), d3(latePotEvent?.roomU ?: 0.0), d3(latePotEvent?.cutU ?: 0.0),
+        // -- FLAT TROUGH (19/12/2026) -- see FlatTrough. Rides along on the new-meal event.
+        d3(newMealEvent?.flatTroughW ?: 0.0),
+        // -- RISE WITHOUT DOSE, CARD 10 (20/12/2026) -- see RiseWithoutDose.
+        d3(riseWithoutDoseEvent?.extraU ?: 0.0), d3(riseWithoutDoseEvent?.minutes ?: 0.0)
     ).joinToString(sep)
 }

@@ -36,4 +36,61 @@ class CoverIsfTest {
             x += 0.1
         }
     }
+
+    // 19/12/2026: part of the cover curve also counts for the peak IOB brake
+
+    @Test
+    fun theBrakeIsOffByDefault() {
+        // 19/12/2026: the default went to 0 after the week runs, see the kdoc at brakeBlend. At 0 the
+        // scale is 1.0 everywhere, so the peak IOB brake works exactly as it did before 19/12.
+        assertThat(CoverIsf.DEFAULT_BRAKE_BLEND).isEqualTo(0.0)
+        CoverIsf.brakeBlend = CoverIsf.DEFAULT_BRAKE_BLEND
+        assertThat(CoverIsf.brakeIobScale(5.4, 5.4)).isWithin(1e-9).of(1.0)
+        assertThat(CoverIsf.brakeIobScale(10.4, 5.4)).isWithin(1e-9).of(1.0)
+        assertThat(CoverIsf.brakeIobScale(20.0, 5.4)).isWithin(1e-9).of(1.0)
+    }
+
+    @Test
+    fun theBrakeScaleIsOneAtTargetAndSmallerAboveIt() {
+        val before = CoverIsf.brakeBlend
+        try {
+            CoverIsf.brakeBlend = 0.5
+            assertThat(CoverIsf.brakeIobScale(5.4, 5.4)).isWithin(1e-9).of(1.0)
+            assertThat(CoverIsf.brakeIobScale(4.0, 5.4)).isWithin(1e-9).of(1.0)
+            // BG 10.4 with target 5.4 is 5.0 above it: the curve is about 0.56, half of that is about 0.78
+            assertThat(CoverIsf.brakeIobScale(10.4, 5.4)).isWithin(0.02).of(0.78)
+            assertThat(CoverIsf.brakeIobScale(10.4, 5.4)).isGreaterThan(CoverIsf.factor(10.4, 5.4))
+        } finally {
+            CoverIsf.brakeBlend = before
+        }
+    }
+
+    @Test
+    fun aBlendOfZeroChangesNothingAndOneIsTheWholeCurve() {
+        val before = CoverIsf.brakeBlend
+        try {
+            CoverIsf.brakeBlend = 0.0
+            assertThat(CoverIsf.brakeIobScale(12.0, 5.4)).isWithin(1e-9).of(1.0)
+            CoverIsf.brakeBlend = 1.0
+            assertThat(CoverIsf.brakeIobScale(12.0, 5.4)).isWithin(1e-9).of(CoverIsf.factor(12.0, 5.4))
+        } finally {
+            CoverIsf.brakeBlend = before
+        }
+    }
+
+    @Test
+    fun theBrakeScaleFallsSmoothlyWithTheBg() {
+        // With a blend set, so this still checks the shape of the curve and not just a flat 1.0
+        CoverIsf.brakeBlend = 0.5
+        var bg = 5.4
+        var prev = CoverIsf.brakeIobScale(bg, 5.4)
+        while (bg <= 20.0) {
+            val x = CoverIsf.brakeIobScale(bg, 5.4)
+            assertThat(x).isAtMost(prev + 1e-12)
+            assertThat(prev - x).isLessThan(0.02)
+            prev = x
+            bg += 0.1
+        }
+        CoverIsf.brakeBlend = CoverIsf.DEFAULT_BRAKE_BLEND
+    }
 }

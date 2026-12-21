@@ -84,6 +84,12 @@ object ExperimentStrengths {
         DAY_PLATEAU("day_plateau", maxPercent = 100, stepPercent = 5),
 
         /**
+         * Extra dose when the BG climbs hard while almost nothing comes out, several cycles in a row. Sits behind
+         * every brake, with only the IOB controls after it. See [RiseWithoutDose]. Starts at 0: not measured yet.
+         */
+        RISE_WITHOUT_DOSE("rise_without_dose", maxPercent = 100, stepPercent = 5),
+
+        /**
          * On a big, fast rise with a high BG, no recent low and a low IOB cover, up to half of the cut of the IOB brake and
          * the step decay brake is given back (0 to 100 percent, off by default). See [BigRiseRelax].
          */
@@ -107,7 +113,14 @@ object ExperimentStrengths {
          */
         FIRST_COMMIT_PAYBACK(
             "first_commit_payback", maxPercent = 75, defaultPercent = 50, stepPercent = 5, lowerIsRisky = true, minPercent = 25
-        )
+        ),
+
+        /**
+         * Card 9 (18/12/2026): less insulin late in a meal (from 120 minutes after the start), when the meal already had about as
+         * much as a usual meal needs (0 to 100 percent, off by default; 100 is the strongest brake). A higher strength gives LESS
+         * insulin, so lowering it needs the PIN. See [LatePot].
+         */
+        LATE_POT("late_pot", maxPercent = 100, stepPercent = 5, lowerIsRisky = true)
     }
 
     /** Old settings from before 8/11/2026. They are read once, until the user saves a new strength. */

@@ -238,4 +238,25 @@ class CoverDecayTest {
             last = b
         }
     }
+
+    @Test
+    fun theSimulationCanSetTheBlendWeightDirectly() {
+        val before = CoverDecay.blendWeightOverride
+        try {
+            // off by default, so nothing changes on the phone
+            CoverDecay.blendWeightOverride = 0.0
+            assertThat(CoverDecay.weight(0.35, 1.0)).isWithin(1e-9).of(0.35 * CoverDecay.WEIGHT_AT_100)
+            // set: it is the weight itself, whatever the strength says
+            CoverDecay.blendWeightOverride = 0.50
+            assertThat(CoverDecay.weight(0.35, 1.0)).isWithin(1e-9).of(0.50)
+            assertThat(CoverDecay.weight(1.5, 1.0)).isWithin(1e-9).of(0.50)
+            // the night still turns it off, and it never passes 1
+            assertThat(CoverDecay.weight(0.35, 0.0)).isEqualTo(0.0)
+            assertThat(CoverDecay.weight(0.35, 0.5)).isWithin(1e-9).of(0.25)
+            CoverDecay.blendWeightOverride = 5.0
+            assertThat(CoverDecay.weight(0.35, 1.0)).isWithin(1e-9).of(1.0)
+        } finally {
+            CoverDecay.blendWeightOverride = before
+        }
+    }
 }

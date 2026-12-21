@@ -7,6 +7,7 @@ import app.aaps.core.keys.DoubleKey
 import app.aaps.core.keys.IntKey
 import app.aaps.core.keys.StringKey
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.plugins.aps.openAPSFCL.vnext.CircadianIsfSettings
 import app.aaps.plugins.aps.openAPSFCL.vnext.ExperimentStrengths
 import app.aaps.plugins.aps.openAPSFCL.vnext.FclProfileBridge
 import app.aaps.plugins.aps.openAPSFCL.vnext.InsulinBudget
@@ -41,7 +42,10 @@ object FclSettingsExport {
         "fl_prefs",                // frontload learner
         "fcl_ai_param_store",      // approved parameter overrides
         InsulinBudget.PREFS_NAME,  // personal reference (insulin per rise)
-        ExperimentStrengths.PREFS_NAME   // strength (percent) of the slow rise, fast meal, extra early dose and earlier alert experiments
+        ExperimentStrengths.PREFS_NAME,  // strength (percent) of the slow rise, fast meal, extra early dose and earlier alert experiments
+        // 18/12/2026: the circadian ISF was not exported, so a log could not tell whether it was on and with which curve.
+        // It changes the ISF of every cycle (3.1 to 4.9 mmol/L per U over the day for Ecko), so a replay without it is wrong.
+        CircadianIsfSettings.PREFS_NAME  // circadian ISF: on/off, own mean ISF, amplitude
     )
 
     /** Internal tuning values (Double). Add a key here and it is exported. */

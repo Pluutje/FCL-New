@@ -155,11 +155,30 @@ object CoverDecay {
         1.0 - (1.0 - FLOOR) * smooth01((relativeCover - START) / SPAN)
 
     /**
-     * Part of the new decay in the blend: [WEIGHT_AT_100] at strength 1.0, linear in the strength (0 to 1.5),
-     * times the day weight (1 = day, 0 = night).
+     * Simulation only: above 0 this IS the blend weight, whatever the strength says. 0 (the default) leaves the
+     * normal calculation alone, so nothing changes on the phone. Set from `sim:cover_blend`.
+     *
+     * WHY (20/12/2026): with the strength fixed at 35 percent the blend weight is 0.35 x 0.20 = 0.07, so the decay
+     * that follows the IOB cover carries seven percent and the decay that counts commits carries the other
+     * ninety-three. Measured over 14 to 21/12 there were 132 cycles a week where the old decay stood under 0.6 while
+     * the IOB was under 1.5, and in the cycles where COMMIT_DECAY_ANCHOR_CAPS cut at an IOB under 1 the BG went on
+     * rising in 78 percent of them. Seven percent is too little to answer that, and even the top of the slider only
+     * reaches 1.5 x 0.20 = 0.30. This knob exists to measure what a real weight would do before anything is changed
+     * for good.
      */
-    fun weight(strength: Double, dayWeight: Double): Double =
-        strength.coerceIn(0.0, 1.5) * WEIGHT_AT_100 * dayWeight.coerceIn(0.0, 1.0)
+    @Volatile
+    var blendWeightOverride: Double = 0.0
+
+    /**
+     * Part of the new decay in the blend: [WEIGHT_AT_100] at strength 1.0, linear in the strength (0 to 1.5),
+     * times the day weight (1 = day, 0 = night). [blendWeightOverride] replaces it in a simulation.
+     */
+    fun weight(strength: Double, dayWeight: Double): Double {
+        val day = dayWeight.coerceIn(0.0, 1.0)
+        val override = blendWeightOverride
+        if (override > 0.0 && override.isFinite()) return (override.coerceAtMost(1.0) * day)
+        return strength.coerceIn(0.0, 1.5) * WEIGHT_AT_100 * day
+    }
 
     /**
      * How much a weaker decay (a bigger dose) counts, 0 to 1. The lower of the two slopes is used.

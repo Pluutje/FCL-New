@@ -1,6 +1,8 @@
 package app.aaps.plugins.aps.openAPSFCL.sim
 
+import app.aaps.plugins.aps.openAPSFCL.vnext.DayPlateau
 import app.aaps.plugins.aps.openAPSFCL.vnext.FCLvNextInput
+import app.aaps.plugins.aps.openAPSFCL.vnext.LatePot
 import org.joda.time.DateTime
 import org.joda.time.DateTimeUtils
 import org.json.JSONObject
@@ -39,7 +41,11 @@ object FclSimLoop {
         val minDoseU: Double, val delayMs: Double,
         val extraFrac: Double, val payFrac: Double, val parts: Int, val skip: Int, val commitMinU: Double, val timeMode: Boolean,
         val debtMode: Boolean = false, val fullMs: Double = 0.0, val endMs: Double = 0.0,
-        val lowFrom: Double = 4.0, val lowTo: Double = 5.0
+        val lowFrom: Double = 4.0, val lowTo: Double = 5.0,
+        val potRiseMmol: Double = 0.0, val potUPerMmol: Double = 0.0, val potMul: Double = 0.0, val potGrow: Double = 1.2,
+        val potFromMs: Double = 0.0,
+        val potHang: Boolean = false,
+        val card9Percent: Int = 0
     )
 
     /** 0 at x = 0 and below, 1 at x = 1 and above, smooth in between. */
@@ -47,6 +53,24 @@ object FclSimLoop {
         val t = x.coerceIn(0.0, 1.0)
         return t * t * (3 - 2 * t)
     }
+
+    /** Least squares slope (mmol/L/h) of the BG points of the last [minutes] minutes; NaN with fewer than 2 points. */
+    private fun slopeOf(history: ArrayDeque<Pair<DateTime, Double>>, minutes: Int): Double {
+        val last = history.lastOrNull() ?: return Double.NaN
+        val from = last.first.millis - minutes * 60_000L
+        val pts = history.filter { it.first.millis >= from }
+        if (pts.size < 2) return Double.NaN
+        val xs = pts.map { (it.first.millis - from) / 3_600_000.0 }
+        val ys = pts.map { it.second }
+        val mx = xs.average()
+        val my = ys.average()
+        val sxx = xs.sumOf { (it - mx) * (it - mx) }
+        if (sxx <= 0.0) return Double.NaN
+        return xs.indices.sumOf { (xs[it] - mx) * (ys[it] - my) } / sxx
+    }
+
+    /** Minutes over which the late pot fades in (see potFromMin). */
+    private const val POT_FADE_MIN = 30.0
 
     /** A dose of at least this size (bolus plus basal of one cycle) counts as the first commit of a meal window. */
     private const val FIRST_COMMIT_MIN_U = 1.0
@@ -156,6 +180,20 @@ object FclSimLoop {
         //   dose (never more than the dose) until the debt is paid. The step is full until fullMin (field 15), fades to 0 at
         //   endMin (field 16), then the debt is dropped. Low BG: the step fades out between lowFrom and lowTo (fields 17, 18) and
         //   the debt is dropped below lowFrom. Set parts to 0 in this mode.
+        //  Meal pot (fields 19 to 22, 18/12/2026, 0 = off): potRise = usual total rise of a meal (mmol/L), potUPerMmol = usual
+        //   insulin per mmol/L of rise, above the profile basal share (as u240 in meal_timing), potMul = size of the pot, potGrow (default 1.2). The pot (U) is
+        //   potMul x potUPerMmol x expected total rise, with expected total rise = max(potRise, potGrow x rise so far). The rise
+        //   so far is from the lowest simulated BG since 90 minutes before the window start. Every dose in the window is
+        //   multiplied by smooth(room / dose), room = pot - insulin given in the window so far above the profile basal share.
+        //   The algorithm gives one total dose per cycle (as temp basal, bolus or both, see the dose distribution style); the pot
+        //   cuts that total, bolus and basal part in the same proportion. Only a share as big as the profile basal is never cut. So a steep start
+        //   still gets its dose at once, but the total of a meal no longer grows with the slope, only with the rise itself.
+        //  potFromMin (field 23, default 0): "late pot". The pot only cuts from this many minutes after the window start; it fades
+        //   in smoothly over [POT_FADE_MIN] minutes, no step. The insulin of the early minutes still counts for the pot.
+        //  potHang (field 24, 1 = on): the pot does not brake while the BG hangs high (slow carbs still there). Hang weight =
+        //   DayPlateau.flatFactor(slope 20 min) x DayPlateau.heightFactor(BG, target), the same measure as card 8.
+        //  card9Percent (field 25): card 9 exactly as in the app, with this slider (0 to 100): the functions of LatePot for the pot
+        //   share, the time weight (meal start = window start + 30 minutes), the hang weight and the cut. Uses potRise and potUPerMmol.
         val windows = windowSpec.split('|').filter { it.count { c -> c == ':' } >= 2 }.map {
             val p = it.split(':')
             MealWindow(
@@ -167,7 +205,12 @@ object FclSimLoop {
                 p.getOrNull(12)?.toInt() ?: 0, p.getOrNull(13)?.toDouble() ?: FIRST_COMMIT_MIN_U,
                 p.getOrNull(14) == "1",
                 p.getOrNull(14) == "2", (p.getOrNull(15)?.toDouble() ?: 30.0) * 60_000.0, (p.getOrNull(16)?.toDouble() ?: 75.0) * 60_000.0,
-                p.getOrNull(17)?.toDouble() ?: 4.0, p.getOrNull(18)?.toDouble() ?: 5.0
+                p.getOrNull(17)?.toDouble() ?: 4.0, p.getOrNull(18)?.toDouble() ?: 5.0,
+                p.getOrNull(19)?.toDouble() ?: 0.0, p.getOrNull(20)?.toDouble() ?: 0.0, p.getOrNull(21)?.toDouble() ?: 0.0,
+                p.getOrNull(22)?.toDouble() ?: 1.2,
+                (p.getOrNull(23)?.toDouble() ?: 0.0) * 60_000.0,
+                p.getOrNull(24) == "1",
+                p.getOrNull(25)?.toIntOrNull() ?: 0
             )
         }
         val windowMode = useAlgorithm && windows.isNotEmpty()
@@ -183,6 +226,8 @@ object FclSimLoop {
         var debtLeft = 0.0
         var debtStep = 0.0
         var grantMs = 0L
+        var potGivenU = 0.0
+        var potLowBg = Double.NaN
         // Max SMB for the extra dose: the lowest of the profile limit and the learned value
         val effectiveJson = settings?.optJSONObject("effective")
         val profileJson = settings?.optJSONObject("settings")
@@ -190,6 +235,10 @@ object FclSimLoop {
         val maxSmbNight = min(effectiveJson?.optDouble("max_smb_night", 2.0) ?: 2.0, profileJson?.optDouble("max_bolus_nacht", 99.0) ?: 99.0)
         // Per window: every dose of 1.0 U or more the algorithm wanted (before scaling and payback), for the analysis
         val commitLog = StringBuilder()
+        // 18/12/2026: the status lines of the day plateau card, so the effect of card 8 can be counted in a run.
+        val cardLog = StringBuilder()
+        // 19/12/2026: the new-meal reset and the flat trough, so a run can be checked per firing.
+        val troughLog = StringBuilder()
 
         try {
             for (i in 0 until n) {
@@ -216,6 +265,8 @@ object FclSimLoop {
                     partsLeft = 0
                     skipLeft = 0
                     debtLeft = 0.0
+                    potGivenU = 0.0
+                    potLowBg = history.filter { it.first.millis >= r.tsMs - 90 * 60_000L }.minOfOrNull { it.second } ?: bg
                 }
                 activeWindow = window
                 simBg[i] = bg
@@ -245,6 +296,14 @@ object FclSimLoop {
                     )
                     try {
                         val advice = fcl.getAdvice(input)
+                        advice.statusText.lineSequence().filter { it.startsWith("DAG-PLATEAU") }.forEach {
+                            cardLog.append("${r.tsMs};%.2f;".format(bg)).append(it.trim()).append('\n')
+                        }
+                        advice.statusText.lineSequence()
+                            .filter { it.startsWith("VLAKKE TROG") || it.startsWith("NIEUWE") }
+                            .forEach {
+                                troughLog.append("${r.tsMs};%.2f;".format(bg)).append(it.trim()).append('\n')
+                            }
                         var bolusPart = if (advice.shouldDeliver) advice.bolusAmount else 0.0
                         var basalPart = if (advice.shouldDeliver) advice.basalRate / 12.0 else 0.0
                         if (window != null) {
@@ -332,6 +391,52 @@ object FclSimLoop {
                                 if (cutBolus + cutBasal > 0) commitLog.append("PAID;${window.from};${(r.tsMs - window.from) / 60000};%.3f;%.2f\n".format(cutBolus + cutBasal, debtU))
                             }
                         }
+                        if (window != null && window.card9Percent > 0 && window.potUPerMmol > 0.0) {
+                            // Card 9 as in the app (LatePot)
+                            potLowBg = if (potLowBg.isNaN()) bg else min(potLowBg, bg)
+                            val usual = LatePot.Usual(window.potRiseMmol, window.potUPerMmol, LatePot.MIN_MEALS)
+                            val pot = LatePot.potU(usual, LatePot.potShare(window.card9Percent), bg - potLowBg)
+                            val minutes = (r.tsMs - window.from) / 60_000.0 - 30.0
+                            val slope = slopeOf(history, 20)
+                            val hang = if (slope.isNaN()) 0.0 else LatePot.hangWeight(slope, bg, r.target)
+                            val wanted = bolusPart + basalPart
+                            val newDose = LatePot.cutDose(wanted, r.profileBasalUh / 12.0, pot, potGivenU, LatePot.timeWeight(minutes), hang)
+                            if (wanted > 0.0 && newDose < wanted) {
+                                val g = newDose / wanted
+                                bolusPart *= g
+                                basalPart *= g
+                                if (wanted - newDose > 0.001) commitLog.append("POT;${window.from};${(r.tsMs - window.from) / 60000};%.3f;%.3f;%.2f\n".format(wanted, newDose, pot - potGivenU))
+                            }
+                        } else if (window != null && window.potMul > 0.0 && window.potUPerMmol > 0.0) {
+                            // Meal pot: the total (above the profile basal share) follows the expected total rise, not the slope
+                            potLowBg = if (potLowBg.isNaN()) bg else min(potLowBg, bg)
+                            val riseSoFar = (bg - potLowBg).coerceAtLeast(0.0)
+                            val expected = max(window.potRiseMmol, window.potGrow * riseSoFar)
+                            val pot = window.potMul * window.potUPerMmol * expected
+                            val basalSlot = r.profileBasalUh / 12.0
+                            val wanted = bolusPart + basalPart
+                            val above = (wanted - basalSlot).coerceAtLeast(0.0)
+                            if (above > 0.0) {
+                                // Only the part above the profile basal share is cut; bolus and basal part keep their proportion
+                                val late = if (window.potFromMs > 0.0) {
+                                    smoothRamp((r.tsMs - window.from - window.potFromMs) / (POT_FADE_MIN * 60_000.0))
+                                } else {
+                                    1.0
+                                }
+                                val hang = if (window.potHang) {
+                                    val slope = slopeOf(history, 20)
+                                    if (slope.isNaN()) 0.0 else DayPlateau.flatFactor(slope) * DayPlateau.heightFactor(bg, r.target)
+                                } else {
+                                    0.0
+                                }
+                                val f = 1.0 - (1.0 - smoothRamp((pot - potGivenU) / above)) * late * (1.0 - hang)
+                                val g = (wanted - above * (1.0 - f)) / wanted
+                                bolusPart *= g
+                                basalPart *= g
+                                if (f < 0.999) commitLog.append("POT;${window.from};${(r.tsMs - window.from) / 60000};%.3f;%.3f;%.2f\n".format(wanted, bolusPart + basalPart, pot - potGivenU))
+                            }
+                        }
+                        if (window != null) potGivenU += (bolusPart + basalPart - r.profileBasalUh / 12.0).coerceAtLeast(0.0)
                         dose = bolusPart + basalPart
                         prevBolusU = bolusPart
                         prevBasalU = basalPart
@@ -388,6 +493,8 @@ object FclSimLoop {
 
         File(outPath).apply { parentFile?.mkdirs() }.writeText(out.toString())
         if (windowMode) File("$outPath.commits.txt").writeText(commitLog.toString().replace(',', '.'))
+        if (cardLog.isNotEmpty()) File("$outPath.card8.txt").writeText(cardLog.toString())
+        if (troughLog.isNotEmpty()) File("$outPath.trough.txt").writeText(troughLog.toString())
         // The rises are always found with the ISF of the log, so every world is judged on the same rises.
         val riseBasis = DoubleArray(n) { i ->
             val a = row[i]; val b = row.getOrNull(i + 1)

@@ -4,72 +4,213 @@ import android.content.Context
 import kotlin.math.abs
 
 /**
- * Day plateau (experiment DAY_PLATEAU, 17/12/2026): by day, when the BG hangs just above target, a part of the dose that the
- * brakes already let through is added once more.
+ * Day plateau (experiment DAY_PLATEAU). Rebuilt on 20/12/2026 (the user).
  *
- * WHY: on 17/12 the BG stayed at 8.1 to 8.4 for about 95 minutes (20:30 to 22:05). The persistence layer asked 4.43 U in 4 cycles,
- * the other brakes cut it to 0.69 U. A replay on the week of 10 to 17/12 gave about 0.5 U per day for this rule, and no extra dose
- * in the cycles before the 4 real lows of that week.
+ * WHY THE REBUILD: the card as it stood almost never fired. On the evening of 19/12 the BG hung between 9.1 and 10.2 from
+ * 19:00 to 22:30 with a target of 4.9. The algorithm asked 21.6 U over those three and a half hours and 8.2 U went in, of
+ * which about 1.2 U was profile basal. The card itself gave 0.64 U in 5 cycles. Three throttles stacked on top of each other:
+ *  1. the score (flat x height x IOB x hang) was zero in 84 percent of the high day cycles, mostly on the flat part,
+ *  2. the hourly budget was 0.5 x (BG - target) / ISF, which came to 0.60 U per hour that evening,
+ *  3. the card could give at most once every 15 minutes.
+ * The BG only came down after a walk at 22:10. The only thing that brings a hanging BG down is more insulin.
  *
- * HOW (all gradual, no hard steps): extra dose = dose that the brakes let through x score x slider.
- * The score is the product of five smooth parts: the long-hang factor (see [NightPlateau.hangFactor]), a flat BG, the height above
- * target, a low IOB, and the day weight (1 by day, 0 at night, where the night plateau card works).
- * At slider 100 percent the dose can be at most doubled. The extra dose is zero when a safety layer cut in the same cycle or the
- * hypo check is active. It is limited by the hourly budget of the night plateau card.
+ * WHAT IT DOES NOW: every cycle, while the BG hangs above target, the card adds a part of a ceiling. The ceiling is a share
+ * of max SMB, so it scales with the person instead of being a fixed amount: at [MAX_SHARE] the slider at 100 percent gives
+ * 10 percent of max SMB per cycle. The part given is the product of five smooth weights, so there is no hard step anywhere:
+ *
+ *  - [deltaFactor]        how far above target the BG is (the user's own idea: a percentage by delta to target)
+ *  - [iobRoomFactor]      how much room is left under max IOB; this is the feedback that stops the doses stacking
+ *  - [notFallingFactor]   zero once the BG really falls, so the card stops as soon as it worked
+ *  - [hangFactor]         how long the BG has hung; this is what keeps it a hang card and not a second dosing channel
+ *  - [activityHoldFactor] zero while the user is active and for a while after
+ *
+ * Measured over the week of 13 to 20/12 on the real log, with the slider at 50 percent (5 percent of max SMB per cycle):
+ * 4.9 U per day, 6.1 U in that evening of 19/12, and 1.1 U in all the two-hour windows before a real BG below 3.9 together.
+ * Without the hang weight the same rule is active in 38 percent of all cycles instead of 20 and the dose before a low more
+ * than doubles, so that weight is what makes it aim at the right thing.
+ *
+ * Those numbers are an UPPER BOUND. They were computed on the logged BG with the logged IOB ratio, so neither the BG feedback
+ * (the card stops itself once the BG falls) nor the IOB feedback ([iobRoomFactor] closing as the extra insulin lands) is in
+ * them. Only a closed loop run has both.
+ *
+ * WHAT STILL CUTS IT: the hypo check runs after this card, and so do max SMB and max IOB. The card gives nothing in a cycle
+ * where a safety layer cut, and nothing above the hourly budget of [budgetU].
  */
 object DayPlateau {
+
+    /** Share of max SMB that the slider at 100 percent gives per cycle. */
+    const val MAX_SHARE = 0.10
+
+    /** Distance above target (mmol/L) where the dose starts, and the span over which it reaches its full share. */
+    const val DELTA_FROM = 1.0
+    const val DELTA_SPAN = 3.0
+
+    /** IOB ratio (IOB / max IOB) up to which the full share is given, and where it reaches zero. */
+    const val IOB_ROOM_FROM = 0.35
+    const val IOB_ROOM_TO = 0.65
+
+    /** Fall (mmol/L/h) up to which the BG still counts as not falling, and where it counts as falling. */
+    const val NOT_FALLING_FROM = -0.3
+    const val NOT_FALLING_TO = -1.3
+
+    /** Minutes of hanging where the dose starts, and where it is full. */
+    const val HANG_FROM = 45.0
+    const val HANG_TO = 105.0
+
+    /** The hang counter runs above target + this, and is set back to zero below target + [HANG_RESET_BELOW]. */
+    const val HANG_COUNT_ABOVE = 1.5
+    const val HANG_RESET_BELOW = 1.0
+
+    /** Cap on the hang counter, so a very long plateau cannot build an endless credit. */
+    const val HANG_MAX_MIN = 240.0
+
+    /**
+     * Minutes after the last active cycle in which the card gives nothing at all, and the span over which it comes back.
+     * The user asked for at least a quarter of an hour (20/12/2026). The BG answer to a walk lags, so the card has to stop
+     * before the fall shows in the numbers; [notFallingFactor] cannot do that, it waits for the fall. On 19/12 the walk was
+     * picked up at 22:17 and the BG turned in the same cycle, so the detection runs with the body, not behind it, but it
+     * switched off again at 22:32 while the BG was still falling at 3 mmol/L/h. This hold covers that tail.
+     */
+    const val ACTIVITY_HOLD_MIN = 15.0
+    const val ACTIVITY_FADE_MIN = 30.0
+
+    /** Give once every this many cycles. 1 is every cycle; 2 gives the loop more time to answer before the next dose. */
+    const val EVERY_N_CYCLES = 1
+
+    /** An extra dose below this is not stored or given. */
+    const val MIN_STORE_U = 0.005
+
+    /** Height above target where the old height weight starts and the span over which it is full. Used by [LatePot]. */
+    const val HEIGHT_FROM = 1.0
+    const val HEIGHT_SPAN = 2.5
+
+    /**
+     * Share of max SMB that the card may give per hour. 1.0 is a real backstop: with the slider at 50 percent the heaviest
+     * hour of the week of 19/12 was 2.12 U against a max SMB of 3.53, so it does not bind in normal use and only starts to
+     * cut somewhere above a slider of 75 percent. The old budget (0.5 x (BG - target) / ISF) was the main brake instead of a
+     * backstop: 0.60 U per hour on the evening of 19/12, which capped the whole evening at about 2 U.
+     */
+    @Volatile
+    var budgetFactor: Double = DEFAULT_BUDGET_FACTOR
+
+    const val DEFAULT_BUDGET_FACTOR = 1.0
+
+    /** What the card may give in an hour (U). */
+    fun budgetU(maxSmbU: Double): Double {
+        if (!maxSmbU.isFinite() || maxSmbU <= 0.0) return 0.0
+        return maxSmbU * budgetFactor.coerceAtLeast(0.0)
+    }
+
+    /**
+     * The layers whose cut means this card gives nothing in that cycle. They run before the card, so their cut is known here.
+     * DOWNTREND_GATE is not in the list because it runs after the card.
+     */
+    val SAFETY_LAYERS: List<String> = listOf(
+        "HYPO_PROTECTION", "ACCESS_LEVEL", "POSTPEAK_LOCKOUT", "RESERVE_STASH", "PRE_RESERVE_SPLIT"
+    )
+
+    private fun smooth01(x: Double): Double {
+        val t = x.coerceIn(0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    /** The ceiling of one cycle (U): [sliderFactor] x [MAX_SHARE] x max SMB. */
+    fun ceilingU(sliderFactor: Double, maxSmbU: Double): Double {
+        if (!sliderFactor.isFinite() || !maxSmbU.isFinite() || maxSmbU <= 0.0) return 0.0
+        return sliderFactor.coerceIn(0.0, 1.0) * MAX_SHARE * maxSmbU
+    }
+
+    /** 0 to 1: how far the BG is above target. */
+    fun deltaFactor(bgMmol: Double, targetMmol: Double): Double {
+        if (!bgMmol.isFinite() || !targetMmol.isFinite()) return 0.0
+        return smooth01((bgMmol - targetMmol - DELTA_FROM) / DELTA_SPAN)
+    }
+
+    /** 0 to 1: how much room is left under max IOB. This closes as the card's own doses land. */
+    fun iobRoomFactor(iobRatio: Double): Double {
+        if (!iobRatio.isFinite()) return 0.0
+        return 1.0 - smooth01((iobRatio - IOB_ROOM_FROM) / (IOB_ROOM_TO - IOB_ROOM_FROM))
+    }
+
+    /** 0 to 1: 1 while the BG is flat or rising, 0 once it really falls. */
+    fun notFallingFactor(slopePerHour: Double): Double {
+        if (!slopePerHour.isFinite()) return 0.0
+        return 1.0 - smooth01((slopePerHour - NOT_FALLING_FROM) / (NOT_FALLING_TO - NOT_FALLING_FROM))
+    }
+
+    /** The hang counter after this cycle (minutes). Runs above target + [HANG_COUNT_ABOVE], back to 0 near target. */
+    fun nextHangMinutes(hangMinutes: Double, bgMmol: Double, targetMmol: Double, elapsedMinutes: Double): Double {
+        if (!hangMinutes.isFinite() || !bgMmol.isFinite() || !targetMmol.isFinite() || !elapsedMinutes.isFinite()) return 0.0
+        val above = bgMmol - targetMmol
+        if (above <= HANG_RESET_BELOW) return 0.0
+        if (above <= HANG_COUNT_ABOVE) return hangMinutes.coerceIn(0.0, HANG_MAX_MIN)
+        return (hangMinutes + elapsedMinutes.coerceIn(0.0, 15.0)).coerceIn(0.0, HANG_MAX_MIN)
+    }
+
+    /** 0 to 1: how long the BG has hung. */
+    fun hangFactor(hangMinutes: Double): Double {
+        if (!hangMinutes.isFinite()) return 0.0
+        return smooth01((hangMinutes - HANG_FROM) / (HANG_TO - HANG_FROM))
+    }
+
+    /** 0 to 1: 0 while active and for [ACTIVITY_HOLD_MIN] after, then back over [ACTIVITY_FADE_MIN]. */
+    fun activityHoldFactor(minutesSinceActive: Double): Double {
+        if (!minutesSinceActive.isFinite() || minutesSinceActive < 0.0) return 0.0
+        return smooth01((minutesSinceActive - ACTIVITY_HOLD_MIN) / ACTIVITY_FADE_MIN)
+    }
+
+    /** All the weights of this cycle together, 0 to 1. */
+    fun weight(
+        bgMmol: Double,
+        targetMmol: Double,
+        iobRatio: Double,
+        slopePerHour: Double,
+        hangMinutes: Double,
+        minutesSinceActive: Double
+    ): Double = (deltaFactor(bgMmol, targetMmol) * iobRoomFactor(iobRatio) * notFallingFactor(slopePerHour) *
+        hangFactor(hangMinutes) * activityHoldFactor(minutesSinceActive)).coerceIn(0.0, 1.0)
+
+    /** The extra dose of this cycle (U): the ceiling times [weight]. */
+    fun doseU(
+        sliderFactor: Double,
+        maxSmbU: Double,
+        bgMmol: Double,
+        targetMmol: Double,
+        iobRatio: Double,
+        slopePerHour: Double,
+        hangMinutes: Double,
+        minutesSinceActive: Double
+    ): Double = ceilingU(sliderFactor, maxSmbU) *
+        weight(bgMmol, targetMmol, iobRatio, slopePerHour, hangMinutes, minutesSinceActive)
 
     /** Slope in mmol/L/h. The flat part is 0 at [FALL_FROM] and 1 at [FALL_FROM] + [FALL_SPAN] (falling side). */
     const val FALL_FROM = -1.5
     const val FALL_SPAN = 1.0
 
-    /** Rising side: 1 up to [RISE_FROM], 0 at [RISE_FROM] + [RISE_SPAN]. A rising BG is a meal, not a plateau. */
+    /** The rising side: 1 at [RISE_FROM] and 0 at [RISE_FROM] + [RISE_SPAN]. */
     const val RISE_FROM = 0.0
     const val RISE_SPAN = 0.6
 
-    /** Height above target in mmol/L: 0 at [HEIGHT_FROM], 1 at [HEIGHT_FROM] + [HEIGHT_SPAN] (full at 3.5 above target). */
-    const val HEIGHT_FROM = 1.0
-    const val HEIGHT_SPAN = 2.5
-
-    /** IOB in U: factor 1 up to [IOB_FROM], 0 at [IOB_FROM] + [IOB_SPAN]. */
-    const val IOB_FROM = 1.5
-    const val IOB_SPAN = 3.5
-
-    /** Below this score the extra dose is not stored in the log (U). */
-    const val MIN_STORE_U = 0.005
-
+    /**
+     * How flat the BG is, 0 to 1. Kept for [LatePot], which uses it together with [heightFactor] to see a hanging high BG.
+     * Card 8 itself no longer uses it: on a plateau the slope swings too much from cycle to cycle, which is why the card
+     * now looks at how LONG the BG has hung instead (see [hangFactor]).
+     */
     fun flatFactor(slopePerHour: Double): Double {
         if (!slopePerHour.isFinite()) return 0.0
-        val notFalling = smooth01((slopePerHour - FALL_FROM) / FALL_SPAN)
-        val notRising = 1.0 - smooth01((slopePerHour - RISE_FROM) / RISE_SPAN)
-        return notFalling * notRising
+        val fromFall = smooth01((slopePerHour - FALL_FROM) / FALL_SPAN)
+        val fromRise = 1.0 - smooth01((slopePerHour - RISE_FROM) / RISE_SPAN)
+        return (fromFall * fromRise).coerceIn(0.0, 1.0)
     }
 
+    /** Height above target, 0 to 1. Kept for [LatePot], which uses the same shape. */
     fun heightFactor(bgMmol: Double, targetMmol: Double): Double {
         if (!bgMmol.isFinite() || !targetMmol.isFinite()) return 0.0
         return smooth01((bgMmol - targetMmol - HEIGHT_FROM) / HEIGHT_SPAN)
     }
 
-    fun iobFactor(iobU: Double): Double {
-        if (!iobU.isFinite()) return 0.0
-        return 1.0 - smooth01((iobU - IOB_FROM) / IOB_SPAN)
-    }
-
-    /** Score 0 to 1. [dayWeight] is 1 by day and 0 at night (1 minus the night transition). */
-    fun score(hang: Double, slopePerHour: Double, bgMmol: Double, targetMmol: Double, iobU: Double, dayWeight: Double): Double =
-        hang.coerceIn(0.0, 1.0) * flatFactor(slopePerHour) * heightFactor(bgMmol, targetMmol) * iobFactor(iobU) *
-            dayWeight.coerceIn(0.0, 1.0)
-
-    /** The extra dose (U). [sliderFactor] is 0 to 1. Zero when a safety layer cut ([safetyCutU] above noise). */
-    fun extraDoseU(doseU: Double, score: Double, sliderFactor: Double, safetyCutU: Double): Double {
-        if (!doseU.isFinite() || doseU <= 0.0 || safetyCutU > 0.005) return 0.0
-        return doseU * score.coerceIn(0.0, 1.0) * sliderFactor.coerceIn(0.0, 1.0)
-    }
-
-    // ── Log (for the card and the CSV) ────────────────────────────────────
-
-    /** One cycle in which the card gave an extra dose. */
-    data class Event(val timestampMs: Long, val score: Double, val extraU: Double)
+    /** One cycle in which the card gave an extra dose. [score] is [weight], [hangMin] the hang counter of that cycle. */
+    data class Event(val timestampMs: Long, val score: Double, val extraU: Double, val hangMin: Double = 0.0)
 
     const val CSV_TOLERANCE_MS = 150_000L
     private const val KEEP_DAYS = 60L
@@ -83,12 +224,14 @@ object DayPlateau {
         if (raw.isBlank()) return emptyList()
         return raw.split("\n").mapNotNull { line ->
             val p = line.split(SEP)
-            if (p.size != 3) return@mapNotNull null
+            // 3 fields is a line from before 18/12/2026, without the fourth value
+            if (p.size != 3 && p.size != 4) return@mapNotNull null
             try {
-                Event(p[0].toLong(), p[1].toDouble(), p[2].toDouble())
-            } catch (_: Exception) {
-                null
-            }
+                Event(
+                    p[0].toLong(), p[1].toDouble(), p[2].toDouble(),
+                    if (p.size == 4) p[3].toDouble() else 0.0
+                )
+            } catch (_: Exception) { null }
         }.sortedBy { it.timestampMs }
     }
 
@@ -96,7 +239,9 @@ object DayPlateau {
     fun addEvent(context: Context, event: Event) {
         val first = System.currentTimeMillis() - KEEP_DAYS * 86_400_000L
         val all = (loadEvents(context) + event).filter { it.timestampMs >= first }.takeLast(MAX_EVENTS)
-        val text = all.joinToString("\n") { "${it.timestampMs}$SEP${it.score}$SEP${it.extraU}" }
+        val text = all.joinToString("\n") {
+            "${it.timestampMs}$SEP${it.score}$SEP${it.extraU}$SEP${it.hangMin}"
+        }
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_EVENTS, text).apply()
     }
 
@@ -106,17 +251,9 @@ object DayPlateau {
         var bestD = Long.MAX_VALUE
         for (e in sorted) {
             val d = abs(e.timestampMs - timestampMs)
-            if (d <= toleranceMs && d < bestD) {
-                best = e
-                bestD = d
-            }
+            if (d <= toleranceMs && d < bestD) { best = e; bestD = d }
             if (e.timestampMs - timestampMs > toleranceMs) break
         }
         return best
-    }
-
-    private fun smooth01(x: Double): Double {
-        val t = x.coerceIn(0.0, 1.0)
-        return t * t * (3.0 - 2.0 * t)
     }
 }

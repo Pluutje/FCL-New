@@ -49,7 +49,12 @@ object NewMealPayback {
         /** Dose taken back in this cycle (U). */
         val paybackU: Double,
         /** Balance after this cycle (U). */
-        val balanceU: Double
+        val balanceU: Double,
+        /**
+         * Trough weight of the flat trough in this cycle, 0 to 1 (19/12/2026, the user). 0 means the
+         * trough came the old way (a fall of 1.0 mmol) or there was no trough at all. See FlatTrough.
+         */
+        val flatTroughW: Double = 0.0
     )
 
     // ── Pure calculation (tested) ─────────────────────────────────────────
@@ -86,9 +91,13 @@ object NewMealPayback {
         if (raw.isBlank()) return emptyList()
         return raw.split("\n").mapNotNull { line ->
             val p = line.split(SEP)
-            if (p.size != 5) return@mapNotNull null
+            // 5 fields is a line from before 19/12/2026, without the flat-trough weight
+            if (p.size != 5 && p.size != 6) return@mapNotNull null
             try {
-                Event(p[0].toLong(), p[1].toDouble(), p[2].toDouble(), p[3].toDouble(), p[4].toDouble())
+                Event(
+                    p[0].toLong(), p[1].toDouble(), p[2].toDouble(), p[3].toDouble(), p[4].toDouble(),
+                    if (p.size == 6) p[5].toDouble() else 0.0
+                )
             } catch (_: Exception) { null }
         }.sortedBy { it.timestampMs }
     }
@@ -98,7 +107,8 @@ object NewMealPayback {
         val first = System.currentTimeMillis() - KEEP_DAYS * 86_400_000L
         val all = (loadEvents(context) + event).filter { it.timestampMs >= first }.takeLast(MAX_EVENTS)
         val text = all.joinToString("\n") {
-            "${it.timestampMs}$SEP${it.weight}$SEP${it.advanceU}$SEP${it.paybackU}$SEP${it.balanceU}"
+            "${it.timestampMs}$SEP${it.weight}$SEP${it.advanceU}$SEP${it.paybackU}$SEP${it.balanceU}" +
+                "$SEP${it.flatTroughW}"
         }
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_EVENTS, text).apply()
     }

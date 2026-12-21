@@ -181,6 +181,7 @@ private val WINDOW_TOTAL_MINUTES = (WINDOW_HOURS_BACK + WINDOW_HOURS_FORWARD) * 
  */
 @OptIn(FlowPreview::class)
 @Composable
+
 fun FclOverviewScreen(
     overviewDataCache: OverviewDataCache,
     graphViewModelFactory: GraphViewModel.Factory,

@@ -17,6 +17,12 @@ import java.io.File
  */
 class FclSimLoopTest {
 
+    /** `FCL_SIM_OVERRIDE` = one change, for example `store:fcl_experiment_strengths:day_plateau=50`. */
+    private val overrides: String = System.getenv("FCL_SIM_OVERRIDE") ?: ""
+
+    /** `FCL_SIM_SCENARIOS` = the names to run, separated by commas. Empty = all of them. */
+    private val wanted: Set<String> = System.getenv("FCL_SIM_SCENARIOS")?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
+
     @Test
     @EnabledIfEnvironmentVariable(named = "FCL_SIM_LOG", matches = ".+")
     fun closedLoopScenarios() {
@@ -39,7 +45,8 @@ class FclSimLoopTest {
             Scenario("isf130", 1.3, 1.0, true)
         )
         val all = StringBuilder()
-        for (s in scenarios) {
+        if (overrides.isNotBlank()) all.append("overrides: $overrides\n")
+        for (s in scenarios.filter { wanted.isEmpty() || it.name in wanted }) {
             val out = File(outDir, "loop_${s.name}.csv").path
             all.append("=== ${s.name} ===\n").append(run(log, settings, out, s)).append('\n')
         }
@@ -50,5 +57,5 @@ class FclSimLoopTest {
     private class Scenario(val name: String, val isfScale: Double, val mealScale: Double, val useAlgorithm: Boolean)
 
     private fun run(log: String, settings: String, out: String, s: Scenario): String =
-        FclSimRunner.closedLoop(javaClass.classLoader!!, log, settings, out, s.isfScale, s.mealScale, s.useAlgorithm)
+        FclSimRunner.closedLoop(javaClass.classLoader!!, log, settings, out, s.isfScale, s.mealScale, s.useAlgorithm, overrides)
 }
