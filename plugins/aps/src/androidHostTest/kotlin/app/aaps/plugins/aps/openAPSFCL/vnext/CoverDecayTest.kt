@@ -61,13 +61,16 @@ class CoverDecayTest {
     }
 
     @Test
-    fun `weight is a fifth at full strength and grows with the strength`() {
+    fun `weight grows with the strength and never passes one`() {
         assertThat(CoverDecay.weight(1.0, 1.0)).isWithin(1e-9).of(CoverDecay.WEIGHT_AT_100)
         assertThat(CoverDecay.weight(0.5, 1.0)).isWithin(1e-9).of(0.5 * CoverDecay.WEIGHT_AT_100)
-        assertThat(CoverDecay.weight(1.5, 1.0)).isWithin(1e-9).of(1.5 * CoverDecay.WEIGHT_AT_100)
-        assertThat(CoverDecay.weight(9.0, 1.0)).isWithin(1e-9).of(1.5 * CoverDecay.WEIGHT_AT_100)
         assertThat(CoverDecay.weight(1.0, 0.5)).isWithin(1e-9).of(0.5 * CoverDecay.WEIGHT_AT_100)
         assertThat(CoverDecay.weight(1.0, 0.0)).isEqualTo(0.0)
+        // Since 21/12/2026 the weight at 100 percent is 1.0, so anything above that is capped: the blend walks
+        // towards the cover decay and must never walk past it.
+        assertThat(CoverDecay.weight(1.5, 1.0)).isAtMost(1.0)
+        assertThat(CoverDecay.weight(9.0, 1.0)).isAtMost(1.0)
+        assertThat(CoverDecay.weight(1.0, 1.0)).isAtMost(1.0)
     }
 
     @Test
@@ -95,15 +98,15 @@ class CoverDecayTest {
     }
 
     @Test
-    fun `full strength moves the decay a fifth of the way and half strength a tenth`() {
+    fun `full strength moves the decay all the way and half strength halfway`() {
         // IOB 1.0, need 1.5 + 1.0 = 2.5, reference 1.5. The BG is 1.5 above target (below the "still needs" start) and
         // rises 2 mmol/L per hour.
         val rel = 1.0 / 2.5 / 1.5
         val full = CoverDecay.calculate(1.0, 1.0, 1.5, 3, 1.0, 1.5, 2.0, 2.0, 0.04)
         assertThat(full.relativeCover).isWithin(1e-9).of(rel)
-        assertThat(full.blendedMul).isWithin(1e-9).of(0.04 + (CoverDecay.decay(rel) - 0.04) * 0.2)
+        assertThat(full.blendedMul).isWithin(1e-9).of(0.04 + (CoverDecay.decay(rel) - 0.04) * CoverDecay.WEIGHT_AT_100)
         val half = CoverDecay.calculate(0.5, 1.0, 1.5, 3, 1.0, 1.5, 2.0, 2.0, 0.04)
-        assertThat(half.blendedMul).isWithin(1e-9).of(0.04 + (CoverDecay.decay(rel) - 0.04) * 0.1)
+        assertThat(half.blendedMul).isWithin(1e-9).of(0.04 + (CoverDecay.decay(rel) - 0.04) * 0.5 * CoverDecay.WEIGHT_AT_100)
     }
 
     @Test
@@ -118,7 +121,7 @@ class CoverDecayTest {
     fun `high cover makes the decay stronger, also when the BG is flat`() {
         // IOB 6.0, need 3.0: relative cover = 2.0 / 1.5, far above the end of the ramp, so the decay is at the floor.
         val r = CoverDecay.calculate(1.0, 1.0, 1.5, 2, 6.0, 3.0, 0.0, 0.0, 0.55)
-        assertThat(r.blendedMul).isWithin(1e-9).of(0.55 + (CoverDecay.FLOOR - 0.55) * 0.2)
+        assertThat(r.blendedMul).isWithin(1e-9).of(0.55 + (CoverDecay.FLOOR - 0.55) * CoverDecay.WEIGHT_AT_100)
     }
 
     @Test

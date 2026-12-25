@@ -17,10 +17,10 @@ import kotlin.math.abs
  *  - Relative cover = IOB per need / personal reference. The reference is the insulin this user needs per mmol/L of
  *    rise, the same one as in [InsulinBudget]. 1.0 means: the IOB is what this user needs for the BG that is left.
  *  - Decay = 1.0 up to a relative cover of [START], then smoothly down to [FLOOR] at [START] + [SPAN].
- *  - The strength blends the old decay and this one. At strength 1.0 (100 percent) the blend holds [WEIGHT_AT_100] of
- *    this decay, at the highest strength (1.5) one and a half times that. It never replaces the old decay fully.
- *    WHY so little: the old decay is low (about 0.24 at the third commit), so in the first test (10-11/11/2026) a
- *    weight of 0.2 already made the second and third dose of a meal about one and a half times as big.
+ *  - The strength blends the old decay and this one. At strength 1.0 (100 percent) the blend holds [WEIGHT_AT_100]
+ *    of this decay, and since 21/12/2026 that is 1.0: at 100 percent the cover replaces the commit count completely.
+ *    The weight is never above 1.0, so the blend walks towards the cover decay and never past it. See the kdoc of
+ *    [WEIGHT_AT_100] for the measurement behind that number and for why the strength is a slider again.
  *  - The decay is only made weaker (bigger doses) while the BG rises: that part fades out with [riseWeight].
  *    With a flat or falling BG the experiment can only make the decay stronger.
  *
@@ -72,7 +72,22 @@ object CoverDecay {
     const val FLOOR = 0.10
 
     /** Part of this decay in the blend at strength 1.0 (100 percent). See the kdoc of this object. */
-    const val WEIGHT_AT_100 = 0.20
+    /**
+     * The blend weight at strength 100 percent. 1.0 means: at 100 percent the decay follows the IOB cover alone and
+     * the commit count carries nothing.
+     *
+     * WAS 0.20 until 21/12/2026. The small value came from the first test (10-11/11/2026), where a weight of 0.2
+     * already made the second and third dose of a meal about one and a half times as big and that looked like a lot.
+     * With the strength fixed at 35 percent the real weight was 0.07, so the cover carried seven percent.
+     *
+     * Measured in the closed loop over a week for both users, three insulin worlds each, at blend weights 0.07 to
+     * 1.00: at 1.00 the share of readings above 10 fell in ALL THREE worlds for the first user (10.2 to 8.2 percent)
+     * with time in range up in two of three and the lows and rescues unchanged. Nothing else measured on 20-21/12
+     * came out the same way in every world. For the second user the same weight buys fewer highs (23.4 to 21.2
+     * percent above 10) but costs lows in all three worlds, so he wants a lower setting: the slider decides, not the
+     * code. That is why the strength is no longer fixed.
+     */
+    const val WEIGHT_AT_100 = 1.00
 
     /** From this slope (mmol/L per hour) a weaker decay counts in full. At 0 or lower it does not count. */
     const val RISE_FULL_SLOPE = 1.0
@@ -177,7 +192,9 @@ object CoverDecay {
         val day = dayWeight.coerceIn(0.0, 1.0)
         val override = blendWeightOverride
         if (override > 0.0 && override.isFinite()) return (override.coerceAtMost(1.0) * day)
-        return strength.coerceIn(0.0, 1.5) * WEIGHT_AT_100 * day
+        // Never above 1.0: the blend walks from the old decay TOWARDS the cover decay, and a weight above 1 would
+        // walk past it. With WEIGHT_AT_100 at 1.0 that is what a strength over 100 percent would do.
+        return (strength.coerceIn(0.0, 1.5) * WEIGHT_AT_100 * day).coerceAtMost(1.0)
     }
 
     /**

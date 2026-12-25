@@ -48,6 +48,18 @@ val generateFclSecrets = tasks.register<GenerateFclSecretsTask>("generateFclSecr
     outputDir.set(layout.buildDirectory.dir("generated/fclSecrets/android"))
 }
 
+// ── FCLvNext-versie (21/12/2026, de gebruiker) ──────────────────────────────────────────
+// De versie stond op drie plaatsen die met de hand gelijk moesten blijven. Nu alleen nog in
+// buildSrc/Versions.kt; deze taak maakt er een klein Kotlin-object van, net als
+// generateFclSecrets hierboven (KMP-module, dus geen BuildConfig). Zie GenerateFclVersionTask
+// voor waarom de letter van een prive-bouwsel wel op het scherm komt maar niet in het getal
+// dat de update-checker gebruikt.
+val generateFclVersion = tasks.register<GenerateFclVersionTask>("generateFclVersion") {
+    appVersion.set(Versions.appVersion)
+    packageName.set("app.aaps.plugins.aps")
+    outputDir.set(layout.buildDirectory.dir("generated/fclVersion/android"))
+}
+
 registerKeyStrings("aps")
 
 kotlin {
@@ -92,6 +104,7 @@ kotlin {
         androidMain {
             // Android only: the update-checker/CSV-upload secrets (stand-in for BuildConfig).
             kotlin.srcDir(generateFclSecrets.flatMap { it.outputDir })
+            kotlin.srcDir(generateFclVersion.flatMap { it.outputDir })
             dependencies {
                 implementation(libs.androidx.work.runtime)
                 implementation(libs.org.slf4j.api)

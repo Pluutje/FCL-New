@@ -11,7 +11,11 @@ object Versions {
     // Het buildnummer loopt voortaan gelijk op met FCL_STATUS_VERSION (FCLvNextStatusFormatter.kt)
     // en FCL_CODE_VERSION (FCLvNext.kt) — alle drie samen ophogen bij elke FCLvNext-wijziging die
     // het waard is. Zichtbaar op het hoofdscherm via VersionOverlay.kt (config.VERSION_NAME).
-    const val appVersion = "4.1.0a-v12-v175"
+    // 21/12/2026: dit is de ENIGE plaats waar de versie staat. GenerateFclVersionTask maakt er
+    // GeneratedFclVersion van, waar FCL_CODE_VERSION en FCL_STATUS_VERSION uit lezen. Een letter
+    // achter het nummer (v175a, v175b) markeert een prive-bouwsel: die komt op het scherm en in de
+    // CSV, maar niet in het getal dat de update-checker gebruikt.
+    const val appVersion = "4.1.0a-v12-v175f"
 
     // BEVROREN OP 1598 (07/09/2026, de gebruiker) — NIET MEER OPHOGEN.
     //

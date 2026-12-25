@@ -35,7 +35,24 @@ object DynamicStrength {
     fun reliability(consistency: Double): Double =
         if (!consistency.isFinite()) 0.5 else smooth01((consistency - CONSISTENCY_FROM) / (CONSISTENCY_TO - CONSISTENCY_FROM))
 
-    /** [fixed] plus or minus [MARGIN], never below 0. Reliability 0.5 gives exactly [fixed]. */
+    /**
+     * [fixed] plus or minus [MARGIN] as an absolute amount, never below 0. Reliability 0.5 gives exactly [fixed].
+     * For a strength that really is fixed in the code, where the margin is a known share of a known value.
+     */
     fun around(fixed: Double, consistency: Double): Double =
         (fixed + MARGIN * (2.0 * reliability(consistency) - 1.0)).coerceAtLeast(0.0)
+
+    /**
+     * [setting] plus or minus [MARGIN] as a SHARE of the setting itself, never below 0. Reliability 0.5 gives exactly
+     * [setting].
+     *
+     * WHY a second function (21/12/2026): [around] adds a fixed 0.15, which was right while the strength was fixed in
+     * the code. [CoverDecay] is a slider again since today, and there the two users want very different values: the
+     * closed-loop measurement of 21/12 wants 1.00 for one and about 0.25 for the other. A fixed 0.15 is nothing at
+     * 1.00 and enormous at 0.25, where it would swing the setting between 0.10 and 0.40 - and 0.50 cost that user
+     * lows in all three insulin worlds. A share keeps the swing the same size wherever the slider stands.
+     * [around] is left alone for EARLY_ALERT, which is still fixed in the code.
+     */
+    fun aroundRelative(setting: Double, consistency: Double): Double =
+        (setting * (1.0 + MARGIN * (2.0 * reliability(consistency) - 1.0))).coerceAtLeast(0.0)
 }

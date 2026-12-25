@@ -57,6 +57,52 @@ class EarlyDecayFloorTest {
         }
     }
 
+    /** The floor after the turn is off by default, so nothing changes until it is switched on. */
+    @Test
+    fun theFloorAfterTheTurnIsOffByDefault() {
+        assertThat(EarlyDecayFloor.DEFAULT_AFTER_TURN).isEqualTo(0.0)
+        assertThat(EarlyDecayFloor.afterTurnStrength).isEqualTo(EarlyDecayFloor.DEFAULT_AFTER_TURN)
+        assertThat(EarlyDecayFloor.afterTurn(0.08, 30.0)).isEqualTo(0.08)
+    }
+
+    @Test
+    fun theRealCaseOf23December() {
+        val before = EarlyDecayFloor.afterTurnStrength
+        try {
+            EarlyDecayFloor.afterTurnStrength = 1.0
+            // 23/12 18:59: floor lifted the decay to 0.19, the turn cut put it back to 0.08, meal 30 minutes old.
+            val lifted = EarlyDecayFloor.afterTurn(0.08, 30.0)
+            assertThat(lifted).isWithin(0.005).of(EarlyDecayFloor.floor(30.0))
+            assertThat(lifted).isGreaterThan(0.18)
+            // Half strength gives half the way back.
+            EarlyDecayFloor.afterTurnStrength = 0.5
+            assertThat(EarlyDecayFloor.afterTurn(0.08, 30.0)).isWithin(1e-9).of(0.08 + (lifted - 0.08) * 0.5)
+        } finally {
+            EarlyDecayFloor.afterTurnStrength = before
+        }
+    }
+
+    @Test
+    fun itNeverLowersAndLetsAnOldMealAlone() {
+        val before = EarlyDecayFloor.afterTurnStrength
+        try {
+            EarlyDecayFloor.afterTurnStrength = 1.0
+            // Already above the floor: untouched.
+            assertThat(EarlyDecayFloor.afterTurn(0.90, 25.0)).isEqualTo(0.90)
+            // Older than ZERO_MIN: no floor left, so untouched however low the decay is.
+            assertThat(EarlyDecayFloor.afterTurn(0.04, EarlyDecayFloor.ZERO_MIN)).isEqualTo(0.04)
+            assertThat(EarlyDecayFloor.afterTurn(0.04, 90.0)).isEqualTo(0.04)
+            // And it fades out between FULL_MIN and ZERO_MIN instead of stopping at once.
+            val young = EarlyDecayFloor.afterTurn(0.04, EarlyDecayFloor.FULL_MIN)
+            val middle = EarlyDecayFloor.afterTurn(0.04, (EarlyDecayFloor.FULL_MIN + EarlyDecayFloor.ZERO_MIN) / 2.0)
+            assertThat(young).isGreaterThan(middle)
+            assertThat(middle).isGreaterThan(0.04)
+            assertThat(EarlyDecayFloor.afterTurn(Double.NaN, 25.0)).isNaN()
+        } finally {
+            EarlyDecayFloor.afterTurnStrength = before
+        }
+    }
+
     @Test
     fun weirdNumbersGiveNoFloor() {
         assertThat(EarlyDecayFloor.floor(Double.NaN)).isEqualTo(0.0)

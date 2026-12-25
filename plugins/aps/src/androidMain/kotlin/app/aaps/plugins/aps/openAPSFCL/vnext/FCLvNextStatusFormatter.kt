@@ -1,5 +1,6 @@
 package app.aaps.plugins.aps.openAPSFCL.vnext
 
+import app.aaps.plugins.aps.GeneratedFclVersion
 import app.aaps.plugins.aps.openAPSFCL.vnext.lang.FclStrings
 
 import android.content.Context
@@ -103,7 +104,10 @@ data class FclUiSnapshot(
  * FCLvNext.kt, zoals voorheen. Versions.versionCode in buildSrc NIET meer
  * aanraken.
  */
-const val FCL_STATUS_VERSION = 175
+// 21/12/2026: komt uit Versions.appVersion via GeneratedFclVersion, alleen de cijfers. Een letter van een
+// private build (v175a) zit hier BEWUST niet in: voor de anderen is 174 nog de hoogste versie, en 175 wordt pas
+// een echte versie als de gebruiker een letterbouwsel goedkeurt en uploadt. Zie GenerateFclVersionTask.
+const val FCL_STATUS_VERSION = GeneratedFclVersion.STATUS_VERSION
 
 class FCLvNextStatusFormatter(
     private val prefs: Preferences,
@@ -269,7 +273,8 @@ class FCLvNextStatusFormatter(
     ): String = buildString {
         val str = FclStrings.get(context)
         appendLine("════════════════════════")
-        appendLine(" 🧠 FCL V12 v-$FCL_STATUS_VERSION")
+        // De letter van een private build hoort hier WEL bij: zo zie je op het scherm welke build je draait.
+        appendLine(" 🧠 FCL V12 v-" + GeneratedFclVersion.FCL_VERSION)
         appendLine("════════════════════════")
         appendLine()
 

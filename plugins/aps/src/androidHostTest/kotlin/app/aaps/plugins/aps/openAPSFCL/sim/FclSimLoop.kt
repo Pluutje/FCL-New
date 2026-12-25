@@ -502,6 +502,7 @@ object FclSimLoop {
         }
         val summary = summarize(row, riseBasis, loggedDose, simDose, simBg, failures, firstFailure, isfScale, mealScale, useAlgorithm) +
             "rescues (BG below $RESCUE_BELOW, fast carbs eaten): $rescues in ${"%.1f".format(idxCount(simBg) / 288.0).replace(',', '.')} days\n" +
+            lowSideLine(simBg) +
             kpiLine(row, riseBasis, loggedDose, simDose, simBg, rescues)
         File("$outPath.summary.txt").writeText(summary)
         return summary
@@ -643,11 +644,45 @@ object FclSimLoop {
         return starts
     }
 
+    /**
+     * The low side as two continuous numbers instead of a count of events (22/12/2026).
+     *
+     * WHY: the rescue count above is one number built from a threshold, so a run that spends hours
+     * just over the line scores the same as one that never comes near it. Over the four runs of
+     * 22/12 the count gave a different order in each of the three insulin worlds, while the two
+     * numbers below gave the same order in all three. The user also eats fast carbs long before the
+     * simulated body does: of his eighteen real carb moments in 42 days, three were below 3.9 and
+     * the median BG at the moment he decided was 5.8 with 2.2 U still active. The threshold of the
+     * count can not be moved to match that, because the simulated BG runs lower than the real one
+     * exactly because the early eating is not modelled: moving it to 3.9 + 0.30 x IOB made the body
+     * eat 23 times a week against his real 6.5. So the threshold stays and the judgement moves to
+     * these two, which need no threshold.
+     *
+     * WHAT:
+     *  - minutes below 4.5 as a share of the run, the level where he starts to watch
+     *  - the pressure below 5.0: the mean distance under 5.0 over the whole run, x100. Twice as far
+     *    under counts twice as heavy, so a deep dip and a long shallow one are told apart.
+     *  - time in tight range 4.0 to 8.0 (23/12/2026, the user). Over the 25 paired week runs of card 11
+     *    at 25 against 100 this separated more than twice as sharply as the normal range: +3.56 against
+     *    +1.65 points, 22-3 against 20-5, at the same spread. Useful exactly when TIR and TAR hardly
+     *    differ. His own 4.0-8.0 scored the same as the field standard 3.9-7.8, so his bounds are used.
+     */
+    private fun lowSideLine(simBg: DoubleArray): String {
+        val bg = simBg.filter { !it.isNaN() }
+        if (bg.isEmpty()) return ""
+        val below45 = 100.0 * bg.count { it < 4.5 } / bg.size
+        val pressure50 = 100.0 * bg.sumOf { maxOf(0.0, 5.0 - it) } / bg.size
+        val tight = 100.0 * bg.count { it in 4.0..8.0 } / bg.size
+        return "low side: time below 4.5 = ${"%.2f".format(below45).replace(',', '.')} %" +
+            ", pressure below 5.0 = ${"%.2f".format(pressure50).replace(',', '.')}" +
+            ", tight range 4-8 = ${"%.2f".format(tight).replace(',', '.')} %\n"
+    }
+
     private fun idxCount(simBg: DoubleArray): Int = simBg.count { !it.isNaN() }
 
     /**
      * One line with the numbers that matter, for a table over many runs:
-     * KPI;totalU;meanBg;pctBelow3.9;pctInRange;pctAbove10;rescues;leadMean;leadMedian
+     * KPI;totalU;meanBg;pctBelow3.9;pctInRange;pctAbove10;rescues;leadMean;leadMedian;pctBelow4.5;pressureBelow5;pctTight4to8
      * (lead = minutes from the start of a rise to 1.0 U given)
      */
     private fun kpiLine(
@@ -664,7 +699,9 @@ object FclSimLoop {
         val lead = episodeLead(row, riseBasis, simDose)
         val values = listOf(
             idx.sumOf { simDose[it] }, bg.average(), pct { it < 3.9 }, pct { it in 3.9..10.0 }, pct { it > 10.0 },
-            rescues.toDouble(), lead.average(), median(lead)
+            rescues.toDouble(), lead.average(), median(lead),
+            pct { it < 4.5 }, 100.0 * bg.sumOf { maxOf(0.0, 5.0 - it) } / bg.size,
+            pct { it in 4.0..8.0 }
         )
         // The lead of every rise, in the order of the rises, so runs can be compared rise by rise
         val realLead = episodeLead(row, riseBasis, loggedDose)

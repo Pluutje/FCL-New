@@ -133,7 +133,7 @@ class FclSimSensitivityTest {
             }
         }
 
-        val table = StringBuilder("world;variation;totalU;meanBg;pctBelow3.9;pctInRange;pctAbove10;rescues;leadMean;leadMedian\n")
+        val table = StringBuilder("world;variation;totalU;meanBg;pctBelow3.9;pctInRange;pctAbove10;rescues;leadMean;leadMedian;pctBelow4.5;pressureBelow5;pctTight4to8\n")
         var missing = 0
         for (world in worlds) {
             for (name in variations.keys) {

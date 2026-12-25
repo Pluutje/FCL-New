@@ -379,6 +379,10 @@ fun FclAnalyzerScreen(
                         episodes = episodes!!,
                         onDone = {
                             advisorReady = true
+                            // 23/12/2026: open the tab the waiting proposal is really on, see FclLearnerNavigation.
+                            // AdvisorScreen reads startOnNacht once in a plain remember, so setting it here, right
+                            // before the switch, is early enough even though LaunchedEffect(currentScreen) clears it.
+                            jumpToAdvisorNacht = FclLearnerNavigation.startsOnNight(context)
                             currentScreen = Screen.ADVISOR
                         }
                     )

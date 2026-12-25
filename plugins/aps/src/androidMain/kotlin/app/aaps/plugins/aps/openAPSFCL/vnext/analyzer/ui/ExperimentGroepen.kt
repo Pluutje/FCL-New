@@ -16,6 +16,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.aaps.plugins.aps.R
 import app.aaps.plugins.aps.openAPSFCL.vnext.BigRiseRelax
+import app.aaps.plugins.aps.openAPSFCL.vnext.CoverDecay
 import app.aaps.plugins.aps.openAPSFCL.vnext.DayPlateau
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyExperimentWeights
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyNeedFollow
@@ -249,6 +250,41 @@ fun DayPlateauKaart(context: Context) {
             } else {
                 Text(stringResource(R.string.fcl_dayplateau_results, STRENGTH_WINDOW_DAYS, events.size,
                                     events.sumOf { it.extraU }.toFloat()),
+                     style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+/**
+ * Card 11: the late-commit decay follows the IOB cover instead of the commit count. The slider is how much of the
+ * decay comes from the cover: 0 is the old behaviour, 100 is the cover alone. See [CoverDecay].
+ */
+@Composable
+fun CoverDecayKaart(context: Context) {
+    val headColor = MaterialTheme.colorScheme.onSurfaceVariant
+    var strength by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.COVER_DECAY)) }
+    val events = remember { CoverDecay.loadEvents(context).filter { it.timestampMs >= sinceMs() } }
+    ExperimentKaart(
+        title = stringResource(R.string.fcl_coverdecay_title),
+        badge = stringResource(if (strength > 0) R.string.fcl_card_adjusts else R.string.fcl_card_off),
+        extraLine = stringResource(R.string.fcl_coverdecay_state, strength)
+    ) {
+        Text(stringResource(R.string.fcl_coverdecay_intro), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_coverdecay_note), style = MaterialTheme.typography.labelSmall, color = headColor)
+        StrengthSectie(
+            context, Experiment.COVER_DECAY, strength, { strength = it },
+            R.string.fcl_coverdecay_title, R.string.fcl_coverdecay_slider_intro, R.string.fcl_coverdecay_slider_note,
+            showTitle = false,
+            belowSlider = {
+                Text(stringResource(R.string.fcl_coverdecay_effect, strength), style = MaterialTheme.typography.bodySmall)
+            }
+        ) {
+            if (events.isEmpty()) {
+                Text(stringResource(R.string.fcl_strength_results_none), style = MaterialTheme.typography.bodySmall)
+            } else {
+                Text(stringResource(R.string.fcl_coverdecay_results, STRENGTH_WINDOW_DAYS, events.size,
+                                    events.sumOf { it.deltaU }.toFloat()),
                      style = MaterialTheme.typography.bodySmall)
             }
         }

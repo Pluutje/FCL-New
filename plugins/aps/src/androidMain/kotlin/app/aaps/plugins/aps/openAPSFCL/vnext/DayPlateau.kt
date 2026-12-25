@@ -57,6 +57,38 @@ object DayPlateau {
     const val HANG_FROM = 45.0
     const val HANG_TO = 105.0
 
+    /**
+     * The ramp of [hangFactor], so it can be moved without a rebuild (23/12/2026, the user).
+     *
+     * WHY: over five weeks of the user's own logs, the cycles this card is meant for - inside a meal, before the
+     * peak, flat, over target plus one, hanging 45 minutes or more - come to 71 minutes a day at a BG of 8.6 with
+     * an IOB ratio of 0.29. In 278 of those 497 cycles the hang is between 45 and 70 minutes, and there the weight
+     * of this card is 0.04: with the slider at 100 it would still give 0.29 U an hour. Only past 75 minutes does
+     * the card wake up (weight 0.41) and past 110 minutes does it really work (0.87). So more than half of the
+     * cycles it was built for sit under its own ramp.
+     *
+     * That more insulin helps there is measured, not assumed: with the slider at 65 instead of 25, over the same
+     * five weeks and five insulin worlds, tight range 4-8 went up 1.90 points, rescues down 1.56 and the insulin
+     * of the week DOWN 2.18 U - all six measures the same way, which a trade does not do. At 100 it turned: the
+     * pressure under 5.0 went up 0.89, 18 pairs against 7, the only significant line of that table.
+     *
+     * MEASURED AND NOT TAKEN (23/12/2026). Ramp 30-75 against 45-105, both arms with the slider at 65, five
+     * weeks, five insulin worlds, 25 pairs. All 25 pairs differed, so this was really measured. It bought
+     * nothing in range - tight range 4-8 +0.14 (12 pairs up, 13 down), time over 10 -0.15 (9 up, 15 down) -
+     * and it cost: insulin +1.75 U a week (17 up, 8 down) and rescues +1.68 (19 up, 6 down, p = 0.015).
+     *
+     * So the 278 cycles sitting under the ramp are not an unserved need. Giving them insulin earlier does not
+     * flatten the plateau, it only lands in the fall that follows. The slider at 65 is the whole of the gain
+     * that this card has to offer; the ramp is not where more is hiding.
+     *
+     * The defaults are the values from 20/12/2026, so nothing changes until the simulation moves them.
+     */
+    @Volatile
+    var hangFrom: Double = HANG_FROM
+
+    @Volatile
+    var hangTo: Double = HANG_TO
+
     /** The hang counter runs above target + this, and is set back to zero below target + [HANG_RESET_BELOW]. */
     const val HANG_COUNT_ABOVE = 1.5
     const val HANG_RESET_BELOW = 1.0
@@ -150,7 +182,9 @@ object DayPlateau {
     /** 0 to 1: how long the BG has hung. */
     fun hangFactor(hangMinutes: Double): Double {
         if (!hangMinutes.isFinite()) return 0.0
-        return smooth01((hangMinutes - HANG_FROM) / (HANG_TO - HANG_FROM))
+        val from = if (hangFrom.isFinite()) hangFrom else HANG_FROM
+        val to = if (hangTo.isFinite() && hangTo > from + 1.0) hangTo else from + 1.0
+        return smooth01((hangMinutes - from) / (to - from))
     }
 
     /** 0 to 1: 0 while active and for [ACTIVITY_HOLD_MIN] after, then back over [ACTIVITY_FADE_MIN]. */

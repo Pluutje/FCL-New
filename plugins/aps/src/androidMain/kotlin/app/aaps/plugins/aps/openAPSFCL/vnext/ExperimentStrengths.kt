@@ -49,9 +49,14 @@ object ExperimentStrengths {
 
         /**
          * The decay after the first commit follows the IOB cover and not the number of commits. See [CoverDecay].
-         * Fixed at 35 since 3/12/2026: the users had 40 and 30 with the same effect.
+         *
+         * Was fixed at 35 from 3/12/2026 ("the users had 40 and 30 with the same effect"), but that was measured when
+         * the blend weight at 100 percent was 0.20, so the real weight was 0.07 and of course 30 and 40 looked the
+         * same. Since 21/12/2026 the weight at 100 percent is 1.0 and the setting really decides. The closed-loop
+         * measurement of 21/12 wants 100 for one user and about 25 for the other, so it has to be a slider.
+         * 100 percent = the decay follows the cover alone. Above 100 changes nothing, see [CoverDecay.weight].
          */
-        COVER_DECAY("cover_decay", fixedPercent = 35),
+        COVER_DECAY("cover_decay", maxPercent = 100, defaultPercent = 35, stepPercent = 5),
 
         /** A part of the dose is held back in the first hour after a low BG, while the BG rises again. See [ReboundBrake]. */
         REBOUND_BRAKE("rebound_brake", stepPercent = 5),
@@ -88,6 +93,13 @@ object ExperimentStrengths {
          * every brake, with only the IOB controls after it. See [RiseWithoutDose]. Starts at 0: not measured yet.
          */
         RISE_WITHOUT_DOSE("rise_without_dose", maxPercent = 100, stepPercent = 5),
+
+        /**
+         * The floor under the peak prediction. At 0 the old constant 1.2 mmol above the BG, at 100 the rise that is
+         * estimated from the last 5 minutes and the BG itself. See [PeakRiseEstimate]. Starts at 0: measured on the
+         * logs but not in the closed loop yet.
+         */
+        PEAK_RISE("peak_rise", maxPercent = 100, stepPercent = 5),
 
         /**
          * On a big, fast rise with a high BG, no recent low and a low IOB cover, up to half of the cut of the IOB brake and

@@ -172,4 +172,40 @@ class DayPlateauTest {
         assertThat(DayPlateau.nextHangMinutes(Double.NaN, 9.0, target, 5.0)).isEqualTo(0.0)
         assertThat(DayPlateau.budgetU(Double.NaN)).isEqualTo(0.0)
     }
+
+    /** The ramp of the hang factor can be moved; the defaults are what they were (23/12/2026). */
+    @Test
+    fun theHangRampCanBeMoved() {
+        val vanBefore = DayPlateau.hangFrom
+        val totBefore = DayPlateau.hangTo
+        try {
+            assertThat(DayPlateau.hangFrom).isEqualTo(DayPlateau.HANG_FROM)
+            assertThat(DayPlateau.hangTo).isEqualTo(DayPlateau.HANG_TO)
+            // As it stands: 45 minutes of hanging still gives nothing, 105 gives everything.
+            assertThat(DayPlateau.hangFactor(45.0)).isWithin(1e-9).of(0.0)
+            assertThat(DayPlateau.hangFactor(105.0)).isWithin(1e-9).of(1.0)
+            // The 45 to 70 minute stretch, where 278 of the 497 measured cycles sit, is near zero.
+            assertThat(DayPlateau.hangFactor(60.0)).isLessThan(0.2)
+
+            DayPlateau.hangFrom = 30.0
+            DayPlateau.hangTo = 75.0
+            assertThat(DayPlateau.hangFactor(30.0)).isWithin(1e-9).of(0.0)
+            assertThat(DayPlateau.hangFactor(75.0)).isWithin(1e-9).of(1.0)
+            // Same 60 minutes, now worth something.
+            assertThat(DayPlateau.hangFactor(60.0)).isGreaterThan(0.7)
+            // Still smooth, still bounded.
+            assertThat(DayPlateau.hangFactor(20.0)).isEqualTo(0.0)
+            assertThat(DayPlateau.hangFactor(200.0)).isEqualTo(1.0)
+            assertThat(DayPlateau.hangFactor(45.0)).isGreaterThan(DayPlateau.hangFactor(40.0))
+
+            // Nonsense bounds never divide by zero or turn it around.
+            DayPlateau.hangTo = 10.0
+            assertThat(DayPlateau.hangFactor(60.0)).isEqualTo(1.0)
+            DayPlateau.hangFrom = Double.NaN
+            assertThat(DayPlateau.hangFactor(200.0)).isEqualTo(1.0)
+        } finally {
+            DayPlateau.hangFrom = vanBefore
+            DayPlateau.hangTo = totBefore
+        }
+    }
 }
