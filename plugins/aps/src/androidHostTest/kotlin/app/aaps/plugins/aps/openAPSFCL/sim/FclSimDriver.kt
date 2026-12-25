@@ -16,8 +16,6 @@ import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.keys.interfaces.StringComposedNonPreferenceKey
 import app.aaps.core.keys.interfaces.StringNonPreferenceKey
 import app.aaps.core.keys.interfaces.UnitDoublePreferenceKey
-import app.aaps.plugins.aps.openAPSFCL.vnext.BackstopRelax
-import app.aaps.plugins.aps.openAPSFCL.vnext.CommitRatioTaper
 import app.aaps.plugins.aps.openAPSFCL.vnext.CoverDecay
 import app.aaps.plugins.aps.openAPSFCL.vnext.CoverIsf
 import app.aaps.plugins.aps.openAPSFCL.vnext.DayPlateau
@@ -25,11 +23,8 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.DoseCutTrace
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyDecayFloor
 import app.aaps.plugins.aps.openAPSFCL.vnext.FCLvNext
 import app.aaps.plugins.aps.openAPSFCL.vnext.FCLvNextInput
-import app.aaps.plugins.aps.openAPSFCL.vnext.FallbackVetoRise
 import app.aaps.plugins.aps.openAPSFCL.vnext.FlatTrough
-import app.aaps.plugins.aps.openAPSFCL.vnext.MealNotOverYet
 import app.aaps.plugins.aps.openAPSFCL.vnext.NightPlateau
-import app.aaps.plugins.aps.openAPSFCL.vnext.OmslagBrake
 import app.aaps.plugins.aps.openAPSFCL.vnext.RecentDeliveryTaper
 import app.aaps.plugins.aps.openAPSFCL.vnext.SteepRiseRelease
 import app.aaps.plugins.aps.openAPSFCL.vnext.database.FCLCycleLogRepository
@@ -91,7 +86,7 @@ object FclSimDriver {
         val selected = rows.subList(firstRow.coerceAtLeast(0), last)
 
         val settings = settingsPath.takeIf { it.isNotBlank() && File(it).exists() }?.let { JSONObject(File(it).readText()) }
-        // Optional FCL_SIM_OVERRIDE: one change as in the sensitivity test, e.g. "store:fcl_experiment_strengths:early_need_follow=100"
+        // Optional FCL_SIM_OVERRIDE: one change as in the sensitivity test, e.g. "store:fcl_experiment_strengths:day_plateau=35"
         val override = System.getenv("FCL_SIM_OVERRIDE")?.takeIf { it.contains('=') }
             ?.let { mapOf(it.substringBeforeLast('=') to it.substringAfterLast('=')) } ?: emptyMap()
         val fcl = buildAlgorithm(settings, override)
@@ -367,12 +362,6 @@ object FclSimDriver {
         SteepRiseRelease.strength = overrides["sim:steep_release"]?.toDoubleOrNull() ?: SteepRiseRelease.DEFAULT_STRENGTH
         // "sim:early_floor=0" switches off the floor under the decay in a young meal, "=0.5" is the default.
         EarlyDecayFloor.floorLevel = overrides["sim:early_floor"]?.toDoubleOrNull() ?: EarlyDecayFloor.DEFAULT_FLOOR
-        // "sim:floor_after_turn=1" puts the early-meal floor back after the turn cut; 0 is off (as before 23/12).
-        EarlyDecayFloor.afterTurnStrength = overrides["sim:floor_after_turn"]?.toDoubleOrNull() ?: EarlyDecayFloor.DEFAULT_AFTER_TURN
-        // "sim:veto_steps=3" measures the rise of the fallback turn veto over three readings; 1 is as before 23/12.
-        FallbackVetoRise.steps = overrides["sim:veto_steps"]?.toIntOrNull() ?: FallbackVetoRise.DEFAULT_STEPS
-        // "sim:meal_open=1" keeps the meal clock running while the BG still stands over its start; 0 is off.
-        MealNotOverYet.strength = overrides["sim:meal_open"]?.toDoubleOrNull() ?: MealNotOverYet.DEFAULT_STRENGTH
         // "sim:hang_from=30|sim:hang_to=75" moves the ramp of card 8; the defaults are 45 and 105.
         DayPlateau.hangFrom = overrides["sim:hang_from"]?.toDoubleOrNull() ?: DayPlateau.HANG_FROM
         DayPlateau.hangTo = overrides["sim:hang_to"]?.toDoubleOrNull() ?: DayPlateau.HANG_TO
@@ -381,27 +370,6 @@ object FclSimDriver {
         CoverDecay.blendWeightOverride = overrides["sim:cover_blend"]?.toDoubleOrNull() ?: 0.0
         // "sim:recent_taper=0" switches off the taper on the insulin delivered in the last minutes; 1 is normal.
         RecentDeliveryTaper.strength = overrides["sim:recent_taper"]?.toDoubleOrNull() ?: RecentDeliveryTaper.DEFAULT_STRENGTH
-        // "sim:commit_ratio=1" switches on the falling ceiling over a burst of doses; 0 is off.
-        CommitRatioTaper.strength = overrides["sim:commit_ratio"]?.toDoubleOrNull() ?: CommitRatioTaper.DEFAULT_STRENGTH
-        // "sim:omslag_cut=0.30" weakens BOTH turn brakes; 0.60 is the normal strength and 0.0 removes them.
-        // Measurement only, see OmslagBrake. The app never reads this.
-        OmslagBrake.directCutFraction = overrides["sim:omslag_cut"]?.toDoubleOrNull() ?: OmslagBrake.DEFAULT_DIRECT_CUT_FRACTION
-        // "sim:backstop_relax=1" undoes the cuts of the six backstop layers; 0 leaves them all in full.
-        // Measurement only, see BackstopRelax. The hypo layers are not in the set. The app never reads this.
-        BackstopRelax.setAll(overrides["sim:backstop_relax"]?.toDoubleOrNull() ?: BackstopRelax.DEFAULT_STRENGTH)
-        // One layer at a time, to split the gain from the lows. Set after setAll so a single layer wins.
-        BackstopRelax.fallbackTurnVeto = overrides["sim:relax_fallback"]?.toDoubleOrNull() ?: BackstopRelax.fallbackTurnVeto
-        BackstopRelax.smallCorrectionCooldown = overrides["sim:relax_cooldown"]?.toDoubleOrNull() ?: BackstopRelax.smallCorrectionCooldown
-        BackstopRelax.persist = overrides["sim:relax_persist"]?.toDoubleOrNull() ?: BackstopRelax.persist
-        BackstopRelax.holdCorrections = overrides["sim:relax_hold"]?.toDoubleOrNull() ?: BackstopRelax.holdCorrections
-        BackstopRelax.postpeakLockout = overrides["sim:relax_lockout"]?.toDoubleOrNull() ?: BackstopRelax.postpeakLockout
-        BackstopRelax.trajectoryDamping = overrides["sim:relax_trajectory"]?.toDoubleOrNull() ?: BackstopRelax.trajectoryDamping
-        // "sim:relax_pair=0.5" relaxes only the two layers that carried the gain on 25/12/2026:
-        // FALLBACK_TURN_VETO (TITR +3.75) and PERSIST (TITR +2.43). Set last so it wins over the single ones.
-        overrides["sim:relax_pair"]?.toDoubleOrNull()?.let {
-            BackstopRelax.fallbackTurnVeto = it
-            BackstopRelax.persist = it
-        }
         for ((k, v) in overrides) {
             if (k.startsWith("sim:")) continue
             val value: Any = v.toIntOrNull() ?: v.toDoubleOrNull() ?: v.toBooleanStrictOrNull() ?: v

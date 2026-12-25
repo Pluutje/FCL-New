@@ -67,8 +67,6 @@ class FclSimSensitivityTest {
         variations["night_plateau_0"] = "$cards:night_plateau=0"
         variations["big_rise_relax_50"] = "$cards:big_rise_relax=50"
         variations["big_rise_relax_100"] = "$cards:big_rise_relax=100"
-        variations["early_need_follow_50"] = "$cards:early_need_follow=50"
-        variations["early_need_follow_100"] = "$cards:early_need_follow=100"
         // The night settings themselves (the user's values: max_bolus_night 1.4, nf_level 1.5)
         variations["max_bolus_night_2.0"] = "max_bolus_night=2.0"
         variations["max_bolus_night_2.8"] = "max_bolus_night=2.8"

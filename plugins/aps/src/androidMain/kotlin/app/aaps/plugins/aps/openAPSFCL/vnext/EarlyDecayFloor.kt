@@ -67,41 +67,6 @@ object EarlyDecayFloor {
         return 1.0 - smooth01((mealAgeMinutes - FULL_MIN) / (ZERO_MIN - FULL_MIN))
     }
 
-    /**
-     * How much of the floor is put back AFTER the turn cut (23/12/2026, the user). 0 = off, as before this date.
-     *
-     * WHY: the floor above is set before `OMSLAG DIRECTE REM`, which multiplies the decay again. On 23/12 at
-     * 18:59, thirty minutes into a meal, the status read "VROEGE-MAALTIJD VLOER: -0.11->0.19" and one line later
-     * "OMSLAG DIRECTE REM: 0.19->0.08 (diepte=1.00)". So the floor did its work and was taken away again.
-     *
-     * At 0.08 the decay no longer scales the dose, it closes the tap: three gates turn it into an exact zero in
-     * that same meal - "TRICKLE-GATE (v91): commit geblokkeerd - lateDecayMul=0.08", "COMMIT skipped (below
-     * minCommitDose)", and "FALLBACK-OMSLAG-VETO ... houd 0% -> commandedDose 0.42->0.00U". Between 18:44 and
-     * 19:14 the whole meal got 0.35 U, and the BG then went from 7.7 to 12.6.
-     *
-     * WHAT: after the turn cut, lift the decay back toward the same floor, in proportion to this strength. It can
-     * only ever raise, and it fades out with the age of the meal exactly as [floor] does, so a meal older than
-     * ZERO_MIN is untouched. The turn signal itself is left alone: a turn is still a turn, it just cannot take a
-     * young meal below the floor.
-     *
-     * Known from the status of that evening: this helps the cycles that were dropped for being under the minimum
-     * commit, not the ones that FALLBACK-OMSLAG-VETO zeroed - that veto reads the raw BG (7.30->7.30), not the decay.
-     */
-    @Volatile
-    var afterTurnStrength: Double = DEFAULT_AFTER_TURN
-
-    const val DEFAULT_AFTER_TURN = 0.0
-
-    /** The decay after the turn cut, lifted back toward the floor. Never lowers. */
-    fun afterTurn(currentDecay: Double, mealAgeMinutes: Double): Double {
-        if (!currentDecay.isFinite()) return currentDecay
-        val strength = if (afterTurnStrength.isFinite()) afterTurnStrength.coerceIn(0.0, 1.0) else 0.0
-        if (strength <= 0.0) return currentDecay
-        val want = floor(mealAgeMinutes)
-        if (want <= currentDecay) return currentDecay
-        return currentDecay + (want - currentDecay) * strength
-    }
-
     /** The floor under the late-commit decay at this age of the meal (0 when off or when the meal is no longer young). */
     fun floor(mealAgeMinutes: Double): Double {
         val level = if (floorLevel.isFinite()) floorLevel.coerceIn(0.0, 1.0) else 0.0

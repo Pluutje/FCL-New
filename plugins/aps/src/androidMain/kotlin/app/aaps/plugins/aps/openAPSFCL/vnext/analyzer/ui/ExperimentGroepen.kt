@@ -19,7 +19,6 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.BigRiseRelax
 import app.aaps.plugins.aps.openAPSFCL.vnext.CoverDecay
 import app.aaps.plugins.aps.openAPSFCL.vnext.DayPlateau
 import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyExperimentWeights
-import app.aaps.plugins.aps.openAPSFCL.vnext.EarlyNeedFollow
 import app.aaps.plugins.aps.openAPSFCL.vnext.ExperimentStrengths
 import app.aaps.plugins.aps.openAPSFCL.vnext.ExperimentStrengths.Experiment
 import app.aaps.plugins.aps.openAPSFCL.vnext.FirstCommitExtra
@@ -35,7 +34,7 @@ import kotlin.math.roundToInt
  * one of them:
  *
  *  1. Maaltijd starten: the early insulin of a meal, earlier or smaller ([Experiment.T1_BOOST], [Experiment.BIG_RISE_RELAX],
- *     [Experiment.EARLY_NEED_FOLLOW], [Experiment.FIRST_COMMIT_EXTRA]).
+ *     [Experiment.FIRST_COMMIT_EXTRA], [Experiment.PEAK_RISE]).
  *  2. BG hangt boven target: the BG stays too high ([Experiment.NIGHT_PLATEAU]). The part for a slowly falling BG
  *     ([Experiment.DOWNTREND_PASS]) is fixed in the code and has no card.
  *  3. Veiligheid na een lage BG: less insulin after a low ([Experiment.REBOUND_BRAKE]).
@@ -110,26 +109,72 @@ fun GroteStijgingKaart(context: Context) {
     }
 }
 
-/** Category 1: the early dose gets smaller when the IOB already covers the peak. See [EarlyNeedFollow]. */
+/** Category 1: the floor under the peak prediction follows the rise. See [PeakRiseEstimate]. */
 @Composable
-fun VroegeDosisKaart(context: Context) {
+fun PiekVoorspellingKaart(context: Context) {
     val headColor = MaterialTheme.colorScheme.onSurfaceVariant
-    var strength by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.EARLY_NEED_FOLLOW)) }
+    var strength by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.PEAK_RISE)) }
     ExperimentKaart(
-        title = stringResource(R.string.fcl_needfollow_title),
+        title = stringResource(R.string.fcl_peakrise_title),
         badge = stringResource(if (strength > 0) R.string.fcl_card_adjusts else R.string.fcl_card_off),
         extraLine = stringResource(R.string.fcl_strength_state, strength)
     ) {
-        Text(stringResource(R.string.fcl_needfollow_intro), style = MaterialTheme.typography.bodySmall)
-        Text(stringResource(R.string.fcl_needfollow_note), style = MaterialTheme.typography.labelSmall, color = headColor)
+        Text(stringResource(R.string.fcl_peakrise_intro), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_peakrise_note), style = MaterialTheme.typography.labelSmall, color = headColor)
         StrengthSectie(
-            context, Experiment.EARLY_NEED_FOLLOW, strength, { strength = it },
-            R.string.fcl_needfollow_title, R.string.fcl_strength_slider_intro, R.string.fcl_strength_slider_note,
-            showTitle = false,
-            belowSlider = {
-                val maxCut = EarlyNeedFollow.sliderCut(strength / 100.0) * 100.0
-                Text(stringResource(R.string.fcl_needfollow_effect, maxCut.roundToInt()), style = MaterialTheme.typography.bodySmall)
-            }
+            context, Experiment.PEAK_RISE, strength, { strength = it },
+            R.string.fcl_peakrise_title, R.string.fcl_strength_slider_intro, R.string.fcl_strength_slider_note,
+            showTitle = false
+        )
+    }
+}
+
+/**
+ * Category 1: the predicted peak is lifted early in a meal that is already running big (0 to 100 percent). See [BigMealEarlyPeak].
+ */
+/**
+ * Category 1: a pool of extra insulin for a meal that is already running big, released by the rule of the override
+ * (0 to 100 percent of the max SMB, and 0 to 100 percent release speed). See [BigMealBolus].
+ */
+@Composable
+fun GroteMaaltijdBolusKaart(context: Context) {
+    val headColor = MaterialTheme.colorScheme.onSurfaceVariant
+    var pool by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.BIG_MEAL_POOL)) }
+    var release by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.BIG_MEAL_RELEASE)) }
+    ExperimentKaart(
+        title = stringResource(R.string.fcl_bigmealbolus_title),
+        badge = stringResource(if (pool > 0 && release > 0) R.string.fcl_card_adjusts else R.string.fcl_card_off),
+        extraLine = stringResource(R.string.fcl_strength_state, pool)
+    ) {
+        Text(stringResource(R.string.fcl_bigmealbolus_intro), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_bigmealbolus_pool), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_bigmealbolus_note), style = MaterialTheme.typography.labelSmall, color = headColor)
+        StrengthSectie(
+            context, Experiment.BIG_MEAL_POOL, pool, { pool = it },
+            R.string.fcl_bigmealbolus_pool, R.string.fcl_strength_slider_intro, R.string.fcl_strength_slider_note
+        )
+        StrengthSectie(
+            context, Experiment.BIG_MEAL_RELEASE, release, { release = it },
+            R.string.fcl_bigmealbolus_title, R.string.fcl_strength_slider_intro, R.string.fcl_strength_slider_note
+        )
+    }
+}
+
+@Composable
+fun GroteMaaltijdKaart(context: Context) {
+    val headColor = MaterialTheme.colorScheme.onSurfaceVariant
+    var strength by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.BIG_MEAL_PEAK)) }
+    ExperimentKaart(
+        title = stringResource(R.string.fcl_bigmeal_title),
+        badge = stringResource(if (strength > 0) R.string.fcl_card_adjusts else R.string.fcl_card_off),
+        extraLine = stringResource(R.string.fcl_strength_state, strength)
+    ) {
+        Text(stringResource(R.string.fcl_bigmeal_intro), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_bigmeal_note), style = MaterialTheme.typography.labelSmall, color = headColor)
+        StrengthSectie(
+            context, Experiment.BIG_MEAL_PEAK, strength, { strength = it },
+            R.string.fcl_bigmeal_title, R.string.fcl_strength_slider_intro, R.string.fcl_strength_slider_note,
+            showTitle = false
         )
     }
 }

@@ -95,23 +95,38 @@ object ExperimentStrengths {
         RISE_WITHOUT_DOSE("rise_without_dose", maxPercent = 100, stepPercent = 5),
 
         /**
-         * The floor under the peak prediction. At 0 the old constant 1.2 mmol above the BG, at 100 the rise that is
-         * estimated from the last 5 minutes and the BG itself. See [PeakRiseEstimate]. Starts at 0: measured on the
-         * logs but not in the closed loop yet.
+         * The floor under the peak prediction follows the rise where that asks for MORE than the fixed 1.2
+         * mmol (0 to 100 percent, off by default). See [PeakRiseEstimate]. It never lowers the floor, so the
+         * cycles where the estimate is smaller stay exactly as they were; it only acts on a real fast rise.
+         * Starts at 0, which is bit for bit the old behavior.
          */
         PEAK_RISE("peak_rise", maxPercent = 100, stepPercent = 5),
+
+        /**
+         * The predicted peak is lifted early in a meal that is already running big, by up to the 1.2 mmol by which
+         * it was measured to fall short there (0 to 100 percent, off by default). See [BigMealEarlyPeak]. It acts
+         * on about a quarter of the meals and does nothing in the rest. Starts at 0, which is bit for bit the old
+         * behavior.
+         */
+        BIG_MEAL_PEAK("big_meal_peak", maxPercent = 100, stepPercent = 5),
+
+        /**
+         * The pool of extra insulin for one big meal, as a share of the max SMB (0 to 100 percent, off by default).
+         * See [BigMealBolus]. The extra insulin of a meal can never be more than one max SMB.
+         */
+        BIG_MEAL_POOL("big_meal_pool", maxPercent = 100, stepPercent = 5),
+
+        /**
+         * How fast that pool may empty (0 to 100 percent, off by default). See [BigMealBolus]. The release rule is
+         * the override's own: more when the BG rises fast, nothing once the rise flattens.
+         */
+        BIG_MEAL_RELEASE("big_meal_release", maxPercent = 100, stepPercent = 5),
 
         /**
          * On a big, fast rise with a high BG, no recent low and a low IOB cover, up to half of the cut of the IOB brake and
          * the step decay brake is given back (0 to 100 percent, off by default). See [BigRiseRelax].
          */
         BIG_RISE_RELAX("big_rise_relax", maxPercent = 100),
-
-        /**
-         * The early dose gets smaller when the IOB already covers the predicted peak (0 to 100 percent, off by default).
-         * See [EarlyNeedFollow].
-         */
-        EARLY_NEED_FOLLOW("early_need_follow", maxPercent = 100),
 
         /**
          * The first commit of a meal gets a fixed extra dose: this share (0 to 50 percent, off by default) of the max SMB.
