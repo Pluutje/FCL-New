@@ -6583,6 +6583,8 @@ class FCLvNext(
     private var bigMealFlag: Double = 0.0
     /** What this meal already got from the pool of [BigMealBolus], in U. */
     private var bigMealDeliveredU: Double = 0.0
+    /** How deep and how recent a low was, for [BigMealBolus]. Unlike the override this is not conditional. */
+    private var bigMealPostHypo: Double = 0.0
     private var ovrPortionDeliveredU: Double = 0.0
     /** 17/12/2026: extra insulin (U) that the strength gave this cycle, and the dose after it. Charged to the pool at settle. */
     private var ovrMulSurplusThisCycle: Double = 0.0
@@ -13022,6 +13024,9 @@ class FCLvNext(
         val minutesSinceLowest = lowestPointInHour?.let { (now.millis - it.first.millis) / 60_000.0 } ?: Double.MAX_VALUE
         val overrideBrakeSeverity =
             if (overridePositive) OverrideBrakeScale.severity(lowestBgLastHour, minutesSinceLowest, ctx.input.bgNow, ctx.recentDelta5m) else 0.0
+        // The card of [BigMealBolus] has no override behind it, so it needs this severity whether or not one is
+        // running. The line above keeps its own meaning; this one only feeds the card.
+        bigMealPostHypo = OverrideBrakeScale.severity(lowestBgLastHour, minutesSinceLowest, ctx.input.bgNow, ctx.recentDelta5m)
         val overrideBrakeStrength = OverrideBrakeScale.brakeStrength(overridePositive, overrideBrakeSeverity)
         // Volledig losgelaten (oud gedrag) alleen als de override de rem helemaal uit heeft staan.
         val overrideRelaxesBrake = overridePositive && overrideBrakeStrength < 0.001
@@ -14854,8 +14859,9 @@ class FCLvNext(
             )
             val bigMealRemainingU = (bigMealPoolU - bigMealDeliveredU).coerceAtLeast(0.0)
             val askU = BigMealBolus.releaseU(
-                bigMealRemainingU, ctx.recentDelta5m, ovrPeakDelta5m, ovrIobCover, bigMealFlag,
-                ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.BIG_MEAL_RELEASE)
+                bigMealRemainingU, ctx.recentDelta5m, ovrIobCover, bigMealFlag,
+                ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.BIG_MEAL_RELEASE),
+                ctx.input.bgNow, bigMealPostHypo
             )
             if (askU > 0.0) {
                 bigMealBeforeDose = commandedDose
@@ -14916,6 +14922,10 @@ class FCLvNext(
         if (bigMealAskedU > 0.0) {
             val bigMealGivenU = (commandedDose - bigMealBeforeDose).coerceIn(0.0, bigMealAskedU)
             bigMealDeliveredU += bigMealGivenU
+            BigMealBolus.addEvent(
+                context,
+                BigMealBolus.Event(now.millis, bigMealFlag, bigMealAskedU, bigMealGivenU)
+            )
             if (kotlin.math.abs(bigMealGivenU - bigMealAskedU) > 0.001) {
                 status.append(
                     "GROTE MAALTIJD AFREKENING: ${"%.2f".format(bigMealGivenU)}U geleverd van " +

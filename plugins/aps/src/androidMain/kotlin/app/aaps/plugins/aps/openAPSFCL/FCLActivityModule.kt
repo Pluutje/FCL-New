@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.keys.StringKey
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.plugins.aps.openAPSFCL.vnext.logging.FclActivityTypeCache
 import org.joda.time.DateTime
 
 /**
@@ -96,12 +97,43 @@ class FCLActivityModule(
     private val prefs: SharedPreferences =
         context.getSharedPreferences("FCL_Activity_State", Context.MODE_PRIVATE)
 
+    /** Vastgehouden voor de typedetectie hieronder. Bewust de application context, die lekt niet. */
+    private val appContext: Context = context.applicationContext
+
     private val STEP_DATA_TIMEOUT_MIN    = 15L
     private val POST_ACTIVITY_BUFFER_MIN = 30L
 
     // Stap-drempels [3]
     private val THRESHOLD_LIGHT  = 125   // onder deze waarde: inactief
     private val THRESHOLD_ACTIVE = 300   // boven deze waarde: actieve wandeling
+
+    // ── Inspannende activiteit uit de typedetectie (29/12/2026, de gebruiker) ──
+    // Fietsen levert nauwelijks stappen, dus de stappenteller hierboven ziet een
+    // fietstocht niet. De telefoon herkent het type wel, en dat signaal lag tot nu
+    // toe ongebruikt: ON_BICYCLE kwam in de hele plugin alleen voor als emoji in de
+    // statusregel en als MET-waarde in de calorieberekening, die daarna in de trage
+    // AIGF-vensters verdwijnt (24 uur en 4 uur tegen een 7-daagse mediaan). Dat
+    // ontwerp is bedoeld voor naijling van een actieve vorige dag, niet voor "ik zit
+    // nu op de fiets".
+    //
+    // AANLEIDING. 29/12/2026: fietstocht vanaf 10:06, herkend met 100% zekerheid.
+    // Om 11:35 kreeg de gebruiker 2,21 U op een stijging, terwijl het fietsen al
+    // twaalf minuten herkend was; daarna zakte de BG naar 2,6 en bleef hij 90
+    // minuten onder de 3,0. Met deze trigger staat de activiteit op dat moment aan,
+    // dus werkt de ISF-afbouw en de targetverhoging hierboven dan gewoon.
+    //
+    // Het venster is op de eigen transitielog gekozen: detecties komen elke 15 tot 30
+    // minuten, dus 35 minuten terugkijken overbrugt ook een stil gat tussen twee
+    // detecties - bijvoorbeeld wanneer de gebruiker van de fiets stapt, een stuk loopt
+    // en weer opstapt. Op de rit van 29/12/2026 dekt het 10:10 tot 12:25, en sinds
+    // 1 november zou de vlag 0,31% van alle cycli aanstaan (0,27% bij 25 minuten).
+    private val HARD_ACTIVITY_TYPES = setOf("ON_BICYCLE", "RUNNING")
+    private val ACTIVITY_TYPE_WINDOW_MIN = 35L
+    private val ACTIVITY_TYPE_MIN_CONFIDENCE = 50
+
+    /** Eigen, los instellingenbestand - zelfde keuze als bij AIGF: de plugin kan geen AAPS-core keys toevoegen. */
+    private val HARD_ACTIVITY_PREFS = "fcl_activity_type_trigger"
+    private val HARD_ACTIVITY_KEY = "hard_activity_active"
 
     // ─────────────────────────────────────────
     // PUBLIC API
@@ -175,7 +207,9 @@ class FCLActivityModule(
         var retention = loadRetention()
 
         val minutesOld = (DateTime.now().millis - lastUpdateTime) / (1000 * 60)
-        if (minutesOld > STEP_DATA_TIMEOUT_MIN) {
+        // Fietsen levert nauwelijks stappen, dus de stapdata kan oud zijn terwijl de gebruiker wel bezig is.
+        val hardActivity = recentHardActivity()
+        if (minutesOld > STEP_DATA_TIMEOUT_MIN && !hardActivity) {
             log.append("⚠️ Stapdata te oud ($minutesOld min)\n")
             return fallbackFromRetention(retention, iobRatio, log.toString())
         }
@@ -188,11 +222,16 @@ class FCLActivityModule(
                        "(rustig=$isLightWalk actief=$isActiveWalk)\n")
         log.append("Retentie=$retention/$MAX_RETENTION\n")
 
-        if (steps5min > THRESHOLD_LIGHT) {
+        if (hardActivity) log.append("Type-detectie: inspannende activiteit herkend\n")
+
+        if (steps5min > THRESHOLD_LIGHT || hardActivity) {
             consecutiveStepTriggers++
             consecutiveLowTriggers = 0
 
             val needed = when {
+                // Een herkende fiets- of looptocht komt maar elke 15 tot 30 minuten binnen; wachten op
+                // meer bevestigingen zou de retentie nooit laten opbouwen.
+                hardActivity                   -> 1
                 retention == 0 && isActiveWalk -> 2   // actief: 2 bevestigingen bij start
                 retention == 0 && isLightWalk  -> 3   // rustig: 3 bevestigingen bij start
                 isLightWalk                    -> 2   // rustig vervolg: 2 per stap
@@ -336,6 +375,30 @@ class FCLActivityModule(
             isActive          = active || postBuffer,
             log               = prefix
         )
+    }
+
+    /** Of de gebruiker de typedetectie heeft aangezet (Instellingen, Activiteit). Standaard uit. */
+    private fun isHardActivityEnabled(): Boolean =
+        appContext.getSharedPreferences(HARD_ACTIVITY_PREFS, Context.MODE_PRIVATE)
+            .getBoolean(HARD_ACTIVITY_KEY, false)
+
+    /**
+     * Of de telefoon in het terugkijkvenster een inspannende activiteit als dominant type zag, met genoeg
+     * zekerheid. Faalt stil naar false: zonder detectie gedraagt alles zich als voorheen.
+     */
+    private fun recentHardActivity(): Boolean {
+        if (!isHardActivityEnabled()) return false
+        return try {
+            val nowMs = DateTime.now().millis
+            val entry = FclActivityTypeCache.dominantInWindow(
+                appContext, nowMs - ACTIVITY_TYPE_WINDOW_MIN * 60L * 1000L, nowMs + 1L
+            )
+            entry != null &&
+                entry.activityType in HARD_ACTIVITY_TYPES &&
+                entry.confidencePct >= ACTIVITY_TYPE_MIN_CONFIDENCE
+        } catch (e: Exception) {
+            false
+        }
     }
 
     private fun loadRetention(): Int              = prefs.getInt("retention", 0)

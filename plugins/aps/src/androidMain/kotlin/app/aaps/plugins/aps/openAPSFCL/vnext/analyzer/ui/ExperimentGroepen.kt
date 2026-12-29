@@ -15,6 +15,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.aaps.plugins.aps.R
+import app.aaps.plugins.aps.openAPSFCL.vnext.BigMealBolus
 import app.aaps.plugins.aps.openAPSFCL.vnext.BigRiseRelax
 import app.aaps.plugins.aps.openAPSFCL.vnext.CoverDecay
 import app.aaps.plugins.aps.openAPSFCL.vnext.DayPlateau
@@ -141,6 +142,7 @@ fun GroteMaaltijdBolusKaart(context: Context) {
     val headColor = MaterialTheme.colorScheme.onSurfaceVariant
     var pool by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.BIG_MEAL_POOL)) }
     var release by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.BIG_MEAL_RELEASE)) }
+    val events = remember { BigMealBolus.loadEvents(context).filter { it.timestampMs >= sinceMs() } }
     ExperimentKaart(
         title = stringResource(R.string.fcl_bigmealbolus_title),
         badge = stringResource(if (pool > 0 && release > 0) R.string.fcl_card_adjusts else R.string.fcl_card_off),
@@ -151,11 +153,31 @@ fun GroteMaaltijdBolusKaart(context: Context) {
         Text(stringResource(R.string.fcl_bigmealbolus_note), style = MaterialTheme.typography.labelSmall, color = headColor)
         StrengthSectie(
             context, Experiment.BIG_MEAL_POOL, pool, { pool = it },
-            R.string.fcl_bigmealbolus_pool, R.string.fcl_strength_slider_intro, R.string.fcl_strength_slider_note
-        )
-        StrengthSectie(
-            context, Experiment.BIG_MEAL_RELEASE, release, { release = it },
-            R.string.fcl_bigmealbolus_title, R.string.fcl_strength_slider_intro, R.string.fcl_strength_slider_note
+            R.string.fcl_bigmealbolus_title, R.string.fcl_strength_slider_intro, R.string.fcl_strength_slider_note,
+            showTitle = false,
+            chooseRes = R.string.fcl_bigmealbolus_choose_pool,
+            belowSlider = {
+                StrengthSectie(
+                    context, Experiment.BIG_MEAL_RELEASE, release, { release = it },
+                    R.string.fcl_bigmealbolus_title, R.string.fcl_strength_slider_intro, R.string.fcl_strength_slider_note,
+                    showTitle = false,
+                    chooseRes = R.string.fcl_bigmealbolus_choose_release,
+                    results = {
+                        if (events.isEmpty()) {
+                            Text(stringResource(R.string.fcl_strength_results_none), style = MaterialTheme.typography.bodySmall)
+                        } else {
+                            Text(
+                                stringResource(
+                                    R.string.fcl_bigmealbolus_results, STRENGTH_WINDOW_DAYS, events.size,
+                                    events.sumOf { it.givenU }.toFloat(),
+                                    events.sumOf { it.askedU - it.givenU }.toFloat()
+                                ),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                )
+            }
         )
     }
 }

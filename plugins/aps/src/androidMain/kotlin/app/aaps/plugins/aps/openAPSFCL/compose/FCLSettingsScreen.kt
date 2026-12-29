@@ -162,6 +162,14 @@ fun FCLSettingsScreen(
     // toekomstbestendigheid), maar de UI toont/scrollt alleen hele procenten
     // (geen decimalen) via PercentWheelPicker. Min% begrensd 75-100, Max% 100-125
     // (symmetrisch rond het neutrale punt 100, zie FclActivitySensitivity.kt).
+    // 29/12/2026 (de gebruiker) - fietsen en hardlopen uit de typedetectie van de telefoon.
+    // Eigen, los bestand, zelfde reden als bij AIGF hieronder.
+    var hardActivityActive by remember {
+        mutableStateOf(
+            ctx.getSharedPreferences("fcl_activity_type_trigger", android.content.Context.MODE_PRIVATE)
+                .getBoolean("hard_activity_active", false)
+        )
+    }
     var aigfActive by remember {
         mutableStateOf(
             ctx.getSharedPreferences("fcl_activity_sensitivity_settings", android.content.Context.MODE_PRIVATE)
@@ -751,6 +759,41 @@ fun FCLSettingsScreen(
                     onCheckedChange = { aan ->
                         actBehavior = if (aan) "ON" else "OFF"
                         sp.putString(StringKey.fcl_vnext_activity_behavior.key, actBehavior)
+                    }
+                )
+            }
+
+            // 29/12/2026 (de gebruiker): fietsen levert nauwelijks stappen, dus de teller
+            // hierboven ziet een fietstocht niet. De telefoon herkent het type wel. Zie
+            // FCLActivityModule.recentHardActivity().
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "\uD83D\uDEB4 Fietsen en hardlopen (typedetectie)",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        if (hardActivityActive)
+                            "Telt een herkende fiets- of looptocht mee als activiteit, ook zonder stappen. " +
+                                "Werkt met dezelfde insuline- en targetaanpassing als hierboven en dooft daarna uit."
+                        else
+                            "Een fietstocht levert nauwelijks stappen en wordt nu dus niet als activiteit gezien.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = hardActivityActive,
+                    enabled = actBehavior != "OFF",
+                    onCheckedChange = { aan ->
+                        hardActivityActive = aan
+                        ctx.getSharedPreferences("fcl_activity_type_trigger", android.content.Context.MODE_PRIVATE)
+                            .edit().putBoolean("hard_activity_active", aan).apply()
                     }
                 )
             }

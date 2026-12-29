@@ -31,8 +31,6 @@ fun FclExperimentScreen() {
         MaaltijdStartKaart(context)
         MaaltijdStartAdviesKaart(context)
         GroteStijgingKaart(context)
-        PiekVoorspellingKaart(context)
-        GroteMaaltijdKaart(context)
         GroteMaaltijdBolusKaart(context)
         EersteCommitKaart(context)
         EersteCommitAdviesKaart(context)

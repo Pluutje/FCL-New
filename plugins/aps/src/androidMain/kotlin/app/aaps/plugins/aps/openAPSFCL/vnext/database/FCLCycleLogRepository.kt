@@ -19,6 +19,7 @@ import app.aaps.plugins.aps.openAPSFCL.vnext.RiseWithoutDose
 import app.aaps.plugins.aps.openAPSFCL.vnext.InsulinActivityLog
 import app.aaps.plugins.aps.openAPSFCL.vnext.NightPlateau
 import app.aaps.plugins.aps.openAPSFCL.vnext.TempBasalWatchdog
+import app.aaps.plugins.aps.openAPSFCL.vnext.BigMealBolus
 import app.aaps.plugins.aps.openAPSFCL.vnext.FlatHighCorrection
 import app.aaps.plugins.aps.openAPSFCL.vnext.OverrideBrakeScale
 import app.aaps.plugins.aps.openAPSFCL.vnext.SlowRiseSupport
@@ -826,6 +827,7 @@ class FCLCycleLogRepository @Inject constructor(
         val dayPlateauEvents = try { DayPlateau.loadEvents(context) } catch (_: Exception) { emptyList() }
         val riseWithoutDoseEvents = try { RiseWithoutDose.loadEvents(context) } catch (_: Exception) { emptyList() }
         val latePotEvents = try { LatePot.loadEvents(context) } catch (_: Exception) { emptyList() }
+        val bigMealEvents = try { BigMealBolus.loadEvents(context) } catch (_: Exception) { emptyList() }
         // The personal reference as it is now (it changes slowly), for the relative cover column.
         val coverReference = try { InsulinBudget.reference(context) } catch (_: Exception) { Double.NaN }
 
@@ -859,7 +861,7 @@ class FCLCycleLogRepository @Inject constructor(
                         capEvents, flatEvents, ovrBrakeEvents,
                         slowRiseEvents, coverDecayEvents, doseCutEvents, coverReference, earlyExperimentEvents, iobRelativeEvents,
                         newMealEvents, watchdogEvents, activityEvents, nightPlateauEvents, firstCommitEvents, bigRiseEvents,
-                        dayPlateauEvents, riseWithoutDoseEvents, latePotEvents
+                        dayPlateauEvents, riseWithoutDoseEvents, latePotEvents, bigMealEvents
                     )
                 )
                 writer.newLine()
@@ -1036,7 +1038,10 @@ private fun csvHeader(sep: String): String = listOf(
     // (a fall of 1.0 mmol), or there was no trough at all. See FlatTrough.
     "flat_trough_w",
     // rise_nodose_* (20/12/2026): the card for a rise that gets no insulin. See RiseWithoutDose.
-    "rise_nodose_u", "rise_nodose_min"
+    "rise_nodose_u", "rise_nodose_min",
+    // Big meal bolus, card 14 (25/12/2026): how wide the card stood open (0 to 1), what it asked for (U) and what
+    // was left of that after all the guards (U). All 0,00 in cycles where the card did nothing. See BigMealBolus.
+    "big_meal_flag", "big_meal_asked_u", "big_meal_given_u"
 ).joinToString(sep)
 
 // ── CSV regel — delta_target afgeleid als bg - target ────────────────────
@@ -1088,9 +1093,11 @@ private fun FCLCycleLogEntity.toCsvLine(
     bigRiseEvents: List<BigRiseRelaxLog.Event> = emptyList(),
     dayPlateauEvents: List<DayPlateau.Event> = emptyList(),
     riseWithoutDoseEvents: List<RiseWithoutDose.Event> = emptyList(),
-    latePotEvents: List<LatePot.Event> = emptyList()
+    latePotEvents: List<LatePot.Event> = emptyList(),
+    bigMealEvents: List<BigMealBolus.Event> = emptyList()
 ): String {
     val latePotEvent = LatePot.nearest(latePotEvents, timestampMs, LatePot.CSV_TOLERANCE_MS)
+    val bigMealEvent = BigMealBolus.nearest(bigMealEvents, timestampMs, BigMealBolus.CSV_TOLERANCE_MS)
     val dayPlateauEvent = DayPlateau.nearest(dayPlateauEvents, timestampMs, DayPlateau.CSV_TOLERANCE_MS)
     val riseWithoutDoseEvent =
         RiseWithoutDose.nearest(riseWithoutDoseEvents, timestampMs, RiseWithoutDose.CSV_TOLERANCE_MS)
@@ -1266,6 +1273,8 @@ private fun FCLCycleLogEntity.toCsvLine(
         // -- FLAT TROUGH (19/12/2026) -- see FlatTrough. Rides along on the new-meal event.
         d3(newMealEvent?.flatTroughW ?: 0.0),
         // -- RISE WITHOUT DOSE, CARD 10 (20/12/2026) -- see RiseWithoutDose.
-        d3(riseWithoutDoseEvent?.extraU ?: 0.0), d3(riseWithoutDoseEvent?.minutes ?: 0.0)
+        d3(riseWithoutDoseEvent?.extraU ?: 0.0), d3(riseWithoutDoseEvent?.minutes ?: 0.0),
+        // -- BIG MEAL BOLUS, CARD 14 (25/12/2026) -- see BigMealBolus.
+        d2(bigMealEvent?.flag ?: 0.0), d3(bigMealEvent?.askedU ?: 0.0), d3(bigMealEvent?.givenU ?: 0.0)
     ).joinToString(sep)
 }
