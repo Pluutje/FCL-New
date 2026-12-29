@@ -64,7 +64,7 @@ import app.aaps.core.ui.compose.metroViewModel
 import app.aaps.core.ui.compose.rememberOwnViewModelStoreOwner
 import app.aaps.core.ui.compose.stringResource
 import app.aaps.core.utils.gitRemoteShort
-import app.aaps.implementation.lifecycle.IosBackgroundTime
+import app.aaps.core.interfaces.lifecycle.IosBackgroundTime
 import app.aaps.implementation.lifecycle.IosProtectionLifecycle
 import app.aaps.implementation.logging.AAPSLoggerIos
 import app.aaps.implementation.plugin.IosPermissionState
@@ -203,7 +203,7 @@ private fun installCrashLogging() {
     setUnhandledExceptionHook { throwable ->
         // Nothing in here may throw. A failure inside the hook replaces a readable crash with a
         // confusing one, and the process still has to end either way.
-        runCatching { logger.error(LTag.CORE, "Uncaught exception, the app is stopping", throwable) }
+        val _ = runCatching { logger.error(LTag.CORE, "Uncaught exception, the app is stopping", throwable) }
         terminateWithUnhandledException(throwable)
     }
 }
@@ -383,6 +383,10 @@ private fun startApp(nsSocketFactory: NsSocketFactory, crashReporter: CrashRepor
             graph.nsConnection.start("resume")
         }
     ).start()
+
+    // iOS does not run the app at a time, so the phone itself has to ring when the pump is out of reach for too long.
+    // It waits for the end of the start sequence below.
+    graph.pumpUnreachableBooking.start()
 
     // The shared start sequence, the same one Android and the desktop run: the preference migrations,
     // the profile reload, the monthly database vacuum, the plugins and the wait for them, the running

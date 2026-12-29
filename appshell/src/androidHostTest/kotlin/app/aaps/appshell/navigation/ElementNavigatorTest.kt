@@ -9,6 +9,8 @@ import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.interfaces.protection.AuthorizationResult
 import app.aaps.core.interfaces.protection.ProtectionCheck
 import app.aaps.core.interfaces.protection.ProtectionResult
+import app.aaps.core.interfaces.pump.PatchPump
+import app.aaps.core.interfaces.pump.Pump
 import app.aaps.core.interfaces.source.BgSource
 import app.aaps.core.interfaces.source.CalibrationMode
 import app.aaps.core.interfaces.source.CgmDriver
@@ -21,7 +23,10 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mockingDetails
 import org.mockito.kotlin.any
+import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.never
+import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 
 /**
@@ -302,14 +307,15 @@ class ElementNavigatorTest {
             ElementType.LOOP,
             ElementType.AAPS
         )
-        // PUMP goes through the active pump plugin, which needs a plugin list rather than a bare
-        // mock. FCL_OPEN_SCREEN and FCL_TEMP_OVERRIDE (both look up "OpenAPSFCLPlugin" in getPluginsList()) and
-        // CGM_OPEN_SCREEN (casts activePlugin.activeBgSource to PluginBase) have the same problem:
-        // a bare, unstubbed mock makes them either silently do nothing (empty plugin list) or throw
-        // a ClassCastException (a bare BgSource mock isn't also a PluginBase), neither of which this
-        // generic loop can set up correctly — same reasoning as PUMP.
+        // PUMP and PATCH_CHANGE go through the active pump plugin, which needs a plugin list rather
+        // than a bare mock. FCL_OPEN_SCREEN and FCL_TEMP_OVERRIDE (both look up "OpenAPSFCLPlugin" in
+        // getPluginsList()) and CGM_OPEN_SCREEN (casts activePlugin.activeBgSource to PluginBase) have
+        // the same problem: a bare, unstubbed mock makes them either silently do nothing (empty plugin
+        // list) or throw a ClassCastException (a bare BgSource mock isn't also a PluginBase), neither
+        // of which this generic loop can set up correctly — same reasoning as PUMP.
         val exercisedElsewhere = setOf(
-            ElementType.PUMP, ElementType.FCL_OPEN_SCREEN, ElementType.FCL_TEMP_OVERRIDE, ElementType.CGM_OPEN_SCREEN
+            ElementType.PUMP, ElementType.PATCH_CHANGE, ElementType.FCL_OPEN_SCREEN,
+            ElementType.FCL_TEMP_OVERRIDE, ElementType.CGM_OPEN_SCREEN
         )
 
         val inert = mutableListOf<ElementType>()
@@ -369,6 +375,38 @@ class ElementNavigatorTest {
         sut.handleNavigationRequest(NavigationRequest.Element(ElementType.CGM))
 
         assertThat(openRequests).containsExactly(listOf("com.dexcom.g6", "com.dexcom.g7"))
+    }
+
+    private fun patchPump(): PatchPump {
+        val pump = mock<PluginBase>(extraInterfaces = arrayOf(Pump::class, PatchPump::class))
+        whenever(pump.hasComposeContent()).thenReturn(true)
+        whenever(activePlugin.activePumpInternal).thenReturn(pump as Pump)
+        whenever(activePlugin.getPluginsList()).thenReturn(arrayListOf(pump))
+        return pump as PatchPump
+    }
+
+    /** The Bolus protection is asked here, so the pump's screen starts the change without asking again. */
+    @Test
+    fun `a patch change asks for the bolus protection and then asks the pump and opens its screen`() {
+        grantAuthorization(ProtectionCheck.Protection.BOLUS)
+        val pump = patchPump()
+
+        sut.handleNavigationRequest(NavigationRequest.Element(ElementType.PATCH_CHANGE))
+
+        verify(protectionCheck).requestAuthorization(eq(ProtectionCheck.Protection.BOLUS), any())
+        verify(pump).requestPatchChange()
+        assertThat(navigatedRoutes()).containsExactly(AppRoute.PluginContent.createRoute(0))
+    }
+
+    @Test
+    fun `a refused protection asks nothing of the pump`() {
+        grantAuthorization(null)
+        val pump = patchPump()
+
+        sut.handleNavigationRequest(NavigationRequest.Element(ElementType.PATCH_CHANGE))
+
+        verify(pump, never()).requestPatchChange()
+        assertThat(navigatedRoutes()).isEmpty()
     }
 
     /** A CGM driver has its own screen: the CGM element opens it, as PUMP opens the pump's. */

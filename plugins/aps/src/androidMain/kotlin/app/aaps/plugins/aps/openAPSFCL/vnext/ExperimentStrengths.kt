@@ -147,7 +147,29 @@ object ExperimentStrengths {
          * much as a usual meal needs (0 to 100 percent, off by default; 100 is the strongest brake). A higher strength gives LESS
          * insulin, so lowering it needs the PIN. See [LatePot].
          */
-        LATE_POT("late_pot", maxPercent = 100, stepPercent = 5, lowerIsRisky = true)
+        LATE_POT("late_pot", maxPercent = 100, stepPercent = 5, lowerIsRisky = true),
+
+        /**
+         * Tried on 29/12/2026 and REJECTED: not on the screen, strength stays 0. The idea was to fade out the split that
+         * holds a part of an early dose back while the meal is still uncertain. The reason looked strong: over seven days
+         * of two users, of the insulin that the split held back, 78 percent (one tester) and 60 percent (the developer)
+         * was never given at all, because a new commit wipes the reserve instead of releasing it.
+         *
+         * WHAT THE SIMULATOR SAID (closed loop, five ISF scenarios, both users, 0 against 100): the opposite of what it was
+         * built for. For the tester the share of the insulin in the first 30 minutes of a rise FELL in four of the five
+         * scenarios, and the share of rises whose largest dose comes after minute 60 ROSE in four of the five (for example
+         * 39.1 to 47.8 percent at isf070). His outcome did not move either: TITR +0.10 against 0.35 more time below 4.5,
+         * which is 0.29 TITR per point, far under the 3.43 of the ten cards together. For the developer both axes did
+         * improve (TITR +1.32, time below 4.5 -0.34), but the timing moved the wrong way there too and the spread over the
+         * scenarios was wide, so that is not worth leaning on.
+         *
+         * WHY: the full dose early raises the IOB sooner, which arms IOB_STEP_BRAKE and COMMIT_DECAY_ANCHOR_CAPS earlier
+         * in the rise. Those two are 57 percent of all the cutting for this tester, so they take back exactly what the
+         * split lets go, and the catch-up dose moves later instead of earlier. The reserve was never the cause of late
+         * insulin; it is a symptom of the same brakes. The code and this note stay for the next idea in this area.
+         * See computePreReserveSplit in FCLvNext.kt.
+         */
+        PRE_RESERVE_RELAX("pre_reserve_relax", maxPercent = 100, stepPercent = 5)
     }
 
     /** Old settings from before 8/11/2026. They are read once, until the user saves a new strength. */

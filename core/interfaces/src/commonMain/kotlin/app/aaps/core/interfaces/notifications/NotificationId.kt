@@ -37,9 +37,6 @@ enum class NotificationId(
     // Profile
     PROFILE_SET_OK(INFO, PROFILE),
 
-    // Omnipod Dash only: its own card for a basal program the pod did not take. The queue's "profile not set in the
-    // pump" is an alert (`CoreAlert.PROFILE_UPDATE_FAILED`); this goes when Dash moves to alerts.
-    FAILED_UPDATE_PROFILE(URGENT, PROFILE),
     INVALID_PROFILE_NOT_ACCEPTED(NORMAL, PROFILE),
 
     // Pump — general
@@ -58,7 +55,7 @@ enum class NotificationId(
     UNSUPPORTED_ACTION_IN_PUMP(NORMAL, PUMP),
     WRONG_PUMP_DATA(NORMAL, PUMP),
     PUMP_SUSPENDED(NORMAL, PUMP),
-    BLUETOOTH_NOT_ENABLED(INFO, PUMP),
+    BLUETOOTH_NOT_ENABLED(IMPORTANT, PUMP),
     PATCH_NOT_ACTIVE(NORMAL, PUMP),
     PUMP_SETTINGS_FAILED(NORMAL, PUMP),
 
@@ -89,6 +86,7 @@ enum class NotificationId(
     OMNIPOD_POD_ALERTS_UPDATED(INFO, PUMP),
     OMNIPOD_POD_ALERTS(URGENT, PUMP),
     OMNIPOD_TBR_ALERTS(LOW, PUMP),
+    // Omnipod Eros only. Dash and Omnipod 5 raise pump alerts (`OmnipodAlertKind`) instead.
     OMNIPOD_POD_FAULT(URGENT, PUMP),
     OMNIPOD_UNCERTAIN_SMB(NORMAL, PUMP),
     OMNIPOD_UNKNOWN_TBR(LOW, PUMP),
@@ -240,6 +238,11 @@ enum class NotificationId(
     // pump and the queue fails them (#5440). It removes itself once the permission is back. IMPORTANT, not URGENT:
     // a bolus that fails because of it raises its own alarm.
     BLUETOOTH_PERMISSION_MISSING(IMPORTANT, PUMP),
+
+    // The settings file cannot be written, so settings and pump data are in memory only, and a restart goes back
+    // to the old ones (#5828). It removes itself once a save works. IMPORTANT, not URGENT: AAPS and the pump work
+    // until then.
+    SETTINGS_NOT_SAVED(IMPORTANT, SYSTEM),
 
     // Every alert raised through Alerts (a pump's, a CGM's, the app's own), one card each. The level is set per alert
     // from its severity.

@@ -25,6 +25,7 @@ import app.aaps.core.data.model.RM
 import app.aaps.core.data.model.SceneLifecycle
 import app.aaps.core.data.model.TT
 import app.aaps.core.interfaces.notifications.AapsNotification
+import app.aaps.core.interfaces.overview.SmbState
 import app.aaps.core.interfaces.pump.BolusProgressState
 import app.aaps.core.ui.compose.CrashSafeContent
 import app.aaps.core.ui.compose.OverviewOverrideContent
@@ -150,8 +151,7 @@ fun OverviewScreen(
                     Box(Modifier.fillMaxSize().padding(paddingValues)) {
                         override()
                         NotificationFab(
-                            notificationCount = notifications.size,
-                            highestLevel = notifications.minByOrNull { it.level.ordinal }?.level,
+                            notifications = notifications,
                             onClick = { showNotificationSheet = true },
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
@@ -538,8 +538,7 @@ private fun StandardOverviewScreenContent(
         )
 
         NotificationFab(
-            notificationCount = notifications.size,
-            highestLevel = notifications.minByOrNull { it.level.ordinal }?.level,
+            notifications = notifications,
             onClick = { showNotificationSheet = true },
             modifier = Modifier
                 .align(Alignment.BottomEnd)

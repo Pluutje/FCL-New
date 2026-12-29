@@ -182,6 +182,30 @@ fun GroteMaaltijdBolusKaart(context: Context) {
     }
 }
 
+/**
+ * Card 13: fades out the split that holds a part of an early dose back while the meal is still uncertain. At 0 percent
+ * nothing changes, at 100 percent the whole dose is given at once. See computePreReserveSplit in FCLvNext.kt.
+ */
+@Composable
+fun VroegAchterhoudenKaart(context: Context) {
+    val headColor = MaterialTheme.colorScheme.onSurfaceVariant
+    var strength by remember { mutableIntStateOf(ExperimentStrengths.percent(context, Experiment.PRE_RESERVE_RELAX)) }
+    ExperimentKaart(
+        title = stringResource(R.string.fcl_prereserve_title),
+        badge = stringResource(if (strength > 0) R.string.fcl_card_adjusts else R.string.fcl_card_off),
+        extraLine = stringResource(R.string.fcl_strength_state, strength)
+    ) {
+        Text(stringResource(R.string.fcl_prereserve_intro), style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.fcl_prereserve_note), style = MaterialTheme.typography.labelSmall, color = headColor)
+        StrengthSectie(
+            context, Experiment.PRE_RESERVE_RELAX, strength, { strength = it },
+            R.string.fcl_prereserve_title, R.string.fcl_strength_slider_intro, R.string.fcl_strength_slider_note,
+            showTitle = false,
+            chooseRes = R.string.fcl_prereserve_choose
+        )
+    }
+}
+
 @Composable
 fun GroteMaaltijdKaart(context: Context) {
     val headColor = MaterialTheme.colorScheme.onSurfaceVariant

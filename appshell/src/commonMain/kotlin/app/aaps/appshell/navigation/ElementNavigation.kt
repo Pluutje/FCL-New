@@ -8,6 +8,7 @@ import app.aaps.core.interfaces.notifications.NotificationId
 import app.aaps.core.interfaces.plugin.ActivePlugin
 import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.interfaces.protection.ProtectionCheck
+import app.aaps.core.interfaces.pump.PatchPump
 import app.aaps.core.interfaces.protection.ProtectionResult
 import app.aaps.core.interfaces.overview.TempOverrideStatusProvider
 import app.aaps.core.interfaces.source.BgSource
@@ -212,6 +213,12 @@ class ElementNavigator(
             ElementType.FCL_OPEN_SCREEN         -> {
                 val plugin = activePlugin.getPluginsList().find { it::class.simpleName == "OpenAPSFCLPlugin" } ?: return
                 openPlugin(plugin, navController, activePlugin)
+            }
+
+            // The Bolus protection has passed, so the pump's screen starts the change without asking again
+            ElementType.PATCH_CHANGE            -> (activePlugin.activePumpInternal as? PatchPump)?.let { pump ->
+                pump.requestPatchChange()
+                openPlugin(pump as PluginBase, navController, activePlugin)
             }
 
             // Non-searchable types - listed explicitly so the compiler catches new enum values

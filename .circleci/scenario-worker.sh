@@ -27,6 +27,12 @@ PARTS=${SCENARIO_PARTS:-2}
 # first. A class not listed counts as the longest, so a new one never comes last; add it here once it has run.
 part_seconds() {
   case "${1##*.}" in
+    # Measured on CircleCI 42484 (2026-12-14): 1476 and 1526 s, and 1131 and 1201 s. Each class got two scenarios more
+    # after that run.
+    O5ScenarioTest) echo 1500 ;;
+    DashScenarioTest) echo 1165 ;;
+    # Measured on CircleCI 43405 (2026-12-27): 1541 and 726 s.
+    Libre2ScenarioTest) echo 1130 ;;
     # Measured on CircleCI 42463 (2026-11-12): 709 and 584 s.
     DiaconnScenarioTest) echo 650 ;;
     # Measured on CircleCI 43097 (2026-12-15): 795 and 771 s.
@@ -139,10 +145,13 @@ dump_failed_tests() {
     echo "--- what happened in $t ---"
     # Without the radio chatter of each packet (Dana logs four lines a packet), which pushed the command itself out.
     # Only BLEComm's: the history records the driver reads are logged from a processMessage too, and they are the cause.
+    # The history packets stay: their order says whether a record came after the "done" and was lost.
+    # Of the errors only those of AAPS, with their stack traces: its log tags are all capitals, as "E/CORE    ( 1234): ...".
     adb -s "$DEV" logcat -d -v time \
       | sed -n "/TestRunner.*started: $t(/,/TestRunner.*finished: $t(/p" \
-      | grep -E "PUMP|BGSOURCE|DEXCOM_G7|DATABASE|TestRunner|AndroidRuntime| E " \
-      | grep -vE "BLEComm.processMessage|no wait needed|notifyAll|handleMessage done|writeCharacteristic|onCharacteristic|>>>>> |<<<<< " \
+      | grep -E "PUMP|BGSOURCE|DEXCOM_G7|LIBRE2|DATABASE|TestRunner|AndroidRuntime| E/[A-Z][A-Z0-9_]+ *\(" \
+      | sed -E -e "/(>>>>>|<<<<<) [A-Z_]*HISTORY/b" \
+        -e "/BLEComm.processMessage|no wait needed|notifyAll|handleMessage done|writeCharacteristic|onCharacteristic|>>>>> |<<<<< /d" \
       | tail -n 400 || true
   done
 }

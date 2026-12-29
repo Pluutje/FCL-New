@@ -7,6 +7,7 @@ import app.aaps.core.interfaces.configuration.Config
 import app.aaps.core.interfaces.navigation.ElementType
 import app.aaps.core.interfaces.plugin.ActivePlugin
 import app.aaps.core.interfaces.plugin.PluginBase
+import app.aaps.core.interfaces.pump.PatchPump
 import app.aaps.core.interfaces.source.CalibrationMode
 import app.aaps.core.interfaces.source.CgmDriver
 import app.aaps.core.interfaces.source.activeBgSourceOrNull
@@ -48,7 +49,15 @@ class ElementAvailability(
         ElementType.FILL              -> activePlugin.activePump.pumpDescription.isRefillingCapable
         ElementType.BATTERY_CHANGE    -> activePlugin.activePump.let { it.pumpDescription.isBatteryReplaceable || it.isBatteryChangeLoggingEnabled() }
 
-        else                          -> true
+        // The driver opens its own change. A client has no driver, and the virtual pump has no change even when it is set
+        // to a patch pump type.
+        ElementType.PATCH_CHANGE   -> !config.AAPSCLIENT && activePlugin.activePumpInternal is PatchPump
+
+        // A driver with its own change records the cannula change itself, so the shared one would record it twice. A
+        // new infusion set alone (Equil) is still recorded with the site change box of Fill.
+        ElementType.CANNULA_CHANGE -> activePlugin.activePumpInternal !is PatchPump
+
+        else                       -> true
     }
 
     /**

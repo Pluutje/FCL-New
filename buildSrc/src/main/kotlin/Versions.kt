@@ -15,7 +15,7 @@ object Versions {
     // GeneratedFclVersion van, waar FCL_CODE_VERSION en FCL_STATUS_VERSION uit lezen. Een letter
     // achter het nummer (v175a, v175b) markeert een prive-bouwsel: die komt op het scherm en in de
     // CSV, maar niet in het getal dat de update-checker gebruikt.
-    const val appVersion = "4.1.0a-v12-v176b"
+    const val appVersion = "4.1.0a-v12-v177"
 
     // BEVROREN OP 1598 (07/09/2026, de gebruiker) — NIET MEER OPHOGEN.
     //

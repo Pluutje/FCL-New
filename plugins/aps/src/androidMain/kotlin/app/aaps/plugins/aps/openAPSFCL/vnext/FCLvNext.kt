@@ -2783,12 +2783,29 @@ private data class PreReserveDecision(
     val reason: String
 )
 
+/**
+ * Holds a part of an early dose back while the meal is still uncertain, and puts it in the reserve.
+ *
+ * [relax] fades this whole split out. At 0.0 nothing changes. At 1.0 the full dose is given now and nothing is held
+ * back. In between the share that is given now moves smoothly toward 1.0. TRIED AND REJECTED on 29/12/2026: the
+ * strength stays 0 and there is no card on the screen, because the simulator showed it makes the largest dose come
+ * LATER, not earlier. The measurement and the reason are with PRE_RESERVE_RELAX in ExperimentStrengths.kt.
+ *
+ * WHY: measured over seven days of two users, the reserve was filled 52 and 65 times (22.77 U and 15.57 U), but only
+ * 24 and 28 of those were ever released (6.73 U and 6.23 U). The rest, 78 percent and 60 percent, was thrown away by
+ * handleReserveResetAndTtl, which clears the reserve on the first new commit. So the reserve waits for the meal to be
+ * confirmed, and the confirmation itself destroys it. For one tester that holding back happens at meal minute 32
+ * (median) while his doses above max SMB land at meal minute 104 (median, 4 of 5 after minute 45): the algorithm
+ * rations early and has to catch up late. The rule of this project is that earlier insulin is better than more
+ * insulin later, so this card can give that early part back.
+ */
 private fun computePreReserveSplit(
     ctx: FCLvNextContext,
     mealSignal: MealSignal,
     commandedDose: Double,
     config: FCLvNextConfig,
-    bgZone: BgZone
+    bgZone: BgZone,
+    relax: Double
 ): PreReserveDecision {
 
     // Alleen bij meal-like maar onzeker
@@ -2836,7 +2853,11 @@ private fun computePreReserveSplit(
             }
         }
 
-    val deliverNow = (commandedDose * deliverFrac)
+    // Card 13: move the share that is given now smoothly toward the whole dose. At relax 1.0 nothing is held back.
+    val r = if (relax.isFinite()) relax.coerceIn(0.0, 1.0) else 0.0
+    val deliverFracRelaxed = deliverFrac + (1.0 - deliverFrac) * r
+
+    val deliverNow = (commandedDose * deliverFracRelaxed)
         .coerceAtMost(commandedDose)
         .coerceAtLeast(0.0)
     val stash = commandedDose - deliverNow
@@ -12022,7 +12043,15 @@ class FCLvNext(
         // ooit afgaat, is dat zelf het signaal dat er elders een bug zit.
         // 06/10/2026 (de gebruiker): de override-portie komt BOVENOP de gewone dosis en mag niet door deze
         // grens worden geknepen; de grens geldt dus voor de basisdosis alleen.
-        val absoluteVeiligheidsCap = config.maxSMB * 1.5 +
+        // 29/12/2026 (de gebruiker): van 1,5 naar 1,25. AANLEIDING: een tester kreeg op 26/12 om 20:25 in een keer
+        // 6,87 U, op maaltijdminuut 104. Nagerekend over zeven dagen van beide gebruikers bleek deze grens de ENIGE
+        // die de omvang van een losse dosis begrenst -- de 10-minuten-burstcap grijpt alleen in als het budget al
+        // helemaal op is, niet op de grootte van een dosis, en die stond daar nog bijna vol (0,20 U van 5,10 gebruikt).
+        // GEMETEN op hun eigen logs, met de portie per cyclus erbij: op 1,25 wordt die dosis ongeveer 5,5 U en kost de
+        // grens de tester 1,63 U in een week over 3 cycli; op 1,0 zou het 4,35 U over 4 cycli zijn, wat te veel is voor
+        // een laatste linie. Bij de ontwikkelaar verandert er niets, op geen enkele stand tot 0,75 aan toe: zijn
+        // grootste dosis in die week was 4,37 U.
+        val absoluteVeiligheidsCap = config.maxSMB * 1.25 +
             (if (portion.id != null && portion.amount > 0.0) portion.amount else 0.0)
         if (commandedDose > absoluteVeiligheidsCap) {
             status.append(
@@ -12446,11 +12475,24 @@ class FCLvNext(
             // daardoor onterecht een reacquire-cap van 0.35U.
             // Fix: verhoog de cap tijdelijk met de earlyBoost-dosis zodat
             // geplande stage-doses gewoon doorgang vinden.
+            //
+            // GECORRIGEERD 29/12/2026 (de gebruiker) -- de cap werd opgehoogd met de GEPLANDE boost, ook als die
+            // insuline nooit is afgegeven. Bij een tester stond op 26/12 om 20:25 de cap daardoor op 10,38 U
+            // (basis 1,45 x 3,52 = 5,10 plus 5,28 aan boost) terwijl er in die tien minuten feitelijk 0,20 U was
+            // gegeven. De burstbewaking was op dat moment dus precies verdubbeld, en de absolute vangrail
+            // (maxSMB x 1,5 plus de override-portie) was de enige die nog ingreep -- die ging ook werkelijk af,
+            // en volgens zijn eigen toelichting is dat het signaal dat er hogerop iets mis is.
+            // De reden om op te hogen is dat de boost het budget al opeet via delivered10m. Dan kan er ook nooit
+            // meer compensatie nodig zijn dan wat er werkelijk van dat budget af is. Vandaar de minimumkeuze:
+            // deze regel kan de cap alleen maar verlagen of gelijk houden, nooit verhogen.
+            //
+            // De twee harde drempels hieronder (10 minuten, 1,0 U) blijven zoals ze zijn. Ze vloeiend maken zou
+            // de cap in beide gevallen juist hoger maken, en een beveiliging wordt hier niet verzwakt.
             val minsSinceBoost = lastEarlyBoostAt?.let {
                 org.joda.time.Minutes.minutesBetween(it, now).minutes
             } ?: 999
             if (minsSinceBoost <= 10 && lastEarlyBoostDoseU >= 1.0) {
-                cap10m += lastEarlyBoostDoseU
+                cap10m += kotlin.math.min(lastEarlyBoostDoseU, delivered10m)
             }
 
             logRow.burstCap10m = cap10m
@@ -13708,7 +13750,8 @@ class FCLvNext(
                 mealSignal = mealSignal,
                 commandedDose = commandedDose,
                 config = config,
-                bgZone = zoneEnum
+                bgZone = zoneEnum,
+                relax = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.PRE_RESERVE_RELAX)
             )
 
             if (preReserve.active && preReserve.stash > 0.0) {
