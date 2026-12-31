@@ -74,4 +74,67 @@ class NewMealPaybackTest {
             }
         }
     }
+
+    @Test
+    fun aFlatBgHoldsNothingBack() {
+        assertThat(NewMealPayback.riseHold(0.0)).isEqualTo(0.0)
+        assertThat(NewMealPayback.riseHold(-0.3)).isEqualTo(0.0)
+        assertThat(NewMealPayback.riseHold(NewMealPayback.HOLD_FROM_DELTA)).isEqualTo(0.0)
+    }
+
+    @Test
+    fun aClearRiseHoldsEverythingBack() {
+        assertThat(NewMealPayback.riseHold(NewMealPayback.HOLD_FULL_DELTA)).isEqualTo(1.0)
+        assertThat(NewMealPayback.riseHold(0.41)).isEqualTo(1.0)
+        assertThat(NewMealPayback.riseHold(Double.NaN)).isEqualTo(0.0)
+    }
+
+    @Test
+    fun theHoldOnlyGrowsWithTheRise() {
+        var vorige = -1.0
+        for (delta in listOf(-0.1, 0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.40)) {
+            val h = NewMealPayback.riseHold(delta)
+            assertThat(h).isAtLeast(vorige)
+            vorige = h
+        }
+    }
+
+    /** The case of 30/12/2026: a balance of 1.73 U and a rise of 0.41 mmol per 5 minutes. */
+    @Test
+    fun theRiseOfThatDayTakesNothingBack() {
+        val r = NewMealPayback.payback(1.70, 1.73, 0.15, NewMealPayback.riseHold(0.41))
+        assertThat(r.cutU).isEqualTo(0.0)
+        assertThat(r.balanceAfterU).isEqualTo(1.73)
+    }
+
+    @Test
+    fun aHalfwayRiseTakesBackAPart() {
+        val vol = NewMealPayback.payback(2.0, 1.0, 0.0, 0.0).cutU
+        val half = NewMealPayback.payback(2.0, 1.0, 0.0, 0.5).cutU
+        assertThat(half).isWithin(1e-9).of(vol * 0.5)
+    }
+
+    @Test
+    fun withoutAHoldNothingChanges() {
+        for (dose in listOf(0.5, 2.0, 6.0)) {
+            for (balance in listOf(0.1, 1.0, 4.0)) {
+                val oud = NewMealPayback.payback(dose, balance, 0.15)
+                val nieuw = NewMealPayback.payback(dose, balance, 0.15, 0.0)
+                assertThat(nieuw.cutU).isEqualTo(oud.cutU)
+                assertThat(nieuw.balanceAfterU).isEqualTo(oud.balanceAfterU)
+            }
+        }
+    }
+
+    @Test
+    fun aHoldNeverTakesBackMoreThanNoHold() {
+        for (hold in listOf(0.0, 0.25, 0.5, 0.75, 1.0)) {
+            for (balance in listOf(0.2, 1.0, 3.0)) {
+                val r = NewMealPayback.payback(2.0, balance, 0.15, hold)
+                val geen = NewMealPayback.payback(2.0, balance, 0.15, 0.0)
+                assertThat(r.cutU).isAtMost(geen.cutU + 1e-9)
+                assertThat(r.balanceAfterU).isAtLeast(geen.balanceAfterU - 1e-9)
+            }
+        }
+    }
 }

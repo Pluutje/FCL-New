@@ -74,7 +74,21 @@ class FCLActivityModule(
     // verhoging wacht tot de wandeling dit lang heeft aangehouden. Bewust een
     // vaste vuistwaarde, geen aparte instelling — kan later alsnog een eigen
     // preference worden als dit in de praktijk bijstelling nodig blijkt.
-    private val LONG_WALK_MIN_DURATION_MIN = 30L
+    //
+    // 31/12/2026 (de gebruiker): van 30 naar 15 minuten, en dat geldt voor
+    // fietsen en hardlopen net zo goed als voor wandelen. AANLEIDING: op
+    // 31/12 werd om 10:04 ON_BICYCLE herkend op 100% en begon de ISF-afbouw
+    // meteen (100% naar 60% in vijf stappen), maar het target ging pas om
+    // 10:35 van 5,4 naar 7,4. In die dertig minuten ertussen is 1,05 E
+    // gegeven bij een afstand tot target van 3,0 en 3,3 mmol; met het
+    // verhoogde target was die afstand 1,0 en 1,3 geweest.
+    // WAAROM NIET METEEN: de gebruiker fietst ook korte stukken, de stad in
+    // en terug, en dat duurt ongeveer een kwartier. Daar hoeft het target
+    // niet direct omhoog. Vijftien minuten dekt dus zowel het hondenrondje
+    // als het ritje naar de stad, en laat een echte tocht wel op tijd mee-
+    // schuiven. De reden om bij een kort rondje te wachten blijft dus staan,
+    // alleen de grens ligt lager.
+    private val LONG_WALK_MIN_DURATION_MIN = 15L
 
     // ─────────────────────────────────────────
     // RESULT

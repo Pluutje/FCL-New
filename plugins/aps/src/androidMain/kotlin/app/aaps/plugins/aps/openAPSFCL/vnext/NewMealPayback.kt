@@ -72,16 +72,46 @@ object NewMealPayback {
     /** Result of a payback: the dose to take back and the balance that is left. */
     data class Result(val cutU: Double, val balanceAfterU: Double)
 
+    /** The rise holds the payback back from this delta per 5 minutes on. */
+    const val HOLD_FROM_DELTA = 0.05
+
+    /** From this delta per 5 minutes the payback is held back completely. */
+    const val HOLD_FULL_DELTA = 0.25
+
     /**
-     * Takes back [balanceU] x (1 + [extra]) from [doseU], but never more than (1 - [MIN_KEEP_SHARE]) of the dose.
-     * [extra] is 0.0 to 0.5. The balance goes down by the cut divided by (1 + extra).
+     * How much the rise holds the payback back: 0.0 when the BG is flat or falling, 1.0 while it clearly rises
+     * ([HOLD_FULL_DELTA] and up), smooth in between.
+     *
+     * WHY (30/12/2026, de gebruiker): the payback had no rule on the rise at all. It fired as soon as the reset
+     * stopped acting, whatever the BG was doing. On 30/12 the reset gave 1.73 U in advance at 11:40 and 11:45, and
+     * at 11:55 and 12:00 the whole 1.99 U was taken back again while the BG stood at 10.1 and 10.4 and still rose
+     * 0.4 mmol per 5 minutes; it went on to 13.1. Net the advance had done nothing. Over the whole week of that log,
+     * 81 percent of everything that was paid back (2.29 of 2.81 U) went back while the BG was still clearly rising.
+     * The rule of this project is that earlier insulin beats more insulin later, so the advance now stays out while
+     * the rise lasts and is settled once it flattens.
      */
-    fun payback(doseU: Double, balanceU: Double, extra: Double): Result {
+    fun riseHold(delta5m: Double): Double {
+        if (!delta5m.isFinite()) return 0.0
+        return smooth01((delta5m - HOLD_FROM_DELTA) / (HOLD_FULL_DELTA - HOLD_FROM_DELTA))
+    }
+
+    /**
+     * Takes back [balanceU] x (1 + [extra]) x (1 - [riseHold]) from [doseU], but never more than
+     * (1 - [MIN_KEEP_SHARE]) of the dose. [extra] is 0.0 to 0.5, [riseHold] 0.0 to 1.0 (see [riseHold]).
+     * The balance goes down by the cut divided by (1 + extra). With riseHold 0.0 nothing changes.
+     */
+    fun payback(doseU: Double, balanceU: Double, extra: Double, riseHold: Double = 0.0): Result {
         if (doseU <= 0.0 || balanceU <= 0.0 || !doseU.isFinite() || !balanceU.isFinite()) return Result(0.0, balanceU.coerceAtLeast(0.0))
+        val hold = if (riseHold.isFinite()) riseHold.coerceIn(0.0, 1.0) else 0.0
         val factor = 1.0 + extra.coerceIn(0.0, 1.0)
-        val cut = minOf(balanceU * factor, doseU * (1.0 - MIN_KEEP_SHARE))
+        val cut = minOf(balanceU * factor * (1.0 - hold), doseU * (1.0 - MIN_KEEP_SHARE))
         val left = (balanceU - cut / factor).coerceAtLeast(0.0)
         return Result(cut, left)
+    }
+
+    private fun smooth01(x: Double): Double {
+        val t = x.coerceIn(0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
     }
 
     // ── Events (log only, for the CSV) ────────────────────────────────────

@@ -1383,6 +1383,19 @@ private const val LATE_REENTRY_DELTA5M_TO = 0.45        // mmol/5 min: vloer-gew
 // "Stijging" = recentDelta5m gedeeld door de hoogste recentDelta5m van deze maaltijd.
 /** Maaltijd moet minstens zo lang lopen voor deze regels. */
 private const val OVR_LATE_MIN_MEAL_MIN = 30
+
+/**
+ * Own clock of card 12 (30/12/2026, de gebruiker) -- see the kdoc at bigMealOwnStartAt.
+ * The window in which the lowest BG is kept, so a restart begins at the trough.
+ */
+private const val BIG_MEAL_LOW_WINDOW_MIN = 30
+
+/**
+ * From this weight of [NewMealReset] the own clock of card 12 restarts. 0.60 sits under the 0.83 that the biscuit
+ * of 30/12 scored and above the 0.51 of the cycle before it, so the restart lands on the cycle where the new meal
+ * is clear and not on the first hint of it.
+ */
+private const val BIG_MEAL_RESET_WEIGHT = 0.60
 /** Hoogste recentDelta5m in de maaltijd moet minstens dit zijn, anders is "afvlakken" niet te meten. */
 private const val OVR_LATE_MIN_PEAK_DELTA = 0.30
 /** Factor-afbouw: bij stijging >= TO is de factor vol, bij <= FROM is hij helemaal afgebouwd. */
@@ -6606,6 +6619,29 @@ class FCLvNext(
     private var bigMealDeliveredU: Double = 0.0
     /** How deep and how recent a low was, for [BigMealBolus]. Unlike the override this is not conditional. */
     private var bigMealPostHypo: Double = 0.0
+
+    /**
+     * Own clock of [BigMealBolus], null while it simply follows the meal episode (30/12/2026, de gebruiker).
+     *
+     * WHY: a meal episode ends only when the meal signal is NONE AND the peak estimator is off, and a new episode
+     * cannot start while an old one runs. On 30/12 the breakfast episode ran unbroken from 09:50 to 13:15 while the
+     * meal signal had already been NONE since about 10:45 -- the peak estimator alone kept it open. A biscuit with
+     * the coffee at 11:30 therefore landed at meal minute 99, far outside this card's window of 45 minutes, and the
+     * card could not look at it at all. Measured over that week: 80 episodes, 22 of them ran more than 45 minutes
+     * past the last non-NONE meal state, and 3 held a new rise of 1.2 mmol in 20 minutes from a flat or fallen BG,
+     * so a real second meal. Restarting the whole episode would touch the episode id, the commit counters and the
+     * boost budgets for all 80 to fix those 3, so only this card gets its own clock. [NewMealReset] already scores
+     * the very moment (0.83 on that biscuit), so that weight is the trigger.
+     *
+     * The clock restarts at the TROUGH, not at the cycle where the new meal was noticed: on 30/12 the low was 7.6
+     * at 11:25 and the weight only passed the threshold at 11:45 with the BG at 9.4. Starting at 9.4 would have
+     * thrown away the 1.8 mmol that had already been climbed, and the flag would never have opened.
+     */
+    private var bigMealOwnStartAt: DateTime? = null
+
+    /** Lowest BG of the last [BIG_MEAL_LOW_WINDOW_MIN] minutes, for the restart above. */
+    private var bigMealLowBg: Double = 0.0
+    private var bigMealLowAt: DateTime? = null
     private var ovrPortionDeliveredU: Double = 0.0
     /** 17/12/2026: extra insulin (U) that the strength gave this cycle, and the dose after it. Charged to the pool at settle. */
     private var ovrMulSurplusThisCycle: Double = 0.0
@@ -12921,7 +12957,12 @@ class FCLvNext(
             } else if (newMealWeightThisCycle <= NEW_MEAL_MIN_WEIGHT && newMealBalanceU > 0.0 && commandedDose > 0.0) {
                 val extra = ExperimentStrengths.factor(context, ExperimentStrengths.Experiment.NEWMEAL_PAYBACK)
                 val before = commandedDose
-                val back = NewMealPayback.payback(before, newMealBalanceU, extra)
+                // 30/12/2026 (de gebruiker): hold the payback back while the BG still rises, see NewMealPayback.riseHold.
+                // While it is held the balance keeps its clock, so a long rise does not let the advance expire unpaid --
+                // this moves WHEN the advance is settled, it does not make the total higher.
+                val hold = NewMealPayback.riseHold(ctx.recentDelta5m)
+                if (hold > 0.0) newMealBalanceAt = now
+                val back = NewMealPayback.payback(before, newMealBalanceU, extra, hold)
                 if (back.cutU > 1e-9) {
                     paybackU = back.cutU
                     commandedDose = before - back.cutU
@@ -13376,6 +13417,7 @@ class FCLvNext(
             ovrPeakDelta5m = 0.0
             bigMealStartBg = ctx.input.bgNow
             bigMealDeliveredU = 0.0
+            bigMealOwnStartAt = null
             ovrCeilArmedAt = null
             ovrCeilIobU = 0.0
         }
@@ -13383,10 +13425,33 @@ class FCLvNext(
         ovrPeakDelta5m = maxOf(ovrPeakDelta5m, ctx.recentDelta5m)
         val ovrMealMinutes = mealEpisodeStartTime
             ?.let { org.joda.time.Minutes.minutesBetween(it, now).minutes } ?: 0
+        // ── Own clock of card 12 (30/12/2026, de gebruiker) — see the kdoc at bigMealOwnStartAt ──
+        // The trough of the last half hour, so a restart can begin there and not where it was noticed.
+        val bigMealLowOld = bigMealLowAt
+        if (bigMealLowOld == null || ctx.input.bgNow <= bigMealLowBg ||
+            org.joda.time.Minutes.minutesBetween(bigMealLowOld, now).minutes >= BIG_MEAL_LOW_WINDOW_MIN
+        ) {
+            bigMealLowBg = ctx.input.bgNow
+            bigMealLowAt = now
+        }
+        var bigMealMinutes = bigMealOwnStartAt
+            ?.let { org.joda.time.Minutes.minutesBetween(it, now).minutes } ?: ovrMealMinutes
+        if (newMealWeightThisCycle >= BIG_MEAL_RESET_WEIGHT && bigMealMinutes > BigMealBolus.GONE_AFTER_MIN) {
+            val vanaf = bigMealLowAt ?: now
+            bigMealOwnStartAt = vanaf
+            bigMealStartBg = bigMealLowBg
+            bigMealDeliveredU = 0.0
+            bigMealMinutes = org.joda.time.Minutes.minutesBetween(vanaf, now).minutes
+            status.append(
+                "GROTE MAALTIJD: eigen klok herstart op het dal van ${"%.1f".format(bigMealLowBg)} mmol " +
+                    "(${bigMealMinutes}m geleden, nieuwe-maaltijd-gewicht ${"%.2f".format(newMealWeightThisCycle)})\n"
+            )
+        }
+
         // The card stands down completely while the user runs an override: that pool is already doing this
         // work, and two pools at once could never be settled apart. See [BigMealBolus].
         bigMealFlag = if (tempOverrideStatus.active) 0.0
-        else BigMealBolus.flag(ctx.input.bgNow - bigMealStartBg, ovrMealMinutes)
+        else BigMealBolus.flag(ctx.input.bgNow - bigMealStartBg, bigMealMinutes)
         val ovrLateMeasurable = ovrEpisodeKeyNow != 0L &&
             ovrMealMinutes >= OVR_LATE_MIN_MEAL_MIN &&
             ovrPeakDelta5m >= OVR_LATE_MIN_PEAK_DELTA
